@@ -85,6 +85,10 @@ World semantics in brief (see `HarnessPrompt.md`):
   the active layer; writing to a disabled layer is an error.
 - `fill`/`shell`/`hollow_shell`/`outline`/`slope`/`fill_weighted` are
   capped at `MAX_FILL = 4096` box volume per call.
+- Derived shape primitives (`ball`, `cylinder`, `cone`, `torus`) place
+  at most `MAX_SHAPE = 4096` blocks per call, use integer-only
+  squared-distance geometry, and take arbitrary direction vectors for
+  `axis` (only the direction matters, never the magnitude).
 - Weighted fills are deterministic: the block at each coordinate comes
   from a documented SplitMix64-style `hash(seed, x, y, z)`, independent
   of call order and region splitting.
@@ -99,14 +103,16 @@ World semantics in brief (see `HarnessPrompt.md`):
 cargo test
 ```
 
-25 tests: fill/bounds rejection without mutation, shell and
+31 tests: fill/bounds rejection without mutation, shell and
 hollow-shell correctness, outline edges, mirror/copy/move (including
 overlap), line and slope geometry, `find` vs brute force (with
 truncation), validate catching an injected out-of-bounds block,
 layer compositing/disable/delete rules, `clear_layer`/`copy_layer`
 snapshot and cap semantics, paste mirror/rotate + region selection,
 undo, weighted determinism (same seed, different seed, split-region
-independence), the full example build, and a litematic round-trip
+independence), shape geometry for `ball`/`cylinder`/`cone`/`torus`
+(cardinal and diagonal axes, axis-magnitude invariance, caps), the full
+example build, and a litematic round-trip
 (export → paste into a fresh world → identical composite).
 
 ## Notes
