@@ -49,7 +49,9 @@ Options: `--env-file <FILE>` (use this file instead of `.env`),
 `--prompt <FILE>`, `--output <PATH>` (default
 `build.litematic`), `--schematics <DIR>` (default `schematics`, where
 `paste` resolves `.litematic` names), `--max-turns <N>`,
-`--max-rounds <N>`, plus an optional positional prompt.
+`--max-rounds <N>`, `--resource-pack <ZIP>`, plus an optional positional
+prompt. Resource-pack selection applies to the browser server and, when built
+with `--features render`, to the native `render` tool.
 `--help` prints usage.
 
 ## Browser UI
@@ -113,10 +115,13 @@ rendered locally at the browser's animation-frame rate; voxel data is
 refreshed only when the world changes.
 
 Use **Load resource pack** to choose a Java Edition resource-pack `.zip` in
-the browser, or set `WEB_RESOURCE_PACK` to a ZIP path before starting the
-server to load a default pack automatically. The application does not include
-or download a resource pack; the default ZIP is served only by the loopback
-web UI, and is limited to 64 MiB. A selected pack is uploaded to the local
+the browser, or set `DEFAULT_RESOURCE_PACK` to a ZIP path before starting the
+server to load a default pack automatically. The equivalent
+`--resource-pack <ZIP>` option overrides the environment setting.
+`WEB_RESOURCE_PACK` remains supported as a legacy fallback when
+`DEFAULT_RESOURCE_PACK` is unset. The application does not include or download
+a resource pack; the default ZIP is served only by the loopback web UI, and is
+limited to 64 MiB. A selected pack is uploaded to the local
 server so that the agent's `render` tool and other open views use it too.
 The shared renderer uses its block textures, inherited block models, blockstate variants/multipart,
 face UVs, model rotations, and partial element geometry where the referenced
@@ -135,14 +140,23 @@ are supported. Animated textures and biome/entity tinting are not reproduced.
 ZIP64 and archives above 64 MiB compressed, 128 MiB expanded, or 20,000
 entries are rejected.
 
-In PowerShell, configure a default pack before launching with:
+In PowerShell, configure a default pack before launching with either form.
+Use the environment-variable form:
 
 ```powershell
-$env:WEB_RESOURCE_PACK = 'C:\packs\my-resource-pack.zip'
+$env:DEFAULT_RESOURCE_PACK = 'C:\packs\my-resource-pack.zip'
 cargo run --features web -- --web
 ```
 
-Clear the variable or start a new shell to return to the no-default behavior.
+Or override it for one launch with the CLI option:
+
+```powershell
+cargo run --features web -- --web --resource-pack 'C:\packs\another-pack.zip'
+```
+
+The precedence is `--resource-pack`, `DEFAULT_RESOURCE_PACK`, then the legacy
+`WEB_RESOURCE_PACK`. Clear the environment variables or start a new shell to
+return to the no-default behavior.
 
 ## Optional renderer
 
@@ -157,8 +171,9 @@ adapter and capture failures are reported as tool errors.
 Call `render` with `camera_pos: [x,y,z]`, `yaw`, and `pitch`; optional
 `width` and `height` default to 512 and must each be in `16..=2048`.
 Yaw 0 looks toward -Z, 90 toward -X, and positive pitch looks upward.
-The `WEB_RESOURCE_PACK` setting also applies to command-line runs with
-`--features render`. Without a pack, blocks use flat-colour cubes; see the
+The `--resource-pack` option and `DEFAULT_RESOURCE_PACK` setting also apply to
+command-line runs with `--features render`; `WEB_RESOURCE_PACK` remains a
+legacy fallback. Without a pack, blocks use flat-colour cubes; see the
 resource-pack limitations above.
 
 ## Example session

@@ -125,6 +125,83 @@ fn missing_env_file_value_is_reported() {
 }
 
 #[test]
+fn missing_resource_pack_value_is_reported() {
+    let dir = TestDir::new();
+
+    let output = dir.run(&["--resource-pack"], &[]);
+
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("--resource-pack requires a value"));
+}
+
+#[test]
+fn resource_pack_cli_argument_overrides_both_environment_names() {
+    let dir = TestDir::new();
+
+    let output = dir.run(
+        &["--resource-pack", "cli-pack.zip", "test prompt"],
+        &[
+            ("DEFAULT_RESOURCE_PACK", "default-pack.zip"),
+            ("WEB_RESOURCE_PACK", "legacy-pack.zip"),
+        ],
+    );
+
+    let message = stderr(&output);
+    assert!(
+        message.contains("cli-pack.zip"),
+        "unexpected error: {message}"
+    );
+    assert!(!message.contains("default-pack.zip"));
+    assert!(!message.contains("legacy-pack.zip"));
+}
+
+#[test]
+fn default_resource_pack_is_loaded_from_the_selected_env_file() {
+    let dir = TestDir::new();
+    dir.write(
+        "selected.env",
+        "DEFAULT_RESOURCE_PACK=dotenv-pack.zip\nMODEL=selected-model\n",
+    );
+
+    let output = dir.run(&["--env-file", "selected.env", "test prompt"], &[]);
+
+    assert!(stderr(&output).contains("dotenv-pack.zip"));
+}
+
+#[test]
+fn inherited_resource_pack_environment_overrides_env_file() {
+    let dir = TestDir::new();
+    dir.write(
+        "selected.env",
+        "DEFAULT_RESOURCE_PACK=dotenv-pack.zip\nMODEL=selected-model\n",
+    );
+
+    let output = dir.run(
+        &["--env-file", "selected.env", "test prompt"],
+        &[("DEFAULT_RESOURCE_PACK", "inherited-pack.zip")],
+    );
+
+    let message = stderr(&output);
+    assert!(
+        message.contains("inherited-pack.zip"),
+        "unexpected error: {message}"
+    );
+    assert!(!message.contains("dotenv-pack.zip"));
+}
+
+#[test]
+fn legacy_web_resource_pack_is_used_when_default_is_unset() {
+    let dir = TestDir::new();
+
+    let output = dir.run(
+        &["test prompt"],
+        &[("WEB_RESOURCE_PACK", "legacy-pack.zip")],
+    );
+
+    assert!(stderr(&output).contains("legacy-pack.zip"));
+}
+
+#[test]
 fn help_does_not_require_environment_configuration() {
     let dir = TestDir::new();
 
@@ -132,6 +209,7 @@ fn help_does_not_require_environment_configuration() {
 
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("--env-file <FILE>"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--resource-pack <ZIP>"));
 }
 
 #[test]

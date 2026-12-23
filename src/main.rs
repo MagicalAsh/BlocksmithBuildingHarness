@@ -3,7 +3,7 @@
 //! ```text
 //! minecraft-build-harness [--env-file FILE] [--prompt FILE] [--output PATH]
 //!                         [--schematics DIR] [--max-turns N] [--max-rounds N]
-//!                         [--web]
+//!                         [--resource-pack ZIP] [--web]
 //!                         [PROMPT TEXT...]
 //! ```
 //!
@@ -16,10 +16,14 @@
 use minecraft_build_harness::io::{CliIo, HarnessIo};
 use minecraft_build_harness::session::{build_agent, fresh_world, run_session, SessionConfig};
 use rig::providers::openai::OpenAIConfig;
+use std::ffi::OsString;
+#[cfg(feature = "render")]
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+#[derive(Debug)]
 struct Cli {
     env_file: Option<PathBuf>,
     prompt_file: Option<PathBuf>,
@@ -28,6 +32,7 @@ struct Cli {
     schematics: String,
     max_turns: usize,
     max_rounds: usize,
+    resource_pack: Option<PathBuf>,
     web: bool,
 }
 
@@ -39,13 +44,14 @@ Options:
   --prompt <FILE>     Read the initial build prompt from FILE (headless mode)
   --output <PATH>     Schematic path for export_litematic (default: build.litematic)
   --schematics <DIR>  Directory paste resolves .litematic names in (default: schematics)
+  --resource-pack <ZIP> Default Java resource pack for rendering and the web UI
   --max-turns <N>     Model/tool turns per prompt round (default: 64)
   --max-rounds <N>    Prompt rounds before giving up (default: 20 interactive, 6 headless)
   --web               Start the localhost browser UI (build with --features web)
   -h, --help          Show this help
 
-Environment: OPENAI_BASE_URL, OPENAI_API_KEY, MODEL (loaded from .env if present,
-             or from --env-file FILE).
+Environment: OPENAI_BASE_URL, OPENAI_API_KEY, MODEL, DEFAULT_RESOURCE_PACK
+             (loaded from .env if present, or from --env-file FILE).
 ";
 
 fn parse_args(args: &[String]) -> Result<Cli, String> {
@@ -57,6 +63,7 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
         schematics: "schematics".to_string(),
         max_turns: 64,
         max_rounds: 0, // resolved below
+        resource_pack: None,
         web: false,
     };
     let mut words: Vec<String> = Vec::new();
@@ -75,6 +82,9 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
             "--prompt" => cli.prompt_file = Some(PathBuf::from(take_value("--prompt", &mut i)?)),
             "--output" => cli.output = take_value("--output", &mut i)?,
             "--schematics" => cli.schematics = take_value("--schematics", &mut i)?,
+            "--resource-pack" => {
+                cli.resource_pack = Some(PathBuf::from(take_value("--resource-pack", &mut i)?))
+            }
             "--web" => cli.web = true,
             "--max-turns" => {
                 let v = take_value("--max-turns", &mut i)?;
@@ -101,6 +111,42 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
         cli.max_rounds = if cli.prompt_file.is_some() { 6 } else { 20 };
     }
     Ok(cli)
+}
+
+fn resolve_resource_pack_path(
+    cli_path: Option<PathBuf>,
+    default_env: Option<OsString>,
+    legacy_env: Option<OsString>,
+) -> Option<PathBuf> {
+    cli_path
+        .or_else(|| default_env.map(PathBuf::from))
+        .or_else(|| legacy_env.map(PathBuf::from))
+}
+
+#[cfg(feature = "render")]
+fn load_resource_pack(path: &Path) -> Result<minecraft_render::ResourcePack, String> {
+    const MAX_RESOURCE_PACK_BYTES: u64 = 64 * 1024 * 1024;
+    let metadata = std::fs::metadata(path)
+        .map_err(|error| format!("cannot read resource pack {}: {error}", path.display()))?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "resource pack path must point to a ZIP file: {}",
+            path.display()
+        ));
+    }
+    if metadata.len() > MAX_RESOURCE_PACK_BYTES {
+        return Err(format!(
+            "resource pack exceeds the {MAX_RESOURCE_PACK_BYTES}-byte limit"
+        ));
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|error| format!("cannot read resource pack {}: {error}", path.display()))?;
+    if bytes.len() as u64 > MAX_RESOURCE_PACK_BYTES {
+        return Err(format!(
+            "resource pack exceeds the {MAX_RESOURCE_PACK_BYTES}-byte limit"
+        ));
+    }
+    minecraft_render::ResourcePack::from_zip(&bytes)
 }
 
 #[tokio::main]
@@ -135,14 +181,21 @@ async fn run() -> Result<(), String> {
         let _ = dotenvy::dotenv();
     }
 
+    let resource_pack_path = resolve_resource_pack_path(
+        cli.resource_pack,
+        std::env::var_os("DEFAULT_RESOURCE_PACK"),
+        std::env::var_os("WEB_RESOURCE_PACK"),
+    );
+
     if cli.web {
         #[cfg(feature = "web")]
         {
-            return minecraft_build_harness::web::serve(
+            return minecraft_build_harness::web::serve_with_resource_pack(
                 cli.output,
                 cli.schematics,
                 cli.max_turns,
                 cli.max_rounds,
+                resource_pack_path.clone(),
             )
             .await;
         }
@@ -156,21 +209,18 @@ async fn run() -> Result<(), String> {
     #[cfg(feature = "render")]
     let cli_io = {
         let mut io = cli_io;
-        if let Some(path) = std::env::var_os("WEB_RESOURCE_PACK") {
-            let path = std::path::PathBuf::from(path);
-            let metadata = std::fs::metadata(&path).map_err(|error| {
-                format!("cannot read resource pack {}: {error}", path.display())
-            })?;
-            if !metadata.is_file() || metadata.len() > 64 * 1024 * 1024 {
-                return Err("resource pack must be a ZIP file no larger than 64 MiB".to_string());
-            }
-            let bytes = std::fs::read(&path).map_err(|error| {
-                format!("cannot read resource pack {}: {error}", path.display())
-            })?;
-            io.set_resource_pack(minecraft_render::ResourcePack::from_zip(&bytes)?);
+        if let Some(path) = resource_pack_path.as_deref() {
+            io.set_resource_pack(load_resource_pack(path)?);
         }
         io
     };
+    #[cfg(not(feature = "render"))]
+    if let Some(path) = resource_pack_path.as_deref() {
+        return Err(format!(
+            "resource pack {} is configured but rendering requires building with --features render (or --features web)",
+            path.display()
+        ));
+    }
     let io: Arc<dyn HarnessIo> = Arc::new(cli_io);
     let world = fresh_world(&cli.schematics);
 
@@ -228,5 +278,54 @@ async fn run() -> Result<(), String> {
             Ok(())
         }
         Err(e) => Err(e.0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_string()).collect()
+    }
+
+    #[test]
+    fn resource_pack_argument_is_parsed() {
+        let cli = parse_args(&args(&["--resource-pack", "packs/vanilla.zip", "--web"])).unwrap();
+        assert_eq!(cli.resource_pack, Some(PathBuf::from("packs/vanilla.zip")));
+        assert!(cli.web);
+    }
+
+    #[test]
+    fn resource_pack_argument_requires_a_value() {
+        assert_eq!(
+            parse_args(&args(&["--resource-pack"])).unwrap_err(),
+            "--resource-pack requires a value"
+        );
+    }
+
+    #[test]
+    fn resource_pack_path_precedence_is_cli_then_default_then_legacy() {
+        assert_eq!(
+            resolve_resource_pack_path(
+                Some(PathBuf::from("cli.zip")),
+                Some(OsString::from("default.zip")),
+                Some(OsString::from("legacy.zip")),
+            ),
+            Some(PathBuf::from("cli.zip"))
+        );
+        assert_eq!(
+            resolve_resource_pack_path(
+                None,
+                Some(OsString::from("default.zip")),
+                Some(OsString::from("legacy.zip")),
+            ),
+            Some(PathBuf::from("default.zip"))
+        );
+        assert_eq!(
+            resolve_resource_pack_path(None, None, Some(OsString::from("legacy.zip"))),
+            Some(PathBuf::from("legacy.zip"))
+        );
+        assert_eq!(resolve_resource_pack_path(None, None, None), None);
     }
 }

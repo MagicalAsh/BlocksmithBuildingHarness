@@ -405,6 +405,27 @@ pub async fn serve(
     max_turns: usize,
     max_rounds: usize,
 ) -> Result<(), String> {
+    let resource_pack_path = std::env::var_os("DEFAULT_RESOURCE_PACK")
+        .or_else(|| std::env::var_os("WEB_RESOURCE_PACK"))
+        .map(PathBuf::from);
+    serve_with_resource_pack(
+        output_path,
+        schematics_dir,
+        max_turns,
+        max_rounds,
+        resource_pack_path,
+    )
+    .await
+}
+
+/// Start the browser interface with an optional configured resource pack.
+pub async fn serve_with_resource_pack(
+    output_path: String,
+    schematics_dir: String,
+    max_turns: usize,
+    max_rounds: usize,
+    resource_pack_path: Option<PathBuf>,
+) -> Result<(), String> {
     let model_name = std::env::var("MODEL")
         .ok()
         .filter(|model| !model.trim().is_empty())
@@ -420,9 +441,9 @@ pub async fn serve(
         Err(_) => 8080,
     };
     let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-    let default_resource_pack = std::env::var_os("WEB_RESOURCE_PACK")
-        .map(PathBuf::from)
-        .map(|path| read_default_resource_pack(&path))
+    let default_resource_pack = resource_pack_path
+        .as_deref()
+        .map(read_default_resource_pack)
         .transpose()?;
     let io = Arc::new(WebIo::new());
     *io.resource_pack
@@ -585,20 +606,20 @@ async fn renderer_artifact(name: &str, content_type: &'static str) -> Result<Res
 
 fn read_default_resource_pack(path: &Path) -> Result<DefaultResourcePack, String> {
     let metadata = std::fs::metadata(path)
-        .map_err(|error| format!("cannot read WEB_RESOURCE_PACK {}: {error}", path.display()))?;
+        .map_err(|error| format!("cannot read resource pack {}: {error}", path.display()))?;
     if !metadata.is_file() {
         return Err(format!(
-            "WEB_RESOURCE_PACK must point to a ZIP file: {}",
+            "resource pack path must point to a ZIP file: {}",
             path.display()
         ));
     }
     if metadata.len() > MAX_RESOURCE_PACK_BYTES {
         return Err(format!(
-            "WEB_RESOURCE_PACK exceeds the {MAX_RESOURCE_PACK_BYTES}-byte limit"
+            "resource pack exceeds the {MAX_RESOURCE_PACK_BYTES}-byte limit"
         ));
     }
     let bytes = std::fs::read(path)
-        .map_err(|error| format!("cannot read WEB_RESOURCE_PACK {}: {error}", path.display()))?;
+        .map_err(|error| format!("cannot read resource pack {}: {error}", path.display()))?;
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -613,7 +634,7 @@ fn default_resource_pack_from_bytes(
 ) -> Result<DefaultResourcePack, String> {
     if bytes.len() as u64 > MAX_RESOURCE_PACK_BYTES {
         return Err(format!(
-            "WEB_RESOURCE_PACK exceeds the {MAX_RESOURCE_PACK_BYTES}-byte limit"
+            "resource pack exceeds the {MAX_RESOURCE_PACK_BYTES}-byte limit"
         ));
     }
     let pack = ResourcePack::from_zip(&bytes)?;
@@ -1371,6 +1392,30 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()[header::CONTENT_TYPE], "application/zip");
         assert_eq!(response.headers()["x-resource-pack-name"], "test-pack.zip");
+    }
+
+    #[test]
+    fn configured_resource_pack_path_loads_and_validates_the_zip() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "mbh-resource-pack-test-{}-{}.zip",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::write(&path, b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0").unwrap();
+
+        let pack = read_default_resource_pack(&path).unwrap();
+
+        assert_eq!(pack.name, path.file_name().unwrap().to_string_lossy());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn configured_resource_pack_path_rejects_directories() {
+        let error = read_default_resource_pack(&std::env::temp_dir())
+            .err()
+            .expect("a directory is not a resource-pack ZIP");
+        assert!(error.contains("resource pack path must point to a ZIP file"));
     }
 
     #[tokio::test]
