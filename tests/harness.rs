@@ -10,10 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 fn temp_path(name: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    std::env::temp_dir().join(format!(
-        "mbh-test-{}-{n}-{name}",
-        std::process::id()
-    ))
+    std::env::temp_dir().join(format!("mbh-test-{}-{n}-{name}", std::process::id()))
 }
 
 fn palette(pairs: &[(&str, i64)]) -> BTreeMap<String, i64> {
@@ -45,8 +42,16 @@ fn shell_is_hollow_and_hollow_shell_has_no_floor_or_ceiling() {
     w.shell("oak_planks", 1, [0, 0, 0], [4, 4, 4]).unwrap();
     assert_eq!(w.composite_at([2, 2, 2]), None, "interior must be hollow");
     assert_eq!(w.composite_at([0, 0, 0]), Some("minecraft:oak_planks"));
-    assert_eq!(w.composite_at([2, 0, 2]), Some("minecraft:oak_planks"), "floor");
-    assert_eq!(w.composite_at([2, 4, 2]), Some("minecraft:oak_planks"), "ceiling");
+    assert_eq!(
+        w.composite_at([2, 0, 2]),
+        Some("minecraft:oak_planks"),
+        "floor"
+    );
+    assert_eq!(
+        w.composite_at([2, 4, 2]),
+        Some("minecraft:oak_planks"),
+        "ceiling"
+    );
 
     let mut w = World::new();
     w.hollow_shell("stone", 1, [0, 0, 0], [4, 4, 4]).unwrap();
@@ -63,7 +68,11 @@ fn outline_only_edges() {
     // 12 edges x 3 cells, minus 8 doubly-counted corners = 20 cells.
     assert_eq!(v["blocks_added"], 20);
     assert_eq!(w.composite().len(), 20);
-    assert_eq!(w.composite_at([1, 1, 0]), None, "face centre is not an edge");
+    assert_eq!(
+        w.composite_at([1, 1, 0]),
+        None,
+        "face centre is not an edge"
+    );
 }
 
 #[test]
@@ -73,10 +82,19 @@ fn mirror_produces_symmetric_active_layer() {
     w.place("dirt", [3, 0, 0]).unwrap();
     w.mirror(Axis::X, 0).unwrap();
     let comp = w.composite();
-    assert_eq!(comp.get(&[-1, 0, 0]).map(String::as_str), Some("minecraft:stone"));
-    assert_eq!(comp.get(&[-3, 0, 0]).map(String::as_str), Some("minecraft:dirt"));
+    assert_eq!(
+        comp.get(&[-1, 0, 0]).map(String::as_str),
+        Some("minecraft:stone")
+    );
+    assert_eq!(
+        comp.get(&[-3, 0, 0]).map(String::as_str),
+        Some("minecraft:dirt")
+    );
     // Originals kept.
-    assert_eq!(comp.get(&[1, 0, 0]).map(String::as_str), Some("minecraft:stone"));
+    assert_eq!(
+        comp.get(&[1, 0, 0]).map(String::as_str),
+        Some("minecraft:stone")
+    );
 }
 
 #[test]
@@ -86,7 +104,11 @@ fn copy_translates_and_move_clears_source_including_overlap() {
     w.copy(([0, 0, 0], [1, 0, 1]), [10, 0, 10]).unwrap();
     assert_eq!(w.composite_at([10, 0, 10]), Some("minecraft:stone"));
     assert_eq!(w.composite_at([11, 0, 11]), Some("minecraft:stone"));
-    assert_eq!(w.composite_at([0, 0, 0]), Some("minecraft:stone"), "copy keeps source");
+    assert_eq!(
+        w.composite_at([0, 0, 0]),
+        Some("minecraft:stone"),
+        "copy keeps source"
+    );
 
     // Plain move.
     w.move_region(([0, 0, 0], [1, 0, 1]), [20, 0, 20]).unwrap();
@@ -101,7 +123,10 @@ fn copy_translates_and_move_clears_source_including_overlap() {
     assert_eq!(comp.get(&[0, 0, 0]), None);
     assert_eq!(comp.len(), 3);
     for x in 1..=3 {
-        assert_eq!(comp.get(&[x, 0, 0]).map(String::as_str), Some("minecraft:stone"));
+        assert_eq!(
+            comp.get(&[x, 0, 0]).map(String::as_str),
+            Some("minecraft:stone")
+        );
     }
 }
 
@@ -120,7 +145,9 @@ fn line_and_slope_geometry() {
     let mut w = World::new();
     w.slope("stone", [0, 0, 0], [0, 2, 4], Axis::Z).unwrap();
     let height_at = |z: i32| {
-        (0..=2).filter(|y| w.composite_at([0, *y, z]).is_some()).count()
+        (0..=2)
+            .filter(|y| w.composite_at([0, *y, z]).is_some())
+            .count()
     };
     assert_eq!(height_at(0), 1);
     assert_eq!(height_at(2), 2);
@@ -160,7 +187,11 @@ fn layers_composite_disable_and_write_rules() {
     w.place("stone", [0, 0, 0]).unwrap(); // higher layer wins
     assert_eq!(w.composite_at([0, 0, 0]), Some("minecraft:stone"));
     w.layer_set_enabled("l1", false).unwrap();
-    assert_eq!(w.composite_at([0, 0, 0]), Some("minecraft:dirt"), "disabled layer hidden");
+    assert_eq!(
+        w.composite_at([0, 0, 0]),
+        Some("minecraft:dirt"),
+        "disabled layer hidden"
+    );
     // Writing to a disabled active layer errors.
     assert!(w.place("glass", [1, 0, 0]).is_err());
     // default cannot be deleted or disabled.
@@ -177,7 +208,11 @@ fn clear_and_copy_layer_snapshot_semantics_and_errors() {
     w.copy_layer("default", "l1").unwrap();
     // Mutating the source afterwards does not affect the snapshot.
     w.clear([0, 0, 0], [2, 0, 0]).unwrap();
-    assert_eq!(w.count("stone").unwrap()["count"], 3, "l1 copy still visible");
+    assert_eq!(
+        w.count("stone").unwrap()["count"],
+        3,
+        "l1 copy still visible"
+    );
     // clear_layer empties but keeps the layer; naming errors surface.
     w.clear_layer("l1").unwrap();
     assert_eq!(w.count("stone").unwrap()["count"], 0);
@@ -225,21 +260,42 @@ fn weighted_fill_is_deterministic_seed_sensitive_and_split_independent() {
     // Region-split independence: whole box vs two halves, same seed.
     let mut whole = World::new();
     whole
-        .fill_weighted(&palette(&[("stone", 50), ("glass", 50)]), [0, 0, 0], [9, 0, 9], Some(3))
+        .fill_weighted(
+            &palette(&[("stone", 50), ("glass", 50)]),
+            [0, 0, 0],
+            [9, 0, 9],
+            Some(3),
+        )
         .unwrap();
     let mut split = World::new();
     split
-        .fill_weighted(&palette(&[("stone", 50), ("glass", 50)]), [0, 0, 0], [4, 0, 9], Some(3))
+        .fill_weighted(
+            &palette(&[("stone", 50), ("glass", 50)]),
+            [0, 0, 0],
+            [4, 0, 9],
+            Some(3),
+        )
         .unwrap();
     split
-        .fill_weighted(&palette(&[("stone", 50), ("glass", 50)]), [5, 0, 0], [9, 0, 9], Some(3))
+        .fill_weighted(
+            &palette(&[("stone", 50), ("glass", 50)]),
+            [5, 0, 0],
+            [9, 0, 9],
+            Some(3),
+        )
         .unwrap();
     assert_eq!(whole.composite(), split.composite());
 
     // replace_weighted zero-match is a zero summary, not an error.
     let mut w = World::new();
     let v = w
-        .replace_weighted(&palette(&[("stone", 100)]), [0, 0, 0], [2, 0, 2], "glass", Some(1))
+        .replace_weighted(
+            &palette(&[("stone", 100)]),
+            [0, 0, 0],
+            [2, 0, 2],
+            "glass",
+            Some(1),
+        )
         .unwrap();
     assert_eq!(v["blocks_replaced"], 0);
     // Palette grammar errors.
@@ -259,8 +315,14 @@ fn rotate_active_layer_about_y() {
     w.rotate(90, Axis::Y, [0, 0, 0]).unwrap();
     let comp = w.composite();
     // RH rule about +y: (x,z) -> (z, -x); (1,0)->(0,-1), origin stays.
-    assert_eq!(comp.get(&[0, 0, -1]).map(String::as_str), Some("minecraft:stone"));
-    assert_eq!(comp.get(&[0, 0, 0]).map(String::as_str), Some("minecraft:glass"));
+    assert_eq!(
+        comp.get(&[0, 0, -1]).map(String::as_str),
+        Some("minecraft:stone")
+    );
+    assert_eq!(
+        comp.get(&[0, 0, 0]).map(String::as_str),
+        Some("minecraft:glass")
+    );
     assert!(w.rotate(45, Axis::Y, [0, 0, 0]).is_err());
 }
 
@@ -317,19 +379,14 @@ fn paste_transforms_and_region_selection() {
 
     // Plain paste at dest.
     let mut w = World::new();
-    w.paste(path.to_str().unwrap(), [10, 0, 10], None, 0, None).unwrap();
+    w.paste(path.to_str().unwrap(), [10, 0, 10], None, 0, None)
+        .unwrap();
     assert_eq!(w.composite_at([12, 0, 10]), Some("minecraft:glass"));
 
     // Mirror x within the schematic box (width 3).
     let mut w = World::new();
-    w.paste(
-        path.to_str().unwrap(),
-        [10, 0, 10],
-        Some(Axis::X),
-        0,
-        None,
-    )
-    .unwrap();
+    w.paste(path.to_str().unwrap(), [10, 0, 10], Some(Axis::X), 0, None)
+        .unwrap();
     assert_eq!(w.composite_at([10, 0, 10]), Some("minecraft:glass"));
     assert_eq!(w.composite_at([12, 0, 11]), Some("minecraft:oak_log"));
 

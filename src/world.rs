@@ -22,7 +22,9 @@
 //!   they touch.
 
 use crate::blocks::{display_block, is_valid_block, normalize_block};
-use crate::litematic_io::{read_blocks, transform_blocks, write_litematic, RegionSelector, SnapshotLayout};
+use crate::litematic_io::{
+    read_blocks, transform_blocks, write_litematic, RegionSelector, SnapshotLayout,
+};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -255,9 +257,7 @@ impl World {
 
     /// Validate one layer name against the fixed grammar set.
     fn check_layer_name(name: &str) -> Result<()> {
-        const NAMES: [&str; 9] = [
-            "default", "l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8",
-        ];
+        const NAMES: [&str; 9] = ["default", "l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8"];
         if NAMES.contains(&name) {
             Ok(())
         } else {
@@ -274,8 +274,9 @@ impl World {
         self.check_pos(to, "to_pos")?;
         let min = [from[0].min(to[0]), from[1].min(to[1]), from[2].min(to[2])];
         let max = [from[0].max(to[0]), from[1].max(to[1]), from[2].max(to[2])];
-        let volume =
-            (max[0] - min[0] + 1) as i64 * (max[1] - min[1] + 1) as i64 * (max[2] - min[2] + 1) as i64;
+        let volume = (max[0] - min[0] + 1) as i64
+            * (max[1] - min[1] + 1) as i64
+            * (max[2] - min[2] + 1) as i64;
         if let Some(cap) = cap {
             if volume > cap {
                 return err(format!(
@@ -517,7 +518,9 @@ impl World {
             return err(format!("layer '{name}' already exists"));
         }
         if self.layers.len() - 1 >= MAX_LAYERS {
-            return err(format!("layer cap reached ({MAX_LAYERS} layers besides 'default')"));
+            return err(format!(
+                "layer cap reached ({MAX_LAYERS} layers besides 'default')"
+            ));
         }
         let snapshot = self.layer_snapshot();
         self.layers.push(Layer {
@@ -619,7 +622,9 @@ impl World {
             return err(format!("layer '{new_name}' already exists"));
         }
         if self.layers.len() - 1 >= MAX_LAYERS {
-            return err(format!("layer cap reached ({MAX_LAYERS} layers besides 'default')"));
+            return err(format!(
+                "layer cap reached ({MAX_LAYERS} layers besides 'default')"
+            ));
         }
         let snapshot = self.layer_snapshot();
         let copy = Layer {
@@ -760,11 +765,9 @@ impl World {
         let stats = self.apply_writes(idx, writes);
         let mut out = self.summary_active("replace_weighted", stats);
         out["counts"] = json!(counts);
-        out["matched_before"] = json!(out["counts"].as_object().map(|m| {
-            m.values()
-                .filter_map(|v| v.as_u64())
-                .sum::<u64>()
-        }));
+        out["matched_before"] = json!(out["counts"]
+            .as_object()
+            .map(|m| { m.values().filter_map(|v| v.as_u64()).sum::<u64>() }));
         Ok(out)
     }
 
@@ -777,7 +780,13 @@ impl World {
     }
 
     /// `hollow_shell(block, thickness, from, to)` — walls only.
-    pub fn hollow_shell(&mut self, block: &str, thickness: i32, from: Pos, to: Pos) -> Result<Value> {
+    pub fn hollow_shell(
+        &mut self,
+        block: &str,
+        thickness: i32,
+        from: Pos,
+        to: Pos,
+    ) -> Result<Value> {
         self.shape("hollow_shell", block, thickness, from, to)
     }
 
@@ -1005,7 +1014,9 @@ impl World {
     /// are vacated unless a rotated block lands there.
     pub fn rotate(&mut self, degrees: i32, axis: Axis, pivot: Pos) -> Result<Value> {
         if !matches!(degrees, 90 | 180 | 270) {
-            return err(format!("degrees must be one of 90, 180, 270; got {degrees}"));
+            return err(format!(
+                "degrees must be one of 90, 180, 270; got {degrees}"
+            ));
         }
         self.check_coord_range(pivot, "pivot")?;
         let idx = self.writable_active_idx()?;
@@ -1070,7 +1081,9 @@ impl World {
         region: Option<RegionSelector>,
     ) -> Result<Value> {
         if !matches!(rotate_degrees, 0 | 90 | 180 | 270) {
-            return err(format!("rotate must be one of 0, 90, 180, 270; got {rotate_degrees}"));
+            return err(format!(
+                "rotate must be one of 0, 90, 180, 270; got {rotate_degrees}"
+            ));
         }
         self.check_pos(dest, "dest_pos")?;
         let idx = self.writable_active_idx()?;
@@ -1224,7 +1237,11 @@ impl World {
         }
         let occ = occupied_bounds(&composite).expect("non-empty composite has bounds");
         let min = [occ[0], occ[1], occ[2]];
-        let size = [occ[3] - occ[0] + 1, occ[4] - occ[1] + 1, occ[5] - occ[2] + 1];
+        let size = [
+            occ[3] - occ[0] + 1,
+            occ[4] - occ[1] + 1,
+            occ[5] - occ[2] + 1,
+        ];
         let layout = SnapshotLayout::new(min, size, composite);
         let name = Path::new(path)
             .file_stem()
@@ -1329,9 +1346,8 @@ fn has_face_neighbor(blocks: &HashMap<Pos, String>, pos: Pos) -> bool {
         [0, 0, 1],
         [0, 0, -1],
     ];
-    DIRS.iter().any(|d| {
-        blocks.contains_key(&[pos[0] + d[0], pos[1] + d[1], pos[2] + d[2]])
-    })
+    DIRS.iter()
+        .any(|d| blocks.contains_key(&[pos[0] + d[0], pos[1] + d[1], pos[2] + d[2]]))
 }
 
 /// Validate a weighted palette: 1..=8 entries, weights in `[0,100]`, at
@@ -1350,7 +1366,9 @@ fn validate_palette(palette: &BTreeMap<String, i64>) -> Result<Vec<(String, i64)
     let mut by_canonical: BTreeMap<String, i64> = BTreeMap::new();
     for (id, weight) in palette {
         if !(0..=100).contains(weight) {
-            return err(format!("palette weight for '{id}' is {weight}; expected 0..=100"));
+            return err(format!(
+                "palette weight for '{id}' is {weight}; expected 0..=100"
+            ));
         }
         let canonical = normalize_block(id).map_err(HarnessError)?;
         if by_canonical.insert(canonical.clone(), *weight).is_some() {
@@ -1457,12 +1475,18 @@ mod tests {
     #[test]
     fn validate_catches_injected_out_of_bounds_block() {
         let mut w = World::new();
-        w.layers[0].blocks.insert([0, 99, 0], "minecraft:stone".into());
-        w.layers[0].blocks.insert([1, 99, 0], "minecraft:stone".into());
+        w.layers[0]
+            .blocks
+            .insert([0, 99, 0], "minecraft:stone".into());
+        w.layers[0]
+            .blocks
+            .insert([1, 99, 0], "minecraft:stone".into());
         let v = w.validate();
         assert_eq!(v["ok"], false);
         let errors = v["errors"].as_array().unwrap();
-        assert!(errors.iter().any(|e| e.as_str().unwrap().contains("outside world bounds")));
+        assert!(errors
+            .iter()
+            .any(|e| e.as_str().unwrap().contains("outside world bounds")));
     }
 
     #[test]

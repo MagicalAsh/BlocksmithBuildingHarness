@@ -74,8 +74,14 @@ impl Layout for SnapshotLayout {
     }
 
     fn block_at(&self, pos: BlockPos) -> Option<BlockState> {
-        let world = [self.min[0] + pos.x, self.min[1] + pos.y, self.min[2] + pos.z];
-        self.blocks.get(&world).map(|id| BlockState::from(id.clone()))
+        let world = [
+            self.min[0] + pos.x,
+            self.min[1] + pos.y,
+            self.min[2] + pos.z,
+        ];
+        self.blocks
+            .get(&world)
+            .map(|id| BlockState::from(id.clone()))
     }
 
     fn block_palette(&self) -> HashSet<BlockState> {
@@ -125,8 +131,8 @@ pub fn read_blocks(path: &Path, selector: &RegionSelector) -> Result<Vec<(Pos, S
         .map_err(|e| format!("cannot read schematic {}: {e}", path.display()))?;
     let nbt = gzip_with_limit(&raw, MAX_DECOMPRESSED)
         .map_err(|e| format!("{} is not a valid gzip litematic: {e}", path.display()))?;
-    let doc = Document::parse(&nbt)
-        .map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
+    let doc =
+        Document::parse(&nbt).map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
 
     let selected: Vec<usize> = match selector {
         RegionSelector::All => (0..doc.regions.len()).collect(),

@@ -17,7 +17,6 @@
 //! error (the curated list is the machine-readable `BlockID` enum).
 
 use crate::io::HarnessIo;
-use crate::litematic_io::RegionSelector;
 use crate::world::{region_selector_from_json, Axis, HarnessError, Pos, World, MAX_FILL};
 use rig::message::ToolName;
 use rig::tool::{DynamicTool, ToolExecutionError, ToolOutput};
@@ -33,7 +32,8 @@ pub fn shared_world(world: World) -> SharedWorld {
     Arc::new(Mutex::new(world))
 }
 
-type Handler = Arc<dyn Fn(&mut World, &Value) -> Result<Value, HarnessError> + Send + Sync + 'static>;
+type Handler =
+    Arc<dyn Fn(&mut World, &Value) -> Result<Value, HarnessError> + Send + Sync + 'static>;
 
 fn make_tool(
     world: &SharedWorld,
@@ -216,10 +216,17 @@ pub fn all_tools(world: &SharedWorld, io: &Arc<dyn HarnessIo>) -> Vec<DynamicToo
         obj(json!({}), &[]),
         |w, _a| Ok(w.bounds_tool())));
 
-    tools.push(make_tool(world, io, "count",
+    tools.push(make_tool(
+        world,
+        io,
+        "count",
         "Number of blocks of a given id currently in the composite world.",
-        obj(json!({"block": block_schema("Block id, e.g. stone")}), &["block"]),
-        |w, a| w.count(&str_at(a, "block")?)));
+        obj(
+            json!({"block": block_schema("Block id, e.g. stone")}),
+            &["block"],
+        ),
+        |w, a| w.count(&str_at(a, "block")?),
+    ));
 
     tools.push(make_tool(world, io, "find",
         "List positions (up to 256, plus total and a truncated flag) of every block matching block_id inside a region of the composite.",
@@ -254,10 +261,14 @@ pub fn all_tools(world: &SharedWorld, io: &Arc<dyn HarnessIo>) -> Vec<DynamicToo
         obj(json!({"name": {"type": "string", "enum": ["default","l1","l2","l3","l4","l5","l6","l7","l8"]}}), &["name"]),
         |w, a| w.layer_select(&str_at(a, "name")?)));
 
-    tools.push(make_tool(world, io, "layer_list",
+    tools.push(make_tool(
+        world,
+        io,
+        "layer_list",
         "List layers in stack order with enabled flags and per-layer block counts.",
         obj(json!({}), &[]),
-        |w, _a| Ok(w.layer_list())));
+        |w, _a| Ok(w.layer_list()),
+    ));
 
     tools.push(make_tool(world, io, "clear_layer",
         "Remove every block from a layer but keep the layer itself.",
@@ -272,13 +283,20 @@ pub fn all_tools(world: &SharedWorld, io: &Arc<dyn HarnessIo>) -> Vec<DynamicToo
         }), &["name", "new_name"]),
         |w, a| w.copy_layer(&str_at(a, "name")?, &str_at(a, "new_name")?)));
 
-    tools.push(make_tool(world, io, "place",
+    tools.push(make_tool(
+        world,
+        io,
+        "place",
         "Place a single block in the active layer.",
-        obj(json!({
-            "block": block_schema("Block id, e.g. oak_log"),
-            "pos": pos_schema("Position [x,y,z]"),
-        }), &["block", "pos"]),
-        |w, a| w.place(&str_at(a, "block")?, pos_at(a, "pos")?)));
+        obj(
+            json!({
+                "block": block_schema("Block id, e.g. oak_log"),
+                "pos": pos_schema("Position [x,y,z]"),
+            }),
+            &["block", "pos"],
+        ),
+        |w, a| w.place(&str_at(a, "block")?, pos_at(a, "pos")?),
+    ));
 
     tools.push(make_tool(world, io, "fill",
         &format!("Fill an axis-aligned box with one block. Volume must be at most {MAX_FILL}; split larger fills."),
@@ -331,8 +349,14 @@ pub fn all_tools(world: &SharedWorld, io: &Arc<dyn HarnessIo>) -> Vec<DynamicToo
         |w, a| w.replace_weighted(&palette_at(a)?, pos_at(a, "from_pos")?, pos_at(a, "to_pos")?, &str_at(a, "target")?, opt_i64_at(a, "seed"))));
 
     for (name, desc) in [
-        ("shell", "Hollow box: walls + floor + ceiling, thickness blocks deep."),
-        ("hollow_shell", "Walls only (no floor or ceiling), thickness blocks deep, all heights in the region."),
+        (
+            "shell",
+            "Hollow box: walls + floor + ceiling, thickness blocks deep.",
+        ),
+        (
+            "hollow_shell",
+            "Walls only (no floor or ceiling), thickness blocks deep, all heights in the region.",
+        ),
     ] {
         tools.push(make_tool(world, io, name,
             &format!("{desc} Volume (whole box) must be at most {MAX_FILL}."),
@@ -356,23 +380,53 @@ pub fn all_tools(world: &SharedWorld, io: &Arc<dyn HarnessIo>) -> Vec<DynamicToo
             }));
     }
 
-    tools.push(make_tool(world, io, "outline",
+    tools.push(make_tool(
+        world,
+        io,
+        "outline",
         &format!("Only the 12 edges of a box. Volume must be at most {MAX_FILL}."),
-        obj({
-            let mut p = region_props();
-            p.as_object_mut().unwrap().insert("block".into(), block_schema("Edge block id"));
-            p
-        }, &["block", "from_pos", "to_pos"]),
-        |w, a| w.outline(&str_at(a, "block")?, pos_at(a, "from_pos")?, pos_at(a, "to_pos")?)));
+        obj(
+            {
+                let mut p = region_props();
+                p.as_object_mut()
+                    .unwrap()
+                    .insert("block".into(), block_schema("Edge block id"));
+                p
+            },
+            &["block", "from_pos", "to_pos"],
+        ),
+        |w, a| {
+            w.outline(
+                &str_at(a, "block")?,
+                pos_at(a, "from_pos")?,
+                pos_at(a, "to_pos")?,
+            )
+        },
+    ));
 
-    tools.push(make_tool(world, io, "line",
+    tools.push(make_tool(
+        world,
+        io,
+        "line",
         "Fill the straight line of blocks between two positions (beams, ridges).",
-        obj({
-            let mut p = region_props();
-            p.as_object_mut().unwrap().insert("block".into(), block_schema("Line block id"));
-            p
-        }, &["block", "from_pos", "to_pos"]),
-        |w, a| w.line(&str_at(a, "block")?, pos_at(a, "from_pos")?, pos_at(a, "to_pos")?)));
+        obj(
+            {
+                let mut p = region_props();
+                p.as_object_mut()
+                    .unwrap()
+                    .insert("block".into(), block_schema("Line block id"));
+                p
+            },
+            &["block", "from_pos", "to_pos"],
+        ),
+        |w, a| {
+            w.line(
+                &str_at(a, "block")?,
+                pos_at(a, "from_pos")?,
+                pos_at(a, "to_pos")?,
+            )
+        },
+    ));
 
     tools.push(make_tool(world, io, "slope",
         &format!("Fill a ramp/wedge between two positions. direction is the axis along which height progresses (\"x\" or \"z\" for roofs: height interpolates from from.y to to.y). Volume at most {MAX_FILL}."),
@@ -420,10 +474,14 @@ pub fn all_tools(world: &SharedWorld, io: &Arc<dyn HarnessIo>) -> Vec<DynamicToo
         }), &["degrees", "axis", "pivot"]),
         |w, a| w.rotate(i32_at(a, "degrees")?, axis_at(a, "axis")?, pos_at(a, "pivot")?)));
 
-    tools.push(make_tool(world, io, "clear",
+    tools.push(make_tool(
+        world,
+        io,
+        "clear",
         "Remove all blocks of the active layer in a region.",
         obj(region_props(), &["from_pos", "to_pos"]),
-        |w, a| w.clear(pos_at(a, "from_pos")?, pos_at(a, "to_pos")?)));
+        |w, a| w.clear(pos_at(a, "from_pos")?, pos_at(a, "to_pos")?),
+    ));
 
     tools.push(make_tool(world, io, "paste",
         "Insert a .litematic sub-schematic from the schematics directory into the active layer. Optional mirror (x/y/z) and rotate (0/90/180/270 about vertical) apply within the schematic's local box first; then its min corner lands at dest_pos. region selects one region by name (string) or zero-based index (integer); omit for all regions.",
@@ -465,10 +523,14 @@ pub fn all_tools(world: &SharedWorld, io: &Arc<dyn HarnessIo>) -> Vec<DynamicToo
         obj(json!({}), &[]),
         |w, _a| Ok(w.validate())));
 
-    tools.push(make_tool(world, io, "undo",
+    tools.push(make_tool(
+        world,
+        io,
+        "undo",
         "Revert the most recent mutating tool call. Errors (does not crash) when history is empty.",
         obj(json!({}), &[]),
-        |w, _a| w.undo()));
+        |w, _a| w.undo(),
+    ));
 
     tools
 }
@@ -476,13 +538,36 @@ pub fn all_tools(world: &SharedWorld, io: &Arc<dyn HarnessIo>) -> Vec<DynamicToo
 /// The canonical harness tool names, in registration order.
 pub fn tool_names() -> Vec<&'static str> {
     vec![
-        "inspect", "bounds", "count", "find",
-        "layer_create", "layer_delete", "layer_set_enabled", "layer_select",
-        "layer_list", "clear_layer", "copy_layer",
-        "place", "fill", "replace", "fill_weighted", "replace_weighted",
-        "shell", "hollow_shell", "outline", "line", "slope",
-        "copy", "move", "mirror", "rotate",
-        "clear", "paste", "export_litematic", "validate", "undo",
+        "inspect",
+        "bounds",
+        "count",
+        "find",
+        "layer_create",
+        "layer_delete",
+        "layer_set_enabled",
+        "layer_select",
+        "layer_list",
+        "clear_layer",
+        "copy_layer",
+        "place",
+        "fill",
+        "replace",
+        "fill_weighted",
+        "replace_weighted",
+        "shell",
+        "hollow_shell",
+        "outline",
+        "line",
+        "slope",
+        "copy",
+        "move",
+        "mirror",
+        "rotate",
+        "clear",
+        "paste",
+        "export_litematic",
+        "validate",
+        "undo",
     ]
 }
 
@@ -490,16 +575,23 @@ pub fn tool_names() -> Vec<&'static str> {
 mod tests {
     use super::*;
     use crate::io::NullIo;
+    use crate::litematic_io::RegionSelector;
 
     #[test]
     fn every_named_tool_is_registered_once() {
         let world = shared_world(World::new());
         let io: Arc<dyn HarnessIo> = Arc::new(NullIo);
         let tools = all_tools(&world, &io);
-        let names: Vec<String> = tools.iter().map(|t| t.name().as_str().to_string()).collect();
+        let names: Vec<String> = tools
+            .iter()
+            .map(|t| t.name().as_str().to_string())
+            .collect();
         assert_eq!(names.len(), tool_names().len());
         for expected in tool_names() {
-            assert!(names.iter().any(|n| n == expected), "missing tool {expected}");
+            assert!(
+                names.iter().any(|n| n == expected),
+                "missing tool {expected}"
+            );
         }
     }
 

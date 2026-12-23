@@ -96,12 +96,16 @@ pub fn build_agent(
 }
 
 fn exported(world: &SharedWorld) -> Option<PathBuf> {
-    let guard = world.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let guard = world
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     guard.exported_path().map(PathBuf::from)
 }
 
 fn block_count(world: &SharedWorld) -> usize {
-    let guard = world.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let guard = world
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     guard.composite().len()
 }
 
@@ -147,9 +151,9 @@ pub async fn run_session(
             break;
         }
         prompt = if config.interactive {
-            match io.read_line(
-                "Additional direction for the model (empty = continue automatically): ",
-            ) {
+            match io
+                .read_line("Additional direction for the model (empty = continue automatically): ")
+            {
                 None => {
                     return Err(SessionError(
                         "ended by user before export_litematic was called".to_string(),
