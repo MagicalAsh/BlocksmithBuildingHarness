@@ -640,7 +640,7 @@ pub fn all_tools(world: &SharedWorld, io: &Arc<dyn HarnessIo>) -> Vec<DynamicToo
         |w, a| w.export_litematic(&str_at(a, "path")?)));
 
     tools.push(make_tool(world, io, "validate",
-        "Check every layer and the composite: blocks in bounds, ids valid, no floating blocks (no face neighbour). Returns {ok, errors, warnings}; remaining barrier blocks warn.",
+        "Check every layer for blocks outside world bounds and invalid IDs. Returns {ok, errors, warnings}; barrier blocks in the composite produce warnings.",
         obj(json!({}), &[]),
         |w, _a| Ok(w.validate())));
 

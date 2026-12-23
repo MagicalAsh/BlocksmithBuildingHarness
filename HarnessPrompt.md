@@ -135,11 +135,9 @@ not any individual layer.
   of enabled layers) to a valid `.litematic` file (gzip-compressed NBT).
   This is the deliverable format — the file must load in Minecraft via World
   Edit / the Litematic mod.
-- **`validate()`** — Check the whole world: all blocks in bounds, all IDs
-  valid, and (optional heuristic) flag fully-floating blocks with no
-  **6-face neighbors** (blocks sharing a face, not edges or corners). Validate
-  every layer individually and the composite. Returns `{ok, errors}`. Also
-  emit a **warning** (not an error) if any `barrier` blocks remain — that
+- **`validate()`** — Check every layer for blocks outside world bounds and
+  invalid IDs. Returns `{ok, errors, warnings}`. Also emit a **warning** (not
+  an error) if any `barrier` blocks remain in the composite — that
   usually means a filler shape was never resolved by `replace_weighted`.
 - **`undo()`** — Revert the most recent mutating tool call, restoring the
   world to its state before that call. Keep a stack of at least the last
@@ -242,11 +240,9 @@ not any individual layer.
   of enabled layers) to a valid `.litematic` file (gzip-compressed NBT).
   This is the deliverable format — the file must load in Minecraft via World
   Edit / the Litematic mod.
-- **`validate()`** — Check the whole world: all blocks in bounds, all IDs
-  valid, and (optional heuristic) flag fully-floating blocks with no
-  **6-face neighbors** (blocks sharing a face, not edges or corners). Validate
-  every layer individually and the composite. Returns `{ok, errors}`. Also
-  emit a **warning** (not an error) if any `barrier` blocks remain — that
+- **`validate()`** — Check every layer for blocks outside world bounds and
+  invalid IDs. Returns `{ok, errors, warnings}`. Also emit a **warning** (not
+  an error) if any `barrier` blocks remain in the composite — that
   usually means a filler shape was never resolved by `replace_weighted`.
 - **`undo()`** — Revert the most recent mutating tool call, restoring the
   world to its state before that call. Keep a stack of at least the last

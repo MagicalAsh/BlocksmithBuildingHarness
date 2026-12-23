@@ -1283,9 +1283,8 @@ impl World {
 
     // -- utility ------------------------------------------------------------
 
-    /// `validate()` — bounds/id checks per layer plus floating-block
-    /// heuristics (6-face neighbours) per layer and for the composite.
-    /// Remaining `barrier` blocks produce a warning, not an error.
+    /// `validate()` — bounds/id checks for every layer. Remaining `barrier`
+    /// blocks in the composite produce a warning, not an error.
     pub fn validate(&self) -> Value {
         let mut errors: Vec<String> = Vec::new();
         let mut total_errors: usize = 0;
@@ -1325,42 +1324,14 @@ impl World {
                         ),
                     );
                 }
-                if !has_face_neighbor(&layer.blocks, *pos) {
-                    add(
-                        &mut errors,
-                        &mut total_errors,
-                        format!(
-                            "layer '{}': floating {} at {} has no face-adjacent neighbour",
-                            layer.name,
-                            display_block(block),
-                            fmt_pos(*pos)
-                        ),
-                    );
-                }
             }
         }
 
         let composite = self.composite();
-        let mut positions: Vec<Pos> = composite.keys().copied().collect();
-        positions.sort();
-        let mut barriers = 0usize;
-        for pos in &positions {
-            let block = &composite[pos];
-            if block == "minecraft:barrier" {
-                barriers += 1;
-            }
-            if !has_face_neighbor(&composite, *pos) {
-                add(
-                    &mut errors,
-                    &mut total_errors,
-                    format!(
-                        "composite: floating {} at {} has no face-adjacent neighbour",
-                        display_block(block),
-                        fmt_pos(*pos)
-                    ),
-                );
-            }
-        }
+        let barriers = composite
+            .values()
+            .filter(|block| block.as_str() == "minecraft:barrier")
+            .count();
 
         let mut warnings: Vec<String> = Vec::new();
         if barriers > 0 {
@@ -1483,19 +1454,6 @@ fn occupied_bounds(blocks: &HashMap<Pos, String>) -> Option<[i32; 6]> {
         }
     }
     Some([min[0], min[1], min[2], max[0], max[1], max[2]])
-}
-
-fn has_face_neighbor(blocks: &HashMap<Pos, String>, pos: Pos) -> bool {
-    const DIRS: [Pos; 6] = [
-        [1, 0, 0],
-        [-1, 0, 0],
-        [0, 1, 0],
-        [0, -1, 0],
-        [0, 0, 1],
-        [0, 0, -1],
-    ];
-    DIRS.iter()
-        .any(|d| blocks.contains_key(&[pos[0] + d[0], pos[1] + d[1], pos[2] + d[2]]))
 }
 
 /// Validate a weighted palette: 1..=8 entries, weights in `[0,100]`, at
@@ -1745,25 +1703,40 @@ mod tests {
     }
 
     #[test]
-    fn validate_flags_isolated_floating_but_ignores_barrier_as_warning() {
+    fn validate_allows_isolated_blocks_across_layers_and_warns_for_barriers() {
         let mut w = World::new();
         w.place("stone", [0, 0, 0]).unwrap();
-        // Isolated block: no face neighbour in its layer or the composite.
-        let v = w.validate();
-        assert_eq!(v["ok"], false);
-        assert!(v["errors"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|e| e.as_str().unwrap().contains("floating")));
-        // A face-adjacent barrier fixes floating and only warns.
-        w.place("barrier", [1, 0, 0]).unwrap();
+        w.layer_create("l1").unwrap();
+        w.layer_select("l1").unwrap();
+        w.place("glass", [4, 0, 0]).unwrap();
+        w.layer_set_enabled("l1", false).unwrap();
+        w.layer_select("default").unwrap();
+        w.place("barrier", [8, 0, 0]).unwrap();
+
         let v = w.validate();
         assert_eq!(v["ok"], true);
+        assert!(v["errors"].as_array().unwrap().is_empty());
         assert!(v["warnings"]
             .as_array()
             .unwrap()
             .iter()
             .any(|e| e.as_str().unwrap().contains("barrier")));
+    }
+
+    #[test]
+    fn validate_catches_injected_invalid_block_id() {
+        let mut w = World::new();
+        w.layers[0]
+            .blocks
+            .insert([0, 0, 0], "minecraft:not_a_block".into());
+
+        let v = w.validate();
+
+        assert_eq!(v["ok"], false);
+        assert!(v["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e.as_str().unwrap().contains("invalid block id")));
     }
 }
