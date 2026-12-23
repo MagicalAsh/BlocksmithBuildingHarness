@@ -1,0 +1,32 @@
+[package]
+name = "minecraft-render"
+version = "0.1.0"
+edition = "2021"
+description = "Bevy-based voxel renderer for the Minecraft build harness (native and WASM)"
+license = "MIT"
+
+[features]
+default = []
+# Native PNG capture (offscreen render + readback + PNG encoding).
+# Not needed for the interactive/WASM renderer used by a web UI.
+png-capture = ["dep:image"]
+
+[dependencies]
+bevy = { version = "0.20.1", default-features = false, features = [
+    "3d_api",
+    "bevy_asset",
+    "bevy_camera",
+    "bevy_color",
+    "bevy_core_pipeline",
+    "bevy_gizmos",
+    "bevy_image",
+    "bevy_light",
+    "bevy_mesh",
+    "bevy_pbr",
+    "bevy_render",
+    "bevy_window",
+    "bevy_winit",
+    "default_app",
+    "std",
+] }
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
