@@ -1,7 +1,7 @@
 //! Command-line entry point.
 //!
 //! ```text
-//! minecraft-build-harness [--prompt FILE] [--output PATH]
+//! minecraft-build-harness [--env-file FILE] [--prompt FILE] [--output PATH]
 //!                         [--schematics DIR] [--max-turns N] [--max-rounds N]
 //!                         [--web]
 //!                         [PROMPT TEXT...]
@@ -21,6 +21,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 struct Cli {
+    env_file: Option<PathBuf>,
     prompt_file: Option<PathBuf>,
     prompt_text: Option<String>,
     output: String,
@@ -34,6 +35,7 @@ const USAGE: &str = "\
 Usage: minecraft-build-harness [OPTIONS] [PROMPT...]
 
 Options:
+  --env-file <FILE>   Load environment variables from FILE instead of .env
   --prompt <FILE>     Read the initial build prompt from FILE (headless mode)
   --output <PATH>     Schematic path for export_litematic (default: build.litematic)
   --schematics <DIR>  Directory paste resolves .litematic names in (default: schematics)
@@ -42,11 +44,13 @@ Options:
   --web               Start the localhost browser UI (build with --features web)
   -h, --help          Show this help
 
-Environment: OPENAI_BASE_URL, OPENAI_API_KEY, MODEL (loaded from .env if present).
+Environment: OPENAI_BASE_URL, OPENAI_API_KEY, MODEL (loaded from .env if present,
+             or from --env-file FILE).
 ";
 
 fn parse_args(args: &[String]) -> Result<Cli, String> {
     let mut cli = Cli {
+        env_file: None,
         prompt_file: None,
         prompt_text: None,
         output: "build.litematic".to_string(),
@@ -67,6 +71,7 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
         };
         match arg.as_str() {
             "-h" | "--help" => return Err(USAGE.to_string()),
+            "--env-file" => cli.env_file = Some(PathBuf::from(take_value("--env-file", &mut i)?)),
             "--prompt" => cli.prompt_file = Some(PathBuf::from(take_value("--prompt", &mut i)?)),
             "--output" => cli.output = take_value("--output", &mut i)?,
             "--schematics" => cli.schematics = take_value("--schematics", &mut i)?,
@@ -123,7 +128,12 @@ async fn run() -> Result<(), String> {
         }
     };
 
-    let _ = dotenvy::dotenv();
+    if let Some(path) = &cli.env_file {
+        dotenvy::from_path(path)
+            .map_err(|error| format!("cannot load environment file {}: {error}", path.display()))?;
+    } else {
+        let _ = dotenvy::dotenv();
+    }
 
     if cli.web {
         #[cfg(feature = "web")]

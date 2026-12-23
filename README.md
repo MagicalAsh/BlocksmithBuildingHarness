@@ -11,7 +11,8 @@ Minecraft through WorldEdit / the Litematica mod.
 ## Quick start
 
 Configuration comes from the environment (loaded from `.env` when
-present, see `LOCAL_ENVIRONMENT.md`):
+present, or from the file supplied with `--env-file`; see
+`LOCAL_ENVIRONMENT.md`):
 
 - `OPENAI_BASE_URL` — OpenAI-compatible endpoint (local Qwen via Strata)
 - `OPENAI_API_KEY`
@@ -38,7 +39,8 @@ until export:
 .\target\debug\minecraft-build-harness.exe --prompt house.txt --output house.litematic
 ```
 
-Options: `--prompt <FILE>`, `--output <PATH>` (default
+Options: `--env-file <FILE>` (use this file instead of `.env`),
+`--prompt <FILE>`, `--output <PATH>` (default
 `build.litematic`), `--schematics <DIR>` (default `schematics`, where
 `paste` resolves `.litematic` names), `--max-turns <N>`,
 `--max-rounds <N>`, plus an optional positional prompt.
@@ -71,12 +73,13 @@ cargo run --features web -- --web
 
 Open the printed `http://127.0.0.1:8080/` address. Set `WEB_PORT` to choose
 another local port. Configure `MODEL`, `OPENAI_BASE_URL`, and
-`OPENAI_API_KEY` as for CLI runs (a `.env` file is loaded automatically).
+`OPENAI_API_KEY` as for CLI runs (a `.env` file is loaded automatically, or
+select another file with `--env-file <FILE>`).
 The usual `--output`, `--schematics`, `--max-turns`, and `--max-rounds`
 options also apply, for example:
 
 ```powershell
-cargo run --features web -- --web --output builds\garden.litematic
+cargo run --features web -- --web --env-file configs\local.env --output builds\garden.litematic
 ```
 
 Submit another prompt while the agent is working to queue direction for its
