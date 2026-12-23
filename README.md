@@ -109,7 +109,7 @@ from Minecraft. Resource packs that only override a few vanilla assets may
 not include the base Minecraft models/textures those overrides depend on;
 unsupported model features such as UV locking, animated textures, and
 biome/entity tinting are not reproduced. ZIP64 and archives above the size
-limits are rejected.
+limits (64 MiB compressed, 128 MiB expanded, or 20,000 entries) are rejected.
 
 In PowerShell, configure a default pack before launching with:
 

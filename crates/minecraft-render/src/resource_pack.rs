@@ -18,7 +18,7 @@ use zip::ZipArchive;
 const MAX_ARCHIVE: usize = 64 * 1024 * 1024;
 const MAX_TOTAL: u64 = 128 * 1024 * 1024;
 const MAX_ENTRY: u64 = 16 * 1024 * 1024;
-const MAX_ENTRIES: usize = 10_000;
+const MAX_ENTRIES: usize = 20_000;
 const MAX_TEXTURE_DIMENSION: u32 = 1024;
 const MAX_TEXTURE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_DEPTH: usize = 64;
@@ -351,7 +351,7 @@ fn zip_entry_count(bytes: &[u8]) -> Result<usize, String> {
         }
         let count = word(10) as usize;
         if count > MAX_ENTRIES {
-            return Err("ZIP contains more than 10000 entries".into());
+            return Err(format!("ZIP contains more than {MAX_ENTRIES} entries"));
         }
         let dword = |offset: usize| {
             u32::from_le_bytes(bytes[pos + offset..pos + offset + 4].try_into().unwrap())
@@ -819,6 +819,23 @@ mod tests {
         too_many[end + 8..end + 10].copy_from_slice(&count);
         too_many[end + 10..end + 12].copy_from_slice(&count);
         assert!(ResourcePack::from_zip(&too_many).is_err());
+    }
+
+    #[test]
+    fn accepts_asset_archives_with_more_than_ten_thousand_entries() {
+        let files: Vec<_> = (0..12_000)
+            .map(|index| (format!("asset/{index}"), b"".as_slice()))
+            .collect();
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data) in &files {
+            writer
+                .start_file(name, SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(data).unwrap();
+        }
+        let bytes = writer.finish().unwrap().into_inner();
+
+        assert!(ResourcePack::from_zip(&bytes).is_ok());
     }
 
     #[test]
