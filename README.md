@@ -92,7 +92,8 @@ Submit another prompt while the agent is working to queue direction for its
 next round; without queued direction it continues automatically. When the
 agent calls `request_feedback`, the question appears above the prompt field
 and the next submitted prompt is delivered as the answer, resuming the active
-agent turn. Once the
+agent turn. Select **Stop agent** to cancel the active run; the current world
+remains visible, and a later build starts a fresh world. Once the
 agent successfully exports to the configured output path, use **Download
 schematic**. Drag to orbit, right-drag (or Shift-drag) to pan, and scroll to
 zoom. The preview uses full cubes with flat block colours by default

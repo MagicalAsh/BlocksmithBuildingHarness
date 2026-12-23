@@ -373,6 +373,12 @@ struct StateResponse {
     events: Vec<UiEvent>,
 }
 
+#[derive(Debug, Serialize)]
+struct StopResponse {
+    stopping: bool,
+    message: &'static str,
+}
+
 #[derive(Serialize)]
 struct SceneVoxel {
     pos: [i32; 3],
@@ -445,6 +451,7 @@ pub async fn serve(
         .route("/renderer/minecraft_render.js", get(renderer_script))
         .route("/renderer/minecraft_render_bg.wasm", get(renderer_wasm))
         .route("/api/prompt", post(prompt_handler))
+        .route("/api/stop", post(stop_handler))
         .route("/api/render.png", get(render_handler))
         .route("/api/download", get(download_handler))
         .with_state(state);
@@ -523,16 +530,7 @@ async fn clear_resource_pack(
     State(state): State<WebState>,
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
-    if headers
-        .get("x-requested-with")
-        .and_then(|v| v.to_str().ok())
-        != Some("MinecraftBuildHarness")
-    {
-        return Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            "missing request header".to_string(),
-        ));
-    }
+    require_web_request_header(&headers)?;
     *state
         .0
         .io
@@ -541,6 +539,20 @@ async fn clear_resource_pack(
         .unwrap_or_else(PoisonError::into_inner) = None;
     state.0.io.pack_revision.fetch_add(1, Ordering::SeqCst);
     Ok(StatusCode::NO_CONTENT)
+}
+
+fn require_web_request_header(headers: &HeaderMap) -> Result<(), ApiError> {
+    if headers
+        .get("x-requested-with")
+        .and_then(|value| value.to_str().ok())
+        != Some("MinecraftBuildHarness")
+    {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "missing request header".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 async fn renderer_script() -> Result<Response, ApiError> {
@@ -746,7 +758,7 @@ async fn state_handler(State(state): State<WebState>) -> Json<StateResponse> {
         state.0.output_path.is_file(),
     );
     Json(StateResponse {
-        running: data.phase == "running",
+        running: matches!(data.phase.as_str(), "running" | "stopping"),
         completed: data.phase == "completed",
         phase: data.phase,
         download_ready: ready,
@@ -773,6 +785,13 @@ async fn prompt_handler(
         .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
     let mut control = state.0.control.lock().await;
     if control.active {
+        if state.0.io.snapshot().phase == "stopping" {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "the agent is stopping; wait for it to finish before sending another prompt"
+                    .to_string(),
+            ));
+        }
         return match state.0.io.submit_prompt(prompt) {
             PromptDisposition::Feedback => Ok(Json(PromptResponse {
                 started: false,
@@ -846,12 +865,7 @@ async fn prompt_handler(
             ),
             Err(error) => ("error", Some(error.to_string())),
         };
-        let mut control = inner.control.lock().await;
-        inner.io.set_phase(phase, error.clone());
-        if let Some(message) = error {
-            inner.io.record("error", message, false);
-        }
-        control.active = false;
+        finish_run(&inner, phase, error).await;
     });
 
     Ok(Json(PromptResponse {
@@ -859,6 +873,54 @@ async fn prompt_handler(
         queued: false,
         message: "Build started.",
     }))
+}
+
+async fn finish_run(inner: &WebInner, phase: &'static str, error: Option<String>) {
+    let mut control = inner.control.lock().await;
+    if inner.io.snapshot().phase == "stopping" {
+        inner.io.set_phase("stopped", None);
+        inner.io.record("status", "Agent stopped by user.", false);
+    } else {
+        inner.io.set_phase(phase, error.clone());
+        if let Some(message) = error {
+            inner.io.record("error", message, false);
+        }
+    }
+    control.active = false;
+}
+
+async fn stop_handler(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+) -> Result<(StatusCode, Json<StopResponse>), ApiError> {
+    require_web_request_header(&headers)?;
+    let control = state.0.control.lock().await;
+    if !control.active {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "there is no active agent run to stop".to_string(),
+        ));
+    }
+
+    if state.0.io.snapshot().phase == "stopping" {
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(StopResponse {
+                stopping: true,
+                message: "The agent is already stopping.",
+            }),
+        ));
+    }
+
+    state.0.io.set_phase("stopping", None);
+    state.0.io.cancel_session();
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(StopResponse {
+            stopping: true,
+            message: "Stopping the agent.",
+        }),
+    ))
 }
 
 async fn render_handler(
@@ -922,6 +984,35 @@ mod tests {
     use super::*;
     use crate::world::World;
 
+    fn test_state() -> WebState {
+        WebState(Arc::new(WebInner {
+            world: RwLock::new(crate::tools::shared_world(World::new())),
+            io: Arc::new(WebIo::new()),
+            control: AsyncMutex::new(RunControl::default()),
+            render_lock: AsyncMutex::new(()),
+            output_path: PathBuf::from("build.litematic"),
+            output_string: "build.litematic".to_string(),
+            schematics_dir: "schematics".to_string(),
+            model_name: "test-model".to_string(),
+            max_turns: 1,
+            max_rounds: 1,
+        }))
+    }
+
+    fn stop_headers() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-requested-with",
+            HeaderValue::from_static("MinecraftBuildHarness"),
+        );
+        headers
+    }
+
+    async fn mark_run_active(state: &WebState) {
+        state.0.io.set_phase("running", None);
+        state.0.control.lock().await.active = true;
+    }
+
     #[test]
     fn prompt_validation_trims_and_rejects_empty_or_oversized_input() {
         assert_eq!(
@@ -968,6 +1059,110 @@ mod tests {
             ..valid
         })
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn stop_requires_header_and_an_active_run() {
+        let state = test_state();
+        let missing_header = match stop_handler(State(state.clone()), HeaderMap::new()).await {
+            Err(error) => error,
+            Ok(_) => panic!("stop without the required header should be rejected"),
+        };
+        assert_eq!(missing_header.0, StatusCode::BAD_REQUEST);
+
+        let inactive = match stop_handler(State(state), stop_headers()).await {
+            Err(error) => error,
+            Ok(_) => panic!("stopping an inactive run should be rejected"),
+        };
+        assert_eq!(inactive.0, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn stop_cancels_feedback_wait_and_preserves_a_stopped_phase() {
+        let state = test_state();
+        mark_run_active(&state).await;
+        let inner = state.0.clone();
+        let worker = tokio::spawn(async move {
+            tokio::select! {
+                _ = inner.io.session_cancelled() => {}
+                _ = inner.io.request_feedback("Which side should the entrance face?") => {
+                    panic!("feedback unexpectedly received an answer")
+                }
+            }
+            finish_run(&inner, "error", Some("cancelled".to_string())).await;
+        });
+
+        while state.0.io.snapshot().feedback_question.is_none() {
+            tokio::task::yield_now().await;
+        }
+        let (status, Json(response)) = stop_handler(State(state.clone()), stop_headers())
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert!(response.stopping);
+        assert_eq!(state.0.io.snapshot().phase, "stopping");
+        assert!(state.0.control.lock().await.active);
+
+        worker.await.unwrap();
+        let data = state.0.io.snapshot();
+        assert_eq!(data.phase, "stopped");
+        assert!(data.error.is_none());
+        assert!(data.feedback_question.is_none());
+        assert!(!state.0.control.lock().await.active);
+
+        state.0.io.reset();
+        assert_eq!(state.0.io.snapshot().phase, "idle");
+        let cancellation = state.0.io.session_cancelled();
+        tokio::pin!(cancellation);
+        tokio::select! {
+            biased;
+            _ = &mut cancellation => panic!("a new run inherited the old cancellation"),
+            _ = tokio::task::yield_now() => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_stop_is_safe_and_prompts_are_rejected_while_stopping() {
+        let state = test_state();
+        mark_run_active(&state).await;
+
+        for expected in ["Stopping the agent.", "The agent is already stopping."] {
+            let (status, Json(response)) = stop_handler(State(state.clone()), stop_headers())
+                .await
+                .unwrap();
+            assert_eq!(status, StatusCode::ACCEPTED);
+            assert_eq!(response.message, expected);
+        }
+
+        let prompt_error = match prompt_handler(
+            State(state.clone()),
+            Json(PromptRequest {
+                prompt: "add a doorway".to_string(),
+            }),
+        )
+        .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("directions should be rejected while the run is stopping"),
+        };
+        assert_eq!(prompt_error.0, StatusCode::CONFLICT);
+        assert!(state.0.io.directions.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stop_and_completion_race_has_one_serialized_outcome() {
+        let state = test_state();
+        mark_run_active(&state).await;
+        let stop = stop_handler(State(state.clone()), stop_headers());
+        let finish = finish_run(&state.0, "completed", None);
+        let (stop_result, ()) = tokio::join!(stop, finish);
+
+        assert!(!state.0.control.lock().await.active);
+        match (stop_result, state.0.io.snapshot().phase.as_str()) {
+            (Ok((StatusCode::ACCEPTED, _)), "stopped") => {}
+            (Err(ApiError(StatusCode::CONFLICT, _)), "completed") => {}
+            (result, phase) => panic!("unexpected stop/completion outcome: {result:?}, {phase}"),
+        }
     }
 
     #[test]

@@ -55,11 +55,16 @@ button, textarea { font: inherit; }
 .prompt-form textarea:focus { border-color: rgba(196,240,111,.65); box-shadow: 0 0 0 3px rgba(196,240,111,.07); }
 .prompt-form textarea::placeholder { color: #687267; }
 .form-footer { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 11px; }
+.form-actions { display: flex; align-items: center; gap: 8px; }
 #prompt-hint { color: var(--soft); font-size: 10px; }
 .send-button { display: inline-flex; align-items: center; gap: 17px; padding: 10px 12px 10px 15px; border: 0; border-radius: 6px; background: var(--green); color: #1a2313; font: 700 11px 'DM Sans', sans-serif; cursor: pointer; transition: transform .18s, filter .18s; }
 .send-button:hover { filter: brightness(1.08); transform: translateY(-1px); }
 .send-button b { font-size: 15px; font-weight: 500; }
 .send-button:disabled { cursor: wait; opacity: .65; transform: none; }
+.stop-button { display: inline-flex; min-height: 34px; align-items: center; padding: 0 11px; border: 1px solid rgba(237,155,132,.3); border-radius: 6px; background: rgba(237,155,132,.07); color: #edaa96; font: 600 10px 'DM Sans', sans-serif; cursor: pointer; }
+.stop-button:hover:not(:disabled) { background: rgba(237,155,132,.14); }
+.stop-button:disabled { cursor: wait; opacity: .65; }
+.stop-button[hidden] { display: none; }
 .form-error { min-height: 14px; margin: 7px 0 0; color: #ed9b84; font-size: 11px; }
 .panel-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-top: 12px; padding-top: 17px; border-top: 1px solid var(--line); }
 .panel-footer > span { display: flex; align-items: center; gap: 7px; color: var(--soft); font-size: 10px; }
@@ -85,6 +90,9 @@ button, textarea { font: inherit; }
 .phase-pill { display: inline-flex; align-items: center; gap: 7px; padding: 6px 9px; border: 1px solid var(--line); border-radius: 99px; color: #a4afa0; font: 9px var(--mono); text-transform: uppercase; letter-spacing: .06em; }
 .phase-pill.running { color: var(--green); border-color: rgba(196,240,111,.23); }
 .phase-pill.running i { background: var(--green); animation: pulse 1.4s infinite; }
+.phase-pill.stopping { color: #edaa96; border-color: rgba(237,155,132,.25); }
+.phase-pill.stopping i { background: #edaa96; animation: pulse 1.1s infinite; }
+.phase-pill.stopped { color: var(--muted); }
 .phase-pill.completed { color: var(--green); }
 .phase-pill.completed i { background: var(--green); }
 .phase-pill.error { color: #ed9b84; border-color: rgba(237,155,132,.25); }

@@ -3,6 +3,7 @@
   const promptBox = document.querySelector('#prompt');
   const promptLabel = document.querySelector('#prompt-label');
   const feedbackQuestion = document.querySelector('#feedback-question');
+  const stopButton = document.querySelector('#stop');
   const sendButton = document.querySelector('#send');
   const sendLabel = sendButton.querySelector('span');
   const promptHint = document.querySelector('#prompt-hint');
@@ -38,6 +39,9 @@
   let syncingPack = false;
   let renderer = null;
   let drag = null;
+  let promptBusy = false;
+  let stopBusy = false;
+  let runStopping = false;
 
   function errorText(error, fallback) {
     return (error && error.message) || (typeof error === 'string' && error) || fallback;
@@ -248,8 +252,13 @@
     const question = typeof state.feedback_question === 'string' ? state.feedback_question : '';
     feedbackQuestion.hidden = !question;
     feedbackQuestion.textContent = question;
+    runStopping = state.phase === 'stopping';
+    stopButton.hidden = !state.running;
+    stopButton.disabled = runStopping || stopBusy;
+    stopButton.textContent = runStopping ? 'Stopping…' : 'Stop agent';
+    sendButton.disabled = runStopping || promptBusy;
     phasePill.className = `phase-pill ${state.phase}`;
-    const labels = { idle: 'Waiting', running: question ? 'Feedback needed' : 'Building', completed: 'Complete', error: 'Needs attention' };
+    const labels = { idle: 'Waiting', running: question ? 'Feedback needed' : 'Building', stopping: 'Stopping', stopped: 'Stopped', completed: 'Complete', error: 'Needs attention' };
     phasePill.innerHTML = `<i></i> ${labels[state.phase] || state.phase}`;
     promptLabel.textContent = question ? 'YOUR FEEDBACK' : 'DESCRIBE YOUR BUILD';
     sendLabel.textContent = question ? 'Send feedback' : state.running ? 'Send direction' : 'Start building';
@@ -259,6 +268,8 @@
     download.classList.toggle('disabled', !state.download_ready);
     download.setAttribute('aria-disabled', String(!state.download_ready));
     if (state.completed) document.querySelector('#world-name').textContent = 'Build complete';
+    else if (state.phase === 'stopping') document.querySelector('#world-name').textContent = 'Stopping agent';
+    else if (state.phase === 'stopped') document.querySelector('#world-name').textContent = 'Build stopped';
     else if (question) document.querySelector('#world-name').textContent = 'Waiting for feedback';
     else if (state.running) document.querySelector('#world-name').textContent = 'Agent at work';
     else document.querySelector('#world-name').textContent = 'Untitled build';
@@ -295,12 +306,14 @@
 
   form.addEventListener('submit', async event => {
     event.preventDefault();
+    if (runStopping) return;
     formError.textContent = '';
     const prompt = promptBox.value.trim();
     if (!prompt) {
       formError.textContent = 'Write a prompt before sending.';
       return;
     }
+    promptBusy = true;
     sendButton.disabled = true;
     try {
       const response = await fetch('/api/prompt', {
@@ -315,7 +328,30 @@
     } catch (error) {
       formError.textContent = error.message || 'Could not send prompt.';
     } finally {
-      sendButton.disabled = false;
+      promptBusy = false;
+      sendButton.disabled = runStopping;
+    }
+  });
+
+  stopButton.addEventListener('click', async () => {
+    if (stopBusy || runStopping) return;
+    stopBusy = true;
+    stopButton.disabled = true;
+    formError.textContent = '';
+    try {
+      const response = await fetch('/api/stop', {
+        method: 'POST', headers: { 'X-Requested-With': 'MinecraftBuildHarness' },
+      });
+      await checkResponse(response, 'Could not stop the agent');
+      const body = await response.json().catch(() => ({}));
+      formError.textContent = body.message || 'Stopping the agent.';
+      formError.dataset.kind = 'run';
+      await pollState();
+    } catch (error) {
+      formError.textContent = error.message || 'Could not stop the agent.';
+    } finally {
+      stopBusy = false;
+      stopButton.disabled = runStopping;
     }
   });
 

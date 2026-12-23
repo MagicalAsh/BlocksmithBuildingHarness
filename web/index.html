@@ -37,7 +37,10 @@
         <textarea id="prompt" name="prompt" maxlength="4000" placeholder="A cozy hillside cabin with a stone chimney..." required></textarea>
         <div class="form-footer">
           <span id="prompt-hint">Be as specific as you like</span>
-          <button id="send" class="send-button" type="submit"><span>Start building</span><b aria-hidden="true">↗</b></button>
+          <div class="form-actions">
+            <button id="stop" class="stop-button" type="button" hidden>Stop agent</button>
+            <button id="send" class="send-button" type="submit"><span>Start building</span><b aria-hidden="true">↗</b></button>
+          </div>
         </div>
         <p id="form-error" class="form-error" role="alert"></p>
       </form>
