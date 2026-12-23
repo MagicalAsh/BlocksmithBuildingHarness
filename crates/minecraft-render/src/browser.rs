@@ -116,7 +116,7 @@ pub fn set_camera(
         .iter()
         .all(|value| value.is_finite())
         && distance > 0.0
-        && (-89.0..=89.0).contains(&pitch)
+        && (-90.0..=90.0).contains(&pitch)
     {
         CAMERA.with(|camera| {
             camera.set(OrbitCamera {
@@ -149,8 +149,13 @@ fn update_camera(mut cameras: Query<&mut Transform, With<Camera3d>>) {
         -yaw.cos() * pitch.cos(),
     );
     let target = Vec3::from_array(camera.target);
+    let up = if camera.pitch.abs() > 89.0 {
+        Vec3::Z
+    } else {
+        Vec3::Y
+    };
     for mut transform in &mut cameras {
-        *transform = Transform::from_translation(target - forward * camera.distance)
-            .looking_at(target, Vec3::Y);
+        *transform =
+            Transform::from_translation(target - forward * camera.distance).looking_at(target, up);
     }
 }

@@ -66,6 +66,8 @@ button, textarea, select { font: inherit; }
 .tool-field .event-message { max-height: 24vh; overflow: auto; }
 .tool-failed { color: #ed9b84; }
 .tool-pending { margin: 9px 0 0; color: var(--muted); font: 10px var(--mono); }
+.tool-action { margin-top: 10px; padding: 7px 10px; border: 1px solid rgba(196,240,111,.3); border-radius: 6px; background: rgba(196,240,111,.05); color: var(--green); font-size: 10px; cursor: pointer; }
+.tool-action:hover { background: rgba(196,240,111,.12); }
 .prompt-form { padding-top: 18px; border-top: 1px solid var(--line); }
 .feedback-question { padding: 10px 12px; margin: 0 0 14px; border: 1px solid rgba(196,240,111,.2); border-radius: 7px; background: rgba(196,240,111,.045); color: #dce8ca; font-size: 12px; line-height: 1.5; white-space: pre-wrap; }
 .feedback-question[hidden] { display: none; }

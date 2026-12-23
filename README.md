@@ -114,6 +114,10 @@ approximation rather than a full Minecraft renderer. Camera movement is
 rendered locally at the browser's animation-frame rate; voxel data is
 refreshed only when the world changes.
 
+Expand a successful `render` call in the build log and choose **View viewpoint**
+to move the current world view to that call's camera position and orientation.
+The world may have changed since the call; no rendered image is stored.
+
 Use **Load resource pack** to choose a Java Edition resource-pack `.zip` in
 the browser, or set `DEFAULT_RESOURCE_PACK` to a ZIP path before starting the
 server to load a default pack automatically. The equivalent

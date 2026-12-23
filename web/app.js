@@ -307,6 +307,15 @@
     if (card.result) {
       const failed = isToolError(card.result.response);
       appendToolField(details, 'Response', card.result.response, failed);
+      const viewpoint = name === 'render' && !failed ? renderViewpoint(card.result.response) : null;
+      if (viewpoint) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'tool-action';
+        button.textContent = 'View viewpoint';
+        button.addEventListener('click', () => moveToViewpoint(viewpoint));
+        details.append(button);
+      }
     } else {
       const pending = document.createElement('p');
       pending.className = 'tool-pending';
@@ -315,6 +324,28 @@
     }
     item.append(summary, details);
     return item;
+  }
+
+  function renderViewpoint(response) {
+    try {
+      const value = JSON.parse(response);
+      if (!Array.isArray(value.camera_pos) || value.camera_pos.length !== 3 ||
+          !value.camera_pos.every(Number.isFinite) || !Number.isFinite(value.yaw) ||
+          !Number.isFinite(value.pitch) || Math.abs(value.pitch) > 90) return null;
+      return { position: value.camera_pos, yaw: value.yaw % 360, pitch: value.pitch };
+    } catch {
+      return null;
+    }
+  }
+
+  function moveToViewpoint(camera) {
+    const yaw = camera.yaw * Math.PI / 180;
+    const pitch = camera.pitch * Math.PI / 180;
+    const direction = [-Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), -Math.cos(yaw) * Math.cos(pitch)];
+    view.target = camera.position.map((coordinate, index) => coordinate + direction[index] * view.distance);
+    view.yaw = camera.yaw;
+    view.pitch = camera.pitch;
+    requestDraw();
   }
 
   function toolTipClasses(name, result) {
@@ -530,7 +561,7 @@
       view.target[1] += dy * amount * .45;
     } else {
       view.yaw += dx * .48;
-      view.pitch = Math.max(-88, Math.min(-5, view.pitch + dy * .4));
+      view.pitch = Math.max(-89, Math.min(89, view.pitch + dy * .4));
     }
     requestDraw();
   });
