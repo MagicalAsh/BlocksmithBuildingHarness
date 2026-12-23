@@ -44,6 +44,22 @@ Options: `--prompt <FILE>`, `--output <PATH>` (default
 `--max-rounds <N>`, plus an optional positional prompt.
 `--help` prints usage.
 
+## Optional renderer
+
+The offscreen `render` tool is opt-in and is not included in the default
+build. Enable it with `cargo run --features render` (or add
+`--features render` to a Cargo build/test command). It returns a PNG image
+alongside a JSON summary, so the configured model endpoint must accept
+image inputs for the model to inspect the result. Native capture requires a
+working `wgpu` graphics adapter (a hardware or supported software adapter);
+adapter and capture failures are reported as tool errors.
+
+Call `render` with `camera_pos: [x,y,z]`, `yaw`, and `pitch`; optional
+`width` and `height` default to 512 and must each be in `16..=2048`.
+Yaw 0 looks toward -Z, 90 toward -X, and positive pitch looks upward.
+Rendering is a visual aid only: every block is shown as a full cube in one
+flat colour, so block-specific shapes and properties are not represented.
+
 ## Example session
 
 Prompt-file mode (abridged actual output):

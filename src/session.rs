@@ -51,6 +51,12 @@ pub struct SessionConfig {
 
 /// The system prompt describing the world, the rules, and the finish line.
 pub fn system_prompt(export_path: &str, schematics_dir: &str) -> String {
+    let render_line = if cfg!(feature = "render") {
+        "- If a render tool is available, use render(camera_pos, yaw, pitch) to visually check the build before finishing; yaw 0 faces -Z, positive pitch looks up.\n\
+         "
+    } else {
+        ""
+    };
     format!(
         "You build Minecraft structures by calling tools. The world bounds are \
          x[{mnx}..{mxx}], y[{mny}..{mxy}], z[{mnz}..{mxz}] (inclusive). Coordinates are [x,y,z] arrays. \
@@ -65,7 +71,7 @@ pub fn system_prompt(export_path: &str, schematics_dir: &str) -> String {
          - Build tools write to the active layer (layer_select to change it); queries read the composite of enabled layers.\n\
          - Weighted fills are deterministic per seed; use barrier as filler then replace_weighted to texture a shape.\n\
          - paste reads .litematic files from the '{schematics_dir}' directory.\n\
-         - Inspect your work with inspect/bounds/count/find, fix problems (undo reverts one mutation), and call validate before finishing.\n\
+         {render_line}- Inspect your work with inspect/bounds/count/find, fix problems (undo reverts one mutation), and call validate before finishing.\n\
          Finish by calling validate, then export_litematic with path \"{export_path}\" as your final tool call. \
          Do not stop after text only: the run succeeds only when the schematic file is exported.",
         mnx = DEFAULT_BOUNDS_MIN[0],
@@ -76,6 +82,7 @@ pub fn system_prompt(export_path: &str, schematics_dir: &str) -> String {
         mxz = DEFAULT_BOUNDS_MAX[2],
         MAX_FILL = MAX_FILL,
         MAX_SHAPE = MAX_SHAPE,
+        render_line = render_line,
         schematics_dir = schematics_dir,
         export_path = export_path,
     )
@@ -193,5 +200,9 @@ mod tests {
         assert!(p.contains("export_litematic"));
         assert!(p.contains("out.litematic"));
         assert!(p.contains("-64"));
+        #[cfg(feature = "render")]
+        assert!(p.contains("render(camera_pos, yaw, pitch)"));
+        #[cfg(not(feature = "render"))]
+        assert!(!p.contains("render(camera_pos, yaw, pitch)"));
     }
 }

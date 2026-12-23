@@ -20,7 +20,11 @@ use crate::io::HarnessIo;
 use crate::world::{
     region_selector_from_json, Axis, HarnessError, Pos, World, MAX_FILL, MAX_SHAPE,
 };
+#[cfg(feature = "render")]
+use minecraft_render::{CameraSpec, RenderScene};
 use rig::message::ToolName;
+#[cfg(feature = "render")]
+use rig::message::{DocumentSourceKind, Image, ImageMediaType, ToolResultContent};
 use rig::tool::{DynamicTool, ToolExecutionError, ToolOutput};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -579,12 +583,143 @@ pub fn all_tools(world: &SharedWorld, io: &Arc<dyn HarnessIo>) -> Vec<DynamicToo
         |w, _a| w.undo(),
     ));
 
+    #[cfg(feature = "render")]
+    tools.push(make_render_tool(world, io));
+
     tools
 }
 
-/// The canonical harness tool names, in registration order.
+/// The optional `render` tool (feature `render`): snapshot the composite
+/// world, render it headlessly with Bevy to PNG bytes, and return the
+/// image as multimodal tool content for vision-capable models. Unlike
+/// the JSON tools it releases the world lock before rendering.
+#[cfg(feature = "render")]
+fn render_args(args: &Value) -> Result<(CameraSpec, u32, u32), HarnessError> {
+    let camera_pos = pos_at(args, "camera_pos")?;
+    let yaw = args
+        .get("yaw")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| bad("argument 'yaw' must be a number"))?;
+    let pitch = args
+        .get("pitch")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| bad("argument 'pitch' must be a number"))?;
+    let width = render_dimension(args, "width")?;
+    let height = render_dimension(args, "height")?;
+    let camera = CameraSpec::new(camera_pos, yaw, pitch);
+    camera.validate().map_err(bad)?;
+    Ok((camera, width, height))
+}
+
+#[cfg(feature = "render")]
+fn render_dimension(args: &Value, name: &str) -> Result<u32, HarnessError> {
+    let Some(value) = args.get(name) else {
+        return Ok(512);
+    };
+    let dimension = value.as_u64().ok_or_else(|| {
+        bad(format!(
+            "argument '{name}' must be an integer in [16, 2048]"
+        ))
+    })?;
+    if !(16..=2048).contains(&dimension) {
+        return Err(bad(format!(
+            "argument '{name}' must be in [16, 2048], got {dimension}"
+        )));
+    }
+    Ok(dimension as u32)
+}
+
+#[cfg(feature = "render")]
+fn render_snapshot(world: &SharedWorld) -> (RenderScene, usize) {
+    let guard = world
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let scene = RenderScene::from_map(&guard.composite());
+    let blocks = scene.len();
+    (scene, blocks)
+}
+
+#[cfg(feature = "render")]
+fn report_render_error(io: &dyn HarnessIo, message: &str) {
+    io.on_tool_result("render", &json!({"error": message}));
+}
+
+#[cfg(feature = "render")]
+fn make_render_tool(world: &SharedWorld, io: &Arc<dyn HarnessIo>) -> DynamicTool {
+    let world = world.clone();
+    let io = io.clone();
+    DynamicTool::new_with_context(
+        ToolName::new("render").expect("static tool name is valid"),
+        "Render the current composite world as a PNG image from the given viewpoint, for visual verification. camera_pos is [x,y,z]; yaw 0 faces -Z and increases counter-clockwise from above; pitch is elevation in [-90,90] (positive looks up). Every block renders as a full cube in one flat colour. Optional width/height (default 512, range 16..=2048).",
+        obj(json!({
+            "camera_pos": pos_schema("Camera position [x,y,z]"),
+            "yaw": {"type": "number", "description": "Yaw in degrees; 0 faces -Z, 90 faces -X, 180 faces +Z"},
+            "pitch": {"type": "number", "minimum": -90, "maximum": 90, "description": "Pitch/elevation in degrees, positive looks up"},
+            "width": {"type": "integer", "minimum": 16, "maximum": 2048},
+            "height": {"type": "integer", "minimum": 16, "maximum": 2048},
+        }), &["camera_pos", "yaw", "pitch"]),
+        move |_context, args| {
+            let world = world.clone();
+            let io = io.clone();
+            Box::pin(async move {
+                io.on_tool_call("render", &args);
+                let (camera, width, height) = match render_args(&args) {
+                    Ok(render_args) => render_args,
+                    Err(error) => {
+                        report_render_error(io.as_ref(), &error.0);
+                        return Err(ToolExecutionError::invalid_args(error.0));
+                    }
+                };
+                let (scene, blocks) = render_snapshot(&world);
+                let camera_pos = camera.position;
+                let yaw = camera.yaw_degrees;
+                let pitch = camera.pitch_degrees;
+                let png = match tokio::task::spawn_blocking(move || {
+                    minecraft_render::render_to_png(&scene, &camera, width, height)
+                })
+                .await
+                {
+                    Ok(Ok(png)) => png,
+                    Ok(Err(message)) => {
+                        report_render_error(io.as_ref(), &message);
+                        return Err(ToolExecutionError::other(message));
+                    }
+                    Err(error) => {
+                        let message = format!("render task failed: {error}");
+                        report_render_error(io.as_ref(), &message);
+                        return Err(ToolExecutionError::other(message));
+                    }
+                };
+                let summary = json!({
+                    "tool": "render",
+                    "blocks": blocks,
+                    "width": width,
+                    "height": height,
+                    "camera_pos": camera_pos,
+                    "yaw": yaw,
+                    "pitch": pitch,
+                });
+                io.on_tool_result("render", &summary);
+                let image = Image {
+                    data: DocumentSourceKind::Raw(png),
+                    media_type: Some(ImageMediaType::PNG),
+                    detail: None,
+                    native: None,
+                };
+                ToolOutput::content(vec![
+                    ToolResultContent::text(summary.to_string()),
+                    ToolResultContent::Image(image),
+                ])
+            })
+        },
+    )
+}
+
+/// The canonical harness tool names, in registration order. `render`
+/// is included only with the `render` feature.
 pub fn tool_names() -> Vec<&'static str> {
-    vec![
+    #[allow(unused_mut)]
+    let mut names = vec![
         "inspect",
         "bounds",
         "count",
@@ -619,7 +754,10 @@ pub fn tool_names() -> Vec<&'static str> {
         "export_litematic",
         "validate",
         "undo",
-    ]
+    ];
+    #[cfg(feature = "render")]
+    names.push("render");
+    names
 }
 
 #[cfg(test)]
@@ -644,6 +782,140 @@ mod tests {
                 "missing tool {expected}"
             );
         }
+        #[cfg(feature = "render")]
+        assert!(names.iter().any(|name| name == "render"));
+        #[cfg(not(feature = "render"))]
+        assert!(!names.iter().any(|name| name == "render"));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn render_arguments_validate_dimensions_and_camera() {
+        let valid = json!({"camera_pos": [0, 3, 8], "yaw": 0, "pitch": -20});
+        let (camera, width, height) = render_args(&valid).unwrap();
+        assert_eq!(camera.position, [0, 3, 8]);
+        assert_eq!((width, height), (512, 512));
+
+        for invalid in [
+            json!({"camera_pos": [0, 3, 8], "yaw": 0, "pitch": 0, "width": null}),
+            json!({"camera_pos": [0, 3, 8], "yaw": 0, "pitch": 0, "width": "512"}),
+            json!({"camera_pos": [0, 3, 8], "yaw": 0, "pitch": 0, "width": -1}),
+            json!({"camera_pos": [0, 3, 8], "yaw": 0, "pitch": 0, "width": 15}),
+            json!({"camera_pos": [0, 3, 8], "yaw": 0, "pitch": 0, "height": 2049}),
+            json!({"camera_pos": [0, 3, 8], "yaw": 0, "pitch": 91}),
+            json!({"camera_pos": [0, 3, 8], "yaw": "north", "pitch": 0}),
+        ] {
+            assert!(render_args(&invalid).is_err(), "accepted {invalid}");
+        }
+
+        let (camera, width, height) = render_args(&json!({
+            "camera_pos": [0, 3, 8], "yaw": 0, "pitch": 0,
+            "width": 16, "height": 2048
+        }))
+        .unwrap();
+        assert_eq!(camera.position, [0, 3, 8]);
+        assert_eq!((width, height), (16, 2048));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn render_snapshot_uses_only_enabled_composite_layers() {
+        let mut world = World::new();
+        world.place("stone", [0, 0, 0]).unwrap();
+        world.layer_create("l1").unwrap();
+        world.layer_select("l1").unwrap();
+        world.place("dirt", [0, 0, 0]).unwrap();
+        world.place("glass", [1, 0, 0]).unwrap();
+        let world = shared_world(world);
+
+        let (scene, blocks) = render_snapshot(&world);
+        assert_eq!(blocks, 2);
+        assert_eq!(scene.len(), 2);
+        assert_eq!(
+            scene
+                .voxels
+                .iter()
+                .find(|voxel| voxel.pos == [0, 0, 0])
+                .unwrap()
+                .block,
+            "minecraft:dirt"
+        );
+
+        world
+            .lock()
+            .unwrap()
+            .layer_set_enabled("l1", false)
+            .unwrap();
+        let (scene, blocks) = render_snapshot(&world);
+        assert_eq!(blocks, 1);
+        assert_eq!(scene.voxels[0].block, "minecraft:stone");
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn render_errors_are_reported_through_io() {
+        #[derive(Default)]
+        struct RecordingIo(Mutex<Option<Value>>);
+
+        impl HarnessIo for RecordingIo {
+            fn on_tool_call(&self, _tool: &str, _args: &Value) {}
+            fn on_tool_result(&self, _tool: &str, result: &Value) {
+                *self.0.lock().unwrap() = Some(result.clone());
+            }
+            fn on_assistant_text(&self, _text: &str) {}
+            fn read_line(&self, _prompt: &str) -> Option<String> {
+                None
+            }
+        }
+
+        let io = RecordingIo::default();
+        report_render_error(&io, "invalid render dimensions");
+        assert_eq!(
+            io.0.lock().unwrap().as_ref(),
+            Some(&json!({"error": "invalid render dimensions"}))
+        );
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test]
+    #[ignore = "needs a GPU/wgpu adapter"]
+    async fn render_tool_returns_json_summary_and_png_image() {
+        let mut world = World::new();
+        world.place("stone", [0, 0, 0]).unwrap();
+        let world = shared_world(world);
+        let io: Arc<dyn HarnessIo> = Arc::new(NullIo);
+        let tool = make_render_tool(&world, &io);
+
+        let output = tool
+            .run(json!({
+                "camera_pos": [0, 3, 6],
+                "yaw": 0,
+                "pitch": -25,
+                "width": 64,
+                "height": 64
+            }))
+            .await
+            .unwrap();
+
+        let contents = output.as_content();
+        assert_eq!(contents.len(), 2);
+        let summary = match &contents[0] {
+            ToolResultContent::Text(text) => serde_json::from_str::<Value>(&text.text).unwrap(),
+            other => panic!("expected text summary, got {other:?}"),
+        };
+        assert_eq!(summary["blocks"], 1);
+        assert_eq!(summary["width"], 64);
+        assert_eq!(summary["height"], 64);
+        let image = match &contents[1] {
+            ToolResultContent::Image(image) => image,
+            other => panic!("expected PNG image, got {other:?}"),
+        };
+        assert_eq!(image.media_type, Some(ImageMediaType::PNG));
+        let png = match &image.data {
+            DocumentSourceKind::Raw(png) => png,
+            _ => panic!("expected raw PNG bytes"),
+        };
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
     }
 
     #[test]
