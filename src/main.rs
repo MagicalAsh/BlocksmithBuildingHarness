@@ -108,6 +108,10 @@ async fn run() -> Result<(), String> {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let cli = match parse_args(&raw) {
         Ok(cli) => cli,
+        Err(help) if help == USAGE => {
+            eprint!("{help}");
+            return Ok(());
+        }
         Err(help) => {
             eprint!("{help}");
             return Err("invalid arguments".to_string());
