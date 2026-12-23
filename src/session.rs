@@ -7,7 +7,7 @@
 
 use crate::io::HarnessIo;
 use crate::tools::SharedWorld;
-use crate::world::{World, DEFAULT_BOUNDS_MAX, DEFAULT_BOUNDS_MIN, MAX_FILL};
+use crate::world::{World, DEFAULT_BOUNDS_MAX, DEFAULT_BOUNDS_MIN, MAX_FILL, MAX_SHAPE};
 use rig::{Agent, AgentBuilder};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -60,7 +60,8 @@ pub fn system_prompt(export_path: &str, schematics_dir: &str) -> String {
            oak_planks, oak_log, spruce_planks, glass, white_wool, bricks, dirt, sand, gravel, \
            smooth_stone, stone_bricks, quartz_block, obsidian, glowstone, lantern, tnt, barrier, and the \
            usual slab/stairs/door/fence/wool/concrete variants of those families. Unknown ids are rejected.\n\
-         - fill/shell/hollow_shell/outline/slope/fill_weighted volumes are capped at {MAX_FILL} blocks per call; split larger shapes.\n\
+         - fill/shell/hollow_shell/outline/slope/fill_weighted volumes are capped at {MAX_FILL} blocks per call; ball/cylinder/cone/torus place at most {MAX_SHAPE} blocks per call; split larger shapes.\n\
+         - For domes, towers, roofs and rings prefer the shape tools: ball (inner/outer radius), cylinder and cone (center, axis direction vector like [0,1,0], radius, height), torus (axis out of the donut hole, major/minor radius).\n\
          - Build tools write to the active layer (layer_select to change it); queries read the composite of enabled layers.\n\
          - Weighted fills are deterministic per seed; use barrier as filler then replace_weighted to texture a shape.\n\
          - paste reads .litematic files from the '{schematics_dir}' directory.\n\
@@ -74,6 +75,7 @@ pub fn system_prompt(export_path: &str, schematics_dir: &str) -> String {
         mnz = DEFAULT_BOUNDS_MIN[2],
         mxz = DEFAULT_BOUNDS_MAX[2],
         MAX_FILL = MAX_FILL,
+        MAX_SHAPE = MAX_SHAPE,
         schematics_dir = schematics_dir,
         export_path = export_path,
     )

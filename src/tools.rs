@@ -17,7 +17,9 @@
 //! error (the curated list is the machine-readable `BlockID` enum).
 
 use crate::io::HarnessIo;
-use crate::world::{region_selector_from_json, Axis, HarnessError, Pos, World, MAX_FILL};
+use crate::world::{
+    region_selector_from_json, Axis, HarnessError, Pos, World, MAX_FILL, MAX_SHAPE,
+};
 use rig::message::ToolName;
 use rig::tool::{DynamicTool, ToolExecutionError, ToolOutput};
 use serde_json::{json, Value};
@@ -439,6 +441,51 @@ pub fn all_tools(world: &SharedWorld, io: &Arc<dyn HarnessIo>) -> Vec<DynamicToo
         }, &["block", "from_pos", "to_pos", "direction"]),
         |w, a| w.slope(&str_at(a, "block")?, pos_at(a, "from_pos")?, pos_at(a, "to_pos")?, axis_at(a, "direction")?)));
 
+    // Derived shape primitives (optional tools): integer-only geometry,
+    // block counts capped at MAX_SHAPE.
+    tools.push(make_tool(world, io, "ball",
+        &format!("Place all blocks whose distance from center is between inner_radius and outer_radius (squared-distance comparison). inner_radius=0 is a solid ball; radii in [0,16]. At most {MAX_SHAPE} blocks per call."),
+        obj(json!({
+            "block": block_schema("Ball block id"),
+            "center": pos_schema("Ball centre [x,y,z]"),
+            "inner_radius": {"type": "integer", "minimum": 0, "maximum": 16},
+            "outer_radius": {"type": "integer", "minimum": 0, "maximum": 16},
+        }), &["block", "center", "inner_radius", "outer_radius"]),
+        |w, a| w.ball(&str_at(a, "block")?, pos_at(a, "center")?, i32_at(a, "inner_radius")?, i32_at(a, "outer_radius")?)));
+
+    tools.push(make_tool(world, io, "cylinder",
+        &format!("Solid cylinder: base disk perpendicular to axis at center, extending height blocks along axis. axis is a non-zero direction vector (only its direction matters), radius in [1,16], height in [1,32]. At most {MAX_SHAPE} blocks per call."),
+        obj(json!({
+            "block": block_schema("Cylinder block id"),
+            "center": pos_schema("Base disk centre [x,y,z]"),
+            "axis": pos_schema("Direction vector [dx,dy,dz], e.g. [0,1,0] for a vertical column"),
+            "radius": {"type": "integer", "minimum": 1, "maximum": 16},
+            "height": {"type": "integer", "minimum": 1, "maximum": 32},
+        }), &["block", "center", "axis", "radius", "height"]),
+        |w, a| w.cylinder(&str_at(a, "block")?, pos_at(a, "center")?, pos_at(a, "axis")?, i32_at(a, "radius")?, i32_at(a, "height")?)));
+
+    tools.push(make_tool(world, io, "cone",
+        &format!("Solid cone with apex at center, extending height blocks along axis, radius growing linearly to base_radius at the far end. axis is a non-zero direction vector (only its direction matters), base_radius in [1,16], height in [1,32]. At most {MAX_SHAPE} blocks per call."),
+        obj(json!({
+            "block": block_schema("Cone block id"),
+            "center": pos_schema("Apex centre [x,y,z]"),
+            "axis": pos_schema("Direction vector [dx,dy,dz], e.g. [0,1,0] for a cone rising upward"),
+            "base_radius": {"type": "integer", "minimum": 1, "maximum": 16},
+            "height": {"type": "integer", "minimum": 1, "maximum": 32},
+        }), &["block", "center", "axis", "base_radius", "height"]),
+        |w, a| w.cone(&str_at(a, "block")?, pos_at(a, "center")?, pos_at(a, "axis")?, i32_at(a, "base_radius")?, i32_at(a, "height")?)));
+
+    tools.push(make_tool(world, io, "torus",
+        &format!("Ring (donut) in the plane through center normal to axis: blocks at distance major_radius from the axis with a circular cross-section of minor_radius. axis is a non-zero direction vector (only its direction matters), radii in [1,16]. At most {MAX_SHAPE} blocks per call."),
+        obj(json!({
+            "block": block_schema("Torus block id"),
+            "center": pos_schema("Torus centre [x,y,z]"),
+            "axis": pos_schema("Direction vector out of the donut hole [dx,dy,dz], e.g. [0,1,0] for a flat ring"),
+            "major_radius": {"type": "integer", "minimum": 1, "maximum": 16},
+            "minor_radius": {"type": "integer", "minimum": 1, "maximum": 16},
+        }), &["block", "center", "axis", "major_radius", "minor_radius"]),
+        |w, a| w.torus(&str_at(a, "block")?, pos_at(a, "center")?, pos_at(a, "axis")?, i32_at(a, "major_radius")?, i32_at(a, "minor_radius")?)));
+
     tools.push(make_tool(world, io, "copy",
         "Duplicate the active layer's blocks in a region, translating so the region's min corner lands at dest_pos.",
         obj({
@@ -559,6 +606,10 @@ pub fn tool_names() -> Vec<&'static str> {
         "outline",
         "line",
         "slope",
+        "ball",
+        "cylinder",
+        "cone",
+        "torus",
         "copy",
         "move",
         "mirror",

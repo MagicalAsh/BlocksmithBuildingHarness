@@ -449,3 +449,158 @@ fn inspect_counts_samples_and_bounds_queries() {
     let _pos: Pos = [0, 0, 0];
     assert!(MAX_FILL > 0);
 }
+
+#[test]
+fn ball_solid_and_hollow_counts() {
+    let mut w = World::new();
+    let v = w.ball("stone", [0, 5, 0], 0, 2).unwrap();
+    assert_eq!(v["blocks_added"], 33); // integer points with d2 <= 4
+    assert_eq!(w.composite_at([0, 5, 0]), Some("minecraft:stone"));
+    assert_eq!(w.composite_at([2, 5, 0]), Some("minecraft:stone"));
+    assert_eq!(w.composite_at([3, 5, 0]), None);
+    assert_eq!(w.composite_at([2, 7, 0]), None); // d2 = 8 > 4
+
+    let mut w = World::new();
+    w.ball("glass", [0, 5, 0], 1, 2).unwrap();
+    assert_eq!(w.composite().len(), 32, "hollow ball drops only the centre");
+    assert_eq!(w.composite_at([0, 5, 0]), None);
+    assert_eq!(w.composite_at([0, 6, 0]), Some("minecraft:glass"));
+}
+
+#[test]
+fn cylinder_axes_heights_and_axis_normalisation() {
+    // Vertical: radius-1 disk (5 points) x 3 layers.
+    let mut w = World::new();
+    w.cylinder("stone", [0, 0, 0], [0, 1, 0], 1, 3).unwrap();
+    assert_eq!(w.composite().len(), 15);
+    assert_eq!(w.composite_at([1, 2, 0]), Some("minecraft:stone"));
+    assert_eq!(
+        w.composite_at([0, 3, 0]),
+        None,
+        "height is exactly 3 layers"
+    );
+
+    // Along +x from the base disk (center raised so the disk's y=-1
+    // extent stays inside the world).
+    let mut w = World::new();
+    w.cylinder("stone", [0, 5, 0], [1, 0, 0], 1, 3).unwrap();
+    assert_eq!(w.composite().len(), 15);
+    assert_eq!(w.composite_at([2, 6, 0]), Some("minecraft:stone"));
+    assert_eq!(w.composite_at([3, 5, 0]), None);
+    assert_eq!(w.composite_at([-1, 5, 0]), None);
+
+    // Negative axis extends the other way.
+    let mut w = World::new();
+    w.cylinder("stone", [0, 5, 0], [0, -1, 0], 1, 3).unwrap();
+    assert_eq!(w.composite_at([0, 3, 0]), Some("minecraft:stone"));
+    assert_eq!(w.composite_at([0, 6, 0]), None);
+
+    // Axis magnitude is irrelevant: [0,2,0] == [0,1,0].
+    let mut a = World::new();
+    a.cylinder("stone", [0, 0, 0], [0, 1, 0], 2, 4).unwrap();
+    let mut b = World::new();
+    b.cylinder("stone", [0, 0, 0], [0, 2, 0], 2, 4).unwrap();
+    assert_eq!(a.composite(), b.composite());
+
+    // Diagonal axis: lattice points along (1,1,0) within axial distance < 3.
+    let mut w = World::new();
+    w.cylinder("stone", [0, 5, 0], [1, 1, 0], 1, 3).unwrap();
+    assert_eq!(w.composite_at([0, 5, 0]), Some("minecraft:stone"));
+    assert_eq!(w.composite_at([1, 6, 0]), Some("minecraft:stone"));
+    assert_eq!(w.composite_at([2, 7, 0]), Some("minecraft:stone")); // axial 2.83 < 3
+    assert_eq!(w.composite_at([3, 8, 0]), None); // axial 4.24 >= 3
+    assert_eq!(w.composite_at([-1, 4, 0]), None); // behind the base disk
+}
+
+#[test]
+fn cone_layers_grow_from_apex_to_base_radius() {
+    let mut w = World::new();
+    w.cone("stone", [0, 0, 0], [0, 1, 0], 2, 3).unwrap();
+    let layer = |y: i32, w: &World| w.composite().keys().filter(|p| p[1] == y).count();
+    assert_eq!(layer(0, &w), 1, "apex");
+    assert_eq!(layer(1, &w), 5, "radius 1");
+    assert_eq!(layer(2, &w), 13, "radius 2");
+    assert_eq!(w.composite().len(), 19);
+    assert_eq!(w.composite_at([0, 3, 0]), None);
+
+    // Height 1 degenerates to a single base-radius disk.
+    let mut w = World::new();
+    w.cone("glass", [0, 0, 0], [0, 1, 0], 1, 1).unwrap();
+    assert_eq!(w.composite().len(), 5);
+}
+
+#[test]
+fn torus_ring_geometry_and_axis_scaling() {
+    let mut w = World::new();
+    w.torus("stone", [0, 5, 0], [0, 1, 0], 3, 1).unwrap();
+    let at = |p: Pos| w.composite_at(p).map(str::to_string);
+    assert_eq!(at([3, 5, 0]), Some("minecraft:stone".into())); // on the ring
+    assert_eq!(at([4, 5, 0]), Some("minecraft:stone".into())); // outer cross-section edge
+    assert_eq!(at([5, 5, 0]), None);
+    assert_eq!(at([3, 6, 0]), Some("minecraft:stone".into())); // top of the tube
+    assert_eq!(at([3, 7, 0]), None);
+    assert_eq!(at([0, 5, 3]), Some("minecraft:stone".into()));
+    assert_eq!(at([0, 5, 0]), None, "donut hole stays empty");
+
+    // Axis magnitude is irrelevant.
+    let mut scaled = World::new();
+    scaled.torus("stone", [0, 5, 0], [0, 3, 0], 3, 1).unwrap();
+    assert_eq!(scaled.composite(), w.composite());
+
+    // Diagonal axis (hole along (1,1,0)): perpendicular lattice points.
+    let mut w = World::new();
+    w.torus("stone", [0, 5, 0], [1, 1, 0], 3, 1).unwrap();
+    assert_eq!(w.composite_at([2, 3, 0]), Some("minecraft:stone")); // offset (2,-2,0): perp dist 2.83, axial 0
+    assert_eq!(w.composite_at([0, 5, 3]), Some("minecraft:stone")); // perp dist 3
+    assert_eq!(w.composite_at([1, 4, 0]), None); // offset (1,-1,0): perp dist 1.41, inside the hole
+}
+
+#[test]
+fn shape_caps_validation_and_no_partial_mutation() {
+    let mut w = World::new();
+    let e = w.ball("stone", [0, 5, 0], 0, 16).unwrap_err();
+    assert!(e.0.contains("MAX_SHAPE") && e.0.contains("reduce"), "{e}");
+    assert!(w.cylinder("stone", [0, 0, 0], [0, 1, 0], 16, 32).is_err());
+    assert!(w.ball("stone", [0, 0, 0], 3, 2).is_err(), "inner > outer");
+    assert!(w.ball("stone", [0, 0, 0], 0, 17).is_err(), "radius bound");
+    assert!(
+        w.cylinder("stone", [0, 0, 0], [0, 0, 0], 1, 3).is_err(),
+        "zero axis"
+    );
+    assert!(
+        w.cylinder("stone", [0, 0, 0], [0, 1, 0], 0, 3).is_err(),
+        "radius >= 1"
+    );
+    assert!(
+        w.cone("stone", [0, 0, 0], [0, 1, 0], 1, 33).is_err(),
+        "height <= 32"
+    );
+    assert!(
+        w.torus("stone", [0, 0, 0], [0, 1, 0], 3, 0).is_err(),
+        "minor >= 1"
+    );
+    assert!(
+        w.ball("stone", [63, 0, 0], 0, 2).is_err(),
+        "extends out of bounds"
+    );
+    assert!(w.composite().is_empty(), "rejected shapes must not mutate");
+}
+
+#[test]
+fn shape_overwrite_counts_and_undo() {
+    let mut w = World::new();
+    w.place("dirt", [0, 5, 0]).unwrap();
+    let v = w.ball("stone", [0, 5, 0], 0, 1).unwrap();
+    assert_eq!(v["blocks_replaced"], 1);
+    assert_eq!(v["blocks_added"], 6); // centre +- x/y/z neighbours
+    w.undo().unwrap();
+    assert_eq!(w.composite_at([0, 5, 0]), Some("minecraft:dirt"));
+    assert_eq!(w.composite().len(), 1);
+
+    // Shapes respect the disabled-active-layer rule like other build tools.
+    let mut w = World::new();
+    w.layer_create("l1").unwrap();
+    w.layer_set_enabled("l1", false).unwrap();
+    w.layer_select("l1").unwrap();
+    assert!(w.ball("stone", [0, 0, 0], 0, 1).is_err());
+}

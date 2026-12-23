@@ -36,6 +36,8 @@ pub type Region = (Pos, Pos);
 
 /// Maximum volume any capped fill/shape call may touch.
 pub const MAX_FILL: i64 = 4096;
+/// Maximum number of blocks one derived shape primitive may place.
+pub const MAX_SHAPE: i64 = 4096;
 /// Smallest legal coordinate component (grammar bound `Pos`).
 pub const COORD_MIN: i32 = -64;
 /// Largest legal coordinate component (grammar bound `Pos`).
@@ -919,6 +921,157 @@ impl World {
         Ok(self.summary_active("slope", stats))
     }
 
+    // -- derived shape primitives (optional tools) --------------------------
+    //
+    // Integer arithmetic only: every predicate compares squared distances
+    // (scaled by |axis|^2 for irrational axis lengths), so results are
+    // deterministic across languages. `axis` arguments are direction
+    // vectors — only their direction matters, never their magnitude.
+
+    /// `ball(block, center, inner_radius, outer_radius)` — blocks whose
+    /// distance from `center` lies in `[inner_radius, outer_radius]`.
+    /// `inner_radius = 0` is a solid ball.
+    pub fn ball(
+        &mut self,
+        block: &str,
+        center: Pos,
+        inner_radius: i32,
+        outer_radius: i32,
+    ) -> Result<Value> {
+        let canonical = normalize_block(block).map_err(HarnessError)?;
+        check_radius("inner_radius", inner_radius, 0, 16)?;
+        check_radius("outer_radius", outer_radius, 0, 16)?;
+        if inner_radius > outer_radius {
+            return err(format!(
+                "inner_radius ({inner_radius}) must not exceed outer_radius ({outer_radius})"
+            ));
+        }
+        self.check_pos(center, "center")?;
+        let (lo2, hi2) = ((inner_radius as i64).pow(2), (outer_radius as i64).pow(2));
+        let points = shape_points(center, outer_radius, |r| {
+            let d2 = dot3(r, r);
+            d2 >= lo2 && d2 <= hi2
+        });
+        self.apply_shape("ball", canonical, points)
+    }
+
+    /// `cylinder(block, center, axis, radius, height)` — solid cylinder:
+    /// base disk perpendicular to `axis` at `center`, extending `height`
+    /// blocks along the (normalised) `axis` direction.
+    pub fn cylinder(
+        &mut self,
+        block: &str,
+        center: Pos,
+        axis: Pos,
+        radius: i32,
+        height: i32,
+    ) -> Result<Value> {
+        let canonical = normalize_block(block).map_err(HarnessError)?;
+        check_radius("radius", radius, 1, 16)?;
+        check_radius("height", height, 1, 32)?;
+        let axis = AxisVec::parse(axis)?;
+        self.check_pos(center, "center")?;
+        let points = shape_points(center, height + radius, |r| {
+            let (_, perp_num) = axial_and_perp(r, axis);
+            perp_num <= radius as i64 * radius as i64 * axis.len2
+        })
+        .into_iter()
+        .filter(|p| in_axial_range(*p, center, axis, height))
+        .collect();
+        self.apply_shape("cylinder", canonical, points)
+    }
+
+    /// `cone(block, center, axis, base_radius, height)` — solid cone with
+    /// apex at `center`, extending `height` blocks along `axis`; the
+    /// radius grows linearly from 0 at the apex to `base_radius` at the
+    /// far layer. Layer `k` (0-based from the apex) has radius
+    /// `floor(base_radius * k / (height - 1))` (`height = 1` is a single
+    /// disk of `base_radius`).
+    pub fn cone(
+        &mut self,
+        block: &str,
+        center: Pos,
+        axis: Pos,
+        base_radius: i32,
+        height: i32,
+    ) -> Result<Value> {
+        let canonical = normalize_block(block).map_err(HarnessError)?;
+        check_radius("base_radius", base_radius, 1, 16)?;
+        check_radius("height", height, 1, 32)?;
+        let axis = AxisVec::parse(axis)?;
+        self.check_pos(center, "center")?;
+        let points = shape_points(center, height + base_radius, |r| {
+            let (t, perp_num) = axial_and_perp(r, axis);
+            if t < 0 {
+                return false;
+            }
+            // Axial layer index: floor of the distance along the
+            // normalised axis, via integer square root.
+            let layer = isqrt((t * t / axis.len2) as u64) as i64;
+            let layer_radius = if height == 1 {
+                base_radius as i64
+            } else {
+                base_radius as i64 * layer / (height - 1) as i64
+            };
+            perp_num <= layer_radius * layer_radius * axis.len2
+        })
+        .into_iter()
+        .filter(|p| in_axial_range(*p, center, axis, height))
+        .collect();
+        self.apply_shape("cone", canonical, points)
+    }
+
+    /// `torus(block, center, axis, major_radius, minor_radius)` — ring in
+    /// the plane through `center` normal to `axis`: points at distance
+    /// `major_radius` from the axis with a circular cross-section of
+    /// `minor_radius`. The predicate is the squared form of
+    /// `(perp_dist - major)^2 + axial_dist^2 <= minor^2`, rearranged to
+    /// integer comparisons only (see `torus_contains`).
+    pub fn torus(
+        &mut self,
+        block: &str,
+        center: Pos,
+        axis: Pos,
+        major_radius: i32,
+        minor_radius: i32,
+    ) -> Result<Value> {
+        let canonical = normalize_block(block).map_err(HarnessError)?;
+        check_radius("major_radius", major_radius, 1, 16)?;
+        check_radius("minor_radius", minor_radius, 1, 16)?;
+        let axis = AxisVec::parse(axis)?;
+        self.check_pos(center, "center")?;
+        let points = shape_points(center, major_radius + minor_radius, |r| {
+            torus_contains(r, axis, major_radius as i64, minor_radius as i64)
+        });
+        self.apply_shape("torus", canonical, points)
+    }
+
+    /// Shared tail of every shape tool: enforce `MAX_SHAPE`, world bounds
+    /// and an enabled active layer, then apply as one undoable mutation.
+    fn apply_shape(&mut self, tool: &str, canonical: String, points: Vec<Pos>) -> Result<Value> {
+        if points.len() as i64 > MAX_SHAPE {
+            return err(format!(
+                "shape volume {} exceeds MAX_SHAPE ({MAX_SHAPE}); reduce the radius or split the build",
+                points.len()
+            ));
+        }
+        for pos in &points {
+            self.check_in_world(*pos).map_err(|_| {
+                HarnessError(format!(
+                    "{tool} would place a block outside world bounds at {}",
+                    fmt_pos(*pos)
+                ))
+            })?;
+        }
+        let idx = self.writable_active_idx()?;
+        let writes = points
+            .into_iter()
+            .map(|p| (p, Some(canonical.clone())))
+            .collect();
+        let stats = self.apply_writes(idx, writes);
+        Ok(self.summary_active(tool, stats))
+    }
+
     /// `copy(source_region, dest_pos)` — duplicate the active layer's
     /// blocks in `source_region` so the region's min corner lands at
     /// `dest_pos`.
@@ -1424,6 +1577,113 @@ fn choose_weighted(entries: &[(String, i64)], seed: i64, pos: Pos) -> String {
 
 fn floor_div(a: i64, b: i64) -> i64 {
     (a as f64 / b as f64).floor() as i64
+}
+
+/// Validate a bounded shape radius/height argument.
+fn check_radius(name: &str, value: i32, lo: i32, hi: i32) -> Result<()> {
+    if (lo..=hi).contains(&value) {
+        Ok(())
+    } else {
+        err(format!("{name} must be in [{lo}, {hi}], got {value}"))
+    }
+}
+
+/// A shape direction vector. Only its direction matters: all shape
+/// predicates are invariant under positive rescaling of the vector.
+#[derive(Debug, Clone, Copy)]
+struct AxisVec {
+    v: Pos,
+    len2: i64,
+}
+
+impl AxisVec {
+    fn parse(v: Pos) -> Result<Self> {
+        for (i, &c) in v.iter().enumerate() {
+            if !(-64..=64).contains(&c) {
+                return err(format!(
+                    "axis component {} = {c} is outside the valid range [-64, 64]",
+                    ["x", "y", "z"][i]
+                ));
+            }
+        }
+        let len2 = v.iter().map(|&c| (c as i64).pow(2)).sum::<i64>();
+        if len2 == 0 {
+            return err("axis must be a non-zero direction vector");
+        }
+        Ok(AxisVec { v, len2 })
+    }
+}
+
+fn dot3(a: [i64; 3], b: [i64; 3]) -> i64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn rel_pos(p: Pos, center: Pos) -> [i64; 3] {
+    [
+        p[0] as i64 - center[0] as i64,
+        p[1] as i64 - center[1] as i64,
+        p[2] as i64 - center[2] as i64,
+    ]
+}
+
+/// For offset `r` from a shape centre: `(t, perp_num)` where
+/// `t = r · axis` and `perp_num = |axis|²·|r|² − t²`, so the squared
+/// perpendicular distance is the rational `perp_num / |axis|²` and the
+/// squared axial distance is `t² / |axis|²` — comparisons stay integral.
+fn axial_and_perp(r: [i64; 3], axis: AxisVec) -> (i64, i64) {
+    let avec = [axis.v[0] as i64, axis.v[1] as i64, axis.v[2] as i64];
+    let t = dot3(r, avec);
+    (t, dot3(r, r) * axis.len2 - t * t)
+}
+
+/// Whether `p` lies in the axial slab `0 ≤ axial_distance < height`
+/// (distance measured along the normalised axis direction).
+fn in_axial_range(p: Pos, center: Pos, axis: AxisVec, height: i32) -> bool {
+    let (t, _) = axial_and_perp(rel_pos(p, center), axis);
+    t >= 0 && t * t < (height as i64).pow(2) * axis.len2
+}
+
+/// Torus predicate in integer form. With `D` the squared perpendicular
+/// distance and `|r|² = D + axial²`, the defining inequality
+/// `(√D − major)² + axial² ≤ minor²` rearranges to
+/// `|r|² + major² − minor² ≤ 2·major·√D`; squaring (when the left side
+/// is positive) and clearing the denominator of `D` gives the test
+/// below. Exact for every axis direction and magnitude.
+fn torus_contains(r: [i64; 3], axis: AxisVec, major: i64, minor: i64) -> bool {
+    let (_, perp_num) = axial_and_perp(r, axis);
+    let lhs = dot3(r, r) + major * major - minor * minor;
+    lhs <= 0 || axis.len2 * lhs * lhs <= 4 * major * major * perp_num
+}
+
+/// Enumerate lattice points in the cube `center ± extent` satisfying
+/// `pred` (called with the offset from `center`).
+fn shape_points(center: Pos, extent: i32, pred: impl Fn([i64; 3]) -> bool) -> Vec<Pos> {
+    let mut out = Vec::new();
+    for y in center[1] - extent..=center[1] + extent {
+        for z in center[2] - extent..=center[2] + extent {
+            for x in center[0] - extent..=center[0] + extent {
+                let p = [x, y, z];
+                if pred(rel_pos(p, center)) {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Integer square root (floor) by Newton's method — no floating point.
+fn isqrt(n: u64) -> u64 {
+    if n < 2 {
+        return n;
+    }
+    let mut x = n;
+    let mut y = (x + 1) / 2;
+    while y < x {
+        x = y;
+        y = (x + n / x) / 2;
+    }
+    x
 }
 
 /// Rotate `rel` by `degrees` (90/180/270) about `axis`, right-hand rule.
