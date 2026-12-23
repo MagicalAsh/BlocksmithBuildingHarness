@@ -650,7 +650,7 @@ fn make_render_tool(world: &SharedWorld, io: &Arc<dyn HarnessIo>) -> DynamicTool
     let io = io.clone();
     DynamicTool::new_with_context(
         ToolName::new("render").expect("static tool name is valid"),
-        "Render the current composite world as a PNG image from the given viewpoint, for visual verification. camera_pos is [x,y,z]; yaw 0 faces -Z and increases counter-clockwise from above; pitch is elevation in [-90,90] (positive looks up). Every block renders as a full cube in one flat colour. Optional width/height (default 512, range 16..=2048).",
+        "Render the current composite world as a PNG image from the given viewpoint, for visual verification. camera_pos is [x,y,z]; yaw 0 faces -Z and increases counter-clockwise from above; pitch is elevation in [-90,90] (positive looks up). Uses the selected resource pack when available, otherwise flat-colour cubes. Optional width/height (default 512, range 16..=2048).",
         obj(json!({
             "camera_pos": pos_schema("Camera position [x,y,z]"),
             "yaw": {"type": "number", "description": "Yaw in degrees; 0 faces -Z, 90 faces -X, 180 faces +Z"},
@@ -674,8 +674,9 @@ fn make_render_tool(world: &SharedWorld, io: &Arc<dyn HarnessIo>) -> DynamicTool
                 let camera_pos = camera.position;
                 let yaw = camera.yaw_degrees;
                 let pitch = camera.pitch_degrees;
+                let pack = io.resource_pack();
                 let png = match tokio::task::spawn_blocking(move || {
-                    minecraft_render::render_to_png(&scene, &camera, width, height)
+                    minecraft_render::render_to_png_with_pack(&scene, &camera, width, height, pack.as_deref())
                 })
                 .await
                 {

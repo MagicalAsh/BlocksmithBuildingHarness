@@ -3,18 +3,20 @@
 use crate::io::HarnessIo;
 use crate::session::{build_agent, fresh_world, run_session, SessionConfig, SessionError};
 use crate::tools::SharedWorld;
-use axum::extract::{Query, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use minecraft_render::{block_rgb, render_to_png, CameraSpec, RenderScene};
+use minecraft_render::{block_rgb, render_to_png_with_pack, CameraSpec, RenderScene, ResourcePack};
 use rig::providers::openai::OpenAIConfig;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock};
@@ -23,6 +25,7 @@ const MAX_PROMPT_BYTES: usize = 4_000;
 const MAX_QUEUED_DIRECTIONS: usize = 16;
 const MAX_EVENTS: usize = 300;
 const MAX_RENDER_PIXELS: u64 = 786_432;
+const MAX_RESOURCE_PACK_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone)]
 struct WebState(Arc<WebInner>);
@@ -38,6 +41,12 @@ struct WebInner {
     model_name: String,
     max_turns: usize,
     max_rounds: usize,
+}
+
+struct DefaultResourcePack {
+    name: String,
+    bytes: Arc<[u8]>,
+    pack: Arc<ResourcePack>,
 }
 
 #[derive(Default)]
@@ -77,6 +86,8 @@ struct WebIo {
     data: Mutex<UiData>,
     directions: Mutex<VecDeque<String>>,
     export_signal: Mutex<Option<Arc<Notify>>>,
+    resource_pack: Mutex<Option<DefaultResourcePack>>,
+    pack_revision: AtomicU64,
 }
 
 impl WebIo {
@@ -85,6 +96,8 @@ impl WebIo {
             data: Mutex::new(UiData::default()),
             directions: Mutex::new(VecDeque::new()),
             export_signal: Mutex::new(None),
+            resource_pack: Mutex::new(None),
+            pack_revision: AtomicU64::new(0),
         }
     }
 
@@ -169,6 +182,13 @@ fn is_successful_export(tool: &str, result: &serde_json::Value) -> bool {
 }
 
 impl HarnessIo for WebIo {
+    fn resource_pack(&self) -> Option<Arc<ResourcePack>> {
+        self.resource_pack
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|pack| pack.pack.clone())
+    }
     fn on_tool_call(&self, tool: &str, args: &serde_json::Value) {
         self.record("tool", format!("{tool}({args})"), false);
     }
@@ -246,12 +266,14 @@ struct StateResponse {
     error: Option<String>,
     block_count: usize,
     revision: u64,
+    pack_revision: u64,
     events: Vec<UiEvent>,
 }
 
 #[derive(Serialize)]
 struct SceneVoxel {
     pos: [i32; 3],
+    block: String,
     color: [u8; 3],
 }
 
@@ -283,7 +305,14 @@ pub async fn serve(
         Err(_) => 8080,
     };
     let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let default_resource_pack = std::env::var_os("WEB_RESOURCE_PACK")
+        .map(PathBuf::from)
+        .map(|path| read_default_resource_pack(&path))
+        .transpose()?;
     let io = Arc::new(WebIo::new());
+    *io.resource_pack
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = default_resource_pack;
     let state = WebState(Arc::new(WebInner {
         world: RwLock::new(fresh_world(&schematics_dir)),
         io,
@@ -303,6 +332,15 @@ pub async fn serve(
         .route("/app.js", get(script))
         .route("/api/state", get(state_handler))
         .route("/api/scene", get(scene_handler))
+        .route(
+            "/api/resource-pack",
+            get(default_resource_pack_handler)
+                .post(upload_resource_pack)
+                .delete(clear_resource_pack)
+                .layer(DefaultBodyLimit::max(MAX_RESOURCE_PACK_BYTES as usize)),
+        )
+        .route("/renderer/minecraft_render.js", get(renderer_script))
+        .route("/renderer/minecraft_render_bg.wasm", get(renderer_wasm))
         .route("/api/prompt", post(prompt_handler))
         .route("/api/render.png", get(render_handler))
         .route("/api/download", get(download_handler))
@@ -333,6 +371,178 @@ async fn script() -> impl IntoResponse {
         [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
         include_str!("../web/app.js"),
     )
+}
+
+async fn default_resource_pack_handler(
+    State(state): State<WebState>,
+) -> Result<Response, ApiError> {
+    let pack = state
+        .0
+        .io
+        .resource_pack
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    default_resource_pack_response(pack.as_ref())
+}
+
+async fn upload_resource_pack(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    if headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        != Some("application/octet-stream")
+    {
+        return Err(ApiError(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "expected application/octet-stream".to_string(),
+        ));
+    }
+    let pack = tokio::task::spawn_blocking(move || {
+        default_resource_pack_from_bytes("resource-pack.zip".to_string(), body.to_vec())
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
+    *state
+        .0
+        .io
+        .resource_pack
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(pack);
+    state.0.io.pack_revision.fetch_add(1, Ordering::SeqCst);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn clear_resource_pack(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    if headers
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        != Some("MinecraftBuildHarness")
+    {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "missing request header".to_string(),
+        ));
+    }
+    *state
+        .0
+        .io
+        .resource_pack
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = None;
+    state.0.io.pack_revision.fetch_add(1, Ordering::SeqCst);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn renderer_script() -> Result<Response, ApiError> {
+    renderer_artifact("minecraft_render.js", "text/javascript; charset=utf-8").await
+}
+
+async fn renderer_wasm() -> Result<Response, ApiError> {
+    renderer_artifact("minecraft_render_bg.wasm", "application/wasm").await
+}
+
+async fn renderer_artifact(name: &str, content_type: &'static str) -> Result<Response, ApiError> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("web")
+        .join("renderer")
+        .join(name);
+    let bytes = tokio::fs::read(path).await.map_err(|_| {
+        ApiError(
+            StatusCode::NOT_FOUND,
+            "browser renderer not built; see README for WASM build instructions".to_string(),
+        )
+    })?;
+    Ok(([(header::CONTENT_TYPE, content_type)], bytes).into_response())
+}
+
+fn read_default_resource_pack(path: &Path) -> Result<DefaultResourcePack, String> {
+    let metadata = std::fs::metadata(path)
+        .map_err(|error| format!("cannot read WEB_RESOURCE_PACK {}: {error}", path.display()))?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "WEB_RESOURCE_PACK must point to a ZIP file: {}",
+            path.display()
+        ));
+    }
+    if metadata.len() > MAX_RESOURCE_PACK_BYTES {
+        return Err(format!(
+            "WEB_RESOURCE_PACK exceeds the {MAX_RESOURCE_PACK_BYTES}-byte limit"
+        ));
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|error| format!("cannot read WEB_RESOURCE_PACK {}: {error}", path.display()))?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(safe_resource_pack_name)
+        .unwrap_or_else(|| "resource-pack.zip".to_string());
+    default_resource_pack_from_bytes(name, bytes)
+}
+
+fn default_resource_pack_from_bytes(
+    name: String,
+    bytes: Vec<u8>,
+) -> Result<DefaultResourcePack, String> {
+    if bytes.len() as u64 > MAX_RESOURCE_PACK_BYTES {
+        return Err(format!(
+            "WEB_RESOURCE_PACK exceeds the {MAX_RESOURCE_PACK_BYTES}-byte limit"
+        ));
+    }
+    let pack = ResourcePack::from_zip(&bytes)?;
+    Ok(DefaultResourcePack {
+        name: safe_resource_pack_name(&name),
+        bytes: Arc::from(bytes),
+        pack: Arc::new(pack),
+    })
+}
+
+fn safe_resource_pack_name(name: &str) -> String {
+    let safe: String = name
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric() || ".-_".contains(*character))
+        .take(100)
+        .collect();
+    if safe.is_empty() {
+        "resource-pack.zip".to_string()
+    } else {
+        safe
+    }
+}
+
+fn default_resource_pack_response(
+    pack: Option<&DefaultResourcePack>,
+) -> Result<Response, ApiError> {
+    let pack = pack.ok_or_else(|| {
+        ApiError(
+            StatusCode::NOT_FOUND,
+            "no server-default resource pack is configured".to_string(),
+        )
+    })?;
+    let mut response = pack.bytes.to_vec().into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/zip"),
+    );
+    response.headers_mut().insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=\"resource-pack.zip\""),
+    );
+    response.headers_mut().insert(
+        "x-resource-pack-name",
+        HeaderValue::from_str(&pack.name)
+            .unwrap_or_else(|_| HeaderValue::from_static("resource-pack.zip")),
+    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
 }
 
 fn validate_prompt(prompt: &str) -> Result<String, String> {
@@ -378,9 +588,13 @@ fn snapshot_voxels(world: &SharedWorld, revision: u64) -> SceneResponse {
         voxels: scene
             .voxels
             .into_iter()
-            .map(|voxel| SceneVoxel {
-                pos: voxel.pos,
-                color: block_rgb(&voxel.block),
+            .map(|voxel| {
+                let color = block_rgb(&voxel.block);
+                SceneVoxel {
+                    pos: voxel.pos,
+                    block: voxel.block,
+                    color,
+                }
             })
             .collect(),
     }
@@ -436,6 +650,7 @@ async fn state_handler(State(state): State<WebState>) -> Json<StateResponse> {
         error: data.error,
         block_count,
         revision: data.revision,
+        pack_revision: state.0.io.pack_revision.load(Ordering::SeqCst),
         events: data.events.into_iter().collect(),
     })
 }
@@ -547,10 +762,13 @@ async fn render_handler(
     let _render_guard = state.0.render_lock.lock().await;
     let world = state.0.world.read().await.clone();
     let scene = snapshot_scene(&world);
-    let png = tokio::task::spawn_blocking(move || render_to_png(&scene, &camera, width, height))
-        .await
-        .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
-        .map_err(|error| ApiError(StatusCode::SERVICE_UNAVAILABLE, error))?;
+    let pack = state.0.io.resource_pack();
+    let png = tokio::task::spawn_blocking(move || {
+        render_to_png_with_pack(&scene, &camera, width, height, pack.as_deref())
+    })
+    .await
+    .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+    .map_err(|error| ApiError(StatusCode::SERVICE_UNAVAILABLE, error))?;
     let mut response = png.into_response();
     response
         .headers_mut()
@@ -701,7 +919,87 @@ mod tests {
         assert_eq!(response.revision, 8);
         assert_eq!(response.voxels.len(), 1);
         assert_eq!(response.voxels[0].pos, [3, 4, 5]);
+        assert_eq!(response.voxels[0].block, "minecraft:stone");
         assert_eq!(response.voxels[0].color, [125, 125, 125]);
+    }
+
+    #[test]
+    fn configured_server_resource_pack_is_served_as_a_zip() {
+        let pack = default_resource_pack_from_bytes(
+            "test-pack.zip".to_string(),
+            b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".to_vec(),
+        )
+        .unwrap();
+        let response = default_resource_pack_response(Some(&pack)).unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/zip");
+        assert_eq!(response.headers()["x-resource-pack-name"], "test-pack.zip");
+    }
+
+    #[tokio::test]
+    async fn pack_upload_and_clear_are_shared_with_harness_io() {
+        let io = Arc::new(WebIo::new());
+        let state = WebState(Arc::new(WebInner {
+            world: RwLock::new(fresh_world("schematics")),
+            io: io.clone(),
+            control: AsyncMutex::new(RunControl::default()),
+            render_lock: AsyncMutex::new(()),
+            output_path: PathBuf::from("build.litematic"),
+            output_string: "build.litematic".to_string(),
+            schematics_dir: "schematics".to_string(),
+            model_name: "test".to_string(),
+            max_turns: 1,
+            max_rounds: 1,
+        }));
+        let bytes = Bytes::from_static(b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
+        assert!(
+            upload_resource_pack(State(state.clone()), HeaderMap::new(), bytes.clone())
+                .await
+                .is_err()
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        upload_resource_pack(State(state.clone()), headers.clone(), bytes)
+            .await
+            .unwrap();
+        assert!(io.resource_pack().is_some());
+        assert_eq!(io.pack_revision.load(Ordering::SeqCst), 1);
+        assert!(
+            upload_resource_pack(State(state.clone()), headers, Bytes::from_static(b"bad"))
+                .await
+                .is_err()
+        );
+        assert!(io.resource_pack().is_some());
+        assert!(clear_resource_pack(State(state.clone()), HeaderMap::new())
+            .await
+            .is_err());
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-requested-with",
+            HeaderValue::from_static("MinecraftBuildHarness"),
+        );
+        clear_resource_pack(State(state), headers).await.unwrap();
+        assert!(io.resource_pack().is_none());
+        assert_eq!(io.pack_revision.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn default_resource_pack_is_optional_and_validated() {
+        assert_eq!(
+            default_resource_pack_response(None).unwrap_err().0,
+            StatusCode::NOT_FOUND
+        );
+        assert!(
+            default_resource_pack_from_bytes("bad.zip".to_string(), b"not zip".to_vec()).is_err()
+        );
+        assert!(default_resource_pack_from_bytes(
+            "large.zip".to_string(),
+            vec![0; MAX_RESOURCE_PACK_BYTES as usize + 1],
+        )
+        .is_err());
     }
 
     #[test]

@@ -142,7 +142,26 @@ async fn run() -> Result<(), String> {
         }
     }
 
-    let io: Arc<dyn HarnessIo> = Arc::new(CliIo::new());
+    let cli_io = CliIo::new();
+    #[cfg(feature = "render")]
+    let cli_io = {
+        let mut io = cli_io;
+        if let Some(path) = std::env::var_os("WEB_RESOURCE_PACK") {
+            let path = std::path::PathBuf::from(path);
+            let metadata = std::fs::metadata(&path).map_err(|error| {
+                format!("cannot read resource pack {}: {error}", path.display())
+            })?;
+            if !metadata.is_file() || metadata.len() > 64 * 1024 * 1024 {
+                return Err("resource pack must be a ZIP file no larger than 64 MiB".to_string());
+            }
+            let bytes = std::fs::read(&path).map_err(|error| {
+                format!("cannot read resource pack {}: {error}", path.display())
+            })?;
+            io.set_resource_pack(minecraft_render::ResourcePack::from_zip(&bytes)?);
+        }
+        io
+    };
+    let io: Arc<dyn HarnessIo> = Arc::new(cli_io);
     let world = fresh_world(&cli.schematics);
 
     // Initial prompt: file, positional text, or stdin.

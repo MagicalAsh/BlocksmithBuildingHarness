@@ -49,9 +49,21 @@ Options: `--prompt <FILE>`, `--output <PATH>` (default
 The optional browser UI provides a build conversation on the left and a
 pan/zoom world preview on the right. It is served only on loopback; the
 agent remains idle until a prompt is submitted. The world view uses browser
-WebGL2 to draw voxel snapshots and animate camera movement locally; a native
-`wgpu` adapter is not required for the browser preview. The optional PNG
-capture endpoint remains available for the render tool.
+WebGPU through the same Bevy/`wgpu` renderer used for native captures. It
+requires a browser with WebGPU enabled and a compatible GPU/driver; WebGL2
+fallback is not currently supported.
+
+Build the browser renderer once (repeat after changing `minecraft-render`):
+
+```powershell
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130 --locked
+cargo build -p minecraft-render-web --target wasm32-unknown-unknown --release
+wasm-bindgen --target web --out-name minecraft_render --out-dir web\renderer target\wasm32-unknown-unknown\release\minecraft_render_web.wasm
+```
+
+The `wasm-bindgen-cli` version must match `wasm-bindgen` in `Cargo.lock`.
+The generated files are local build outputs, not a resource pack. Then run:
 
 ```powershell
 cargo run --features web -- --web
@@ -71,10 +83,42 @@ Submit another prompt while the agent is working to queue direction for its
 next round; without queued direction it continues automatically. Once the
 agent successfully exports to the configured output path, use **Download
 schematic**. Drag to orbit, right-drag (or Shift-drag) to pan, and scroll to
-zoom. The preview draws full cubes with flat block colours in WebGL2 and is a
-visual approximation rather than a full Minecraft renderer. Camera movement
-is rendered locally at the browser's animation-frame rate; voxel data is
+zoom. The preview uses full cubes with flat block colours by default
+and resource-pack models/textures when available. It remains a visual
+approximation rather than a full Minecraft renderer. Camera movement is
+rendered locally at the browser's animation-frame rate; voxel data is
 refreshed only when the world changes.
+
+Use **Load resource pack** to choose a Java Edition resource-pack `.zip` in
+the browser, or set `WEB_RESOURCE_PACK` to a ZIP path before starting the
+server to load a default pack automatically. The application does not include
+or download a resource pack; the default ZIP is served only by the loopback
+web UI, and is limited to 64 MiB. A selected pack is uploaded to the local
+server so that the agent's `render` tool and other open views use it too.
+The shared renderer uses its block textures, inherited block models, blockstate variants/multipart,
+face UVs, model rotations, and partial element geometry where the referenced
+assets are present. Missing models or textures continue to render as flat
+colour cubes.
+
+The harness stores block IDs but not block-state properties. For blockstates
+with variants, the renderer chooses the empty/default variant when present,
+otherwise the lexicographically first variant; conditional multipart parts
+whose properties are absent do not match.
+Consequently directional and neighbor-dependent shapes may look different
+from Minecraft. Resource packs that only override a few vanilla assets may
+not include the base Minecraft models/textures those overrides depend on;
+unsupported model features such as UV locking, animated textures, and
+biome/entity tinting are not reproduced. ZIP64 and archives above the size
+limits are rejected.
+
+In PowerShell, configure a default pack before launching with:
+
+```powershell
+$env:WEB_RESOURCE_PACK = 'C:\packs\my-resource-pack.zip'
+cargo run --features web -- --web
+```
+
+Clear the variable or start a new shell to return to the no-default behavior.
 
 ## Optional renderer
 
@@ -89,8 +133,9 @@ adapter and capture failures are reported as tool errors.
 Call `render` with `camera_pos: [x,y,z]`, `yaw`, and `pitch`; optional
 `width` and `height` default to 512 and must each be in `16..=2048`.
 Yaw 0 looks toward -Z, 90 toward -X, and positive pitch looks upward.
-Rendering is a visual aid only: every block is shown as a full cube in one
-flat colour, so block-specific shapes and properties are not represented.
+The `WEB_RESOURCE_PACK` setting also applies to command-line runs with
+`--features render`. Without a pack, blocks use flat-colour cubes; see the
+resource-pack limitations above.
 
 ## Example session
 
@@ -149,7 +194,11 @@ World semantics in brief (see `HarnessPrompt.md`):
 
 ```powershell
 cargo test
+cargo test -p minecraft-render
 ```
+
+The renderer tests cover ZIP input, model inheritance, blockstate selection,
+UVs and rotations, partial geometry, missing assets and pack replacement.
 
 31 tests: fill/bounds rejection without mutation, shell and
 hollow-shell correctness, outline edges, mirror/copy/move (including

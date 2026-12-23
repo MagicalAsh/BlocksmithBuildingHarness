@@ -7,13 +7,12 @@
 //! [`crate::run_interactive`]).
 
 use crate::camera::CameraSpec;
-use crate::scene::{add_scene_to_app, RenderScene};
+use crate::scene::{add_scene_with_pack, RenderScene};
+use crate::ResourcePack;
 use bevy::asset::RenderAssetUsages;
 use bevy::prelude::*;
 use bevy::render::gpu_readback::{Readback, ReadbackComplete};
-use bevy::render::render_resource::{
-    Extent3d, TextureDimension, TextureFormat, TextureUsages,
-};
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
 use std::io::Cursor;
 
 #[derive(Resource, Default)]
@@ -28,6 +27,17 @@ pub fn render_to_png(
     camera: &CameraSpec,
     width: u32,
     height: u32,
+) -> Result<Vec<u8>, String> {
+    render_to_png_with_pack(scene, camera, width, height, None)
+}
+
+/// Render using an optional resource pack shared with interactive rendering.
+pub fn render_to_png_with_pack(
+    scene: &RenderScene,
+    camera: &CameraSpec,
+    width: u32,
+    height: u32,
+    pack: Option<&ResourcePack>,
 ) -> Result<Vec<u8>, String> {
     camera.validate()?;
     if !(1..=2048).contains(&width) || !(1..=2048).contains(&height) {
@@ -75,14 +85,16 @@ pub fn render_to_png(
         images.add(image)
     };
 
-    add_scene_to_app(&mut app, scene, camera, Some(target_image.clone()));
+    add_scene_with_pack(&mut app, scene, camera, Some(target_image.clone()), pack);
 
     app.world_mut()
         .commands()
         .spawn(Readback::texture(target_image))
-        .observe(|event: On<ReadbackComplete>, mut captured: ResMut<Captured>| {
-            captured.0 = Some(event.data.clone());
-        });
+        .observe(
+            |event: On<ReadbackComplete>, mut captured: ResMut<Captured>| {
+                captured.0 = Some(event.data.clone());
+            },
+        );
 
     app.finish();
     app.cleanup();
@@ -137,6 +149,7 @@ mod tests {
     use super::rgba_to_png;
     use crate::camera::CameraSpec;
     use crate::scene::RenderScene;
+    use std::io::{Cursor, Write};
 
     /// Requires a wgpu adapter (GPU or software rasteriser in CI):
     /// `cargo test -p minecraft-render --features png-capture -- --ignored`
@@ -154,6 +167,38 @@ mod tests {
         // Corner stays sky blue.
         let corner = img.get_pixel(2, 2).0;
         assert!(corner[2] > corner[0], "corner pixel {corner:?}");
+    }
+
+    #[test]
+    #[ignore = "needs a GPU/wgpu adapter"]
+    fn renders_a_resource_pack_model_to_png() {
+        let mut png = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            1,
+            1,
+            image::Rgba([255, 0, 0, 255]),
+        ))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data) in [
+            ("assets/minecraft/blockstates/stone.json", br#"{"variants":{"":{"model":"block/test"}}}"#.as_slice()),
+            ("assets/minecraft/models/block/test.json", br##"{"textures":{"all":"block/test"},"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{"south":{"texture":"#all"}}}]}"##.as_slice()),
+            ("assets/minecraft/textures/block/test.png", png.get_ref().as_slice()),
+        ] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        let pack = crate::ResourcePack::from_zip(&zip.finish().unwrap().into_inner()).unwrap();
+        let scene = RenderScene::from_blocks([([0, 0, 0], "stone")]);
+        let camera = CameraSpec::new([0, 0, 6], 0.0, 0.0);
+        let png = super::render_to_png_with_pack(&scene, &camera, 64, 64, Some(&pack)).unwrap();
+        let image = image::load_from_memory(&png).unwrap().to_rgba8();
+        let pixel = image.get_pixel(32, 32).0;
+        assert!(
+            pixel[0] > 40 && u16::from(pixel[0]) > u16::from(pixel[1]) * 2,
+            "pack pixel {pixel:?}"
+        );
     }
 
     #[test]

@@ -10,6 +10,11 @@ use std::io::{BufRead, Write};
 
 /// Events and user input for one harness session.
 pub trait HarnessIo: Send + Sync {
+    /// Active renderer resource pack, shared with the user-facing preview.
+    #[cfg(feature = "render")]
+    fn resource_pack(&self) -> Option<std::sync::Arc<minecraft_render::ResourcePack>> {
+        None
+    }
     /// A tool call is about to execute.
     fn on_tool_call(&self, tool: &str, args: &Value);
     /// A tool call finished; `result` is its summary (or `{"error": ..}`).
@@ -36,13 +41,22 @@ impl HarnessIo for NullIo {
 /// Terminal front-end: event lines on stdout, prompts on stderr/stdin.
 pub struct CliIo {
     stdin: std::sync::Mutex<std::io::Stdin>,
+    #[cfg(feature = "render")]
+    resource_pack: Option<std::sync::Arc<minecraft_render::ResourcePack>>,
 }
 
 impl CliIo {
     pub fn new() -> Self {
         CliIo {
             stdin: std::sync::Mutex::new(std::io::stdin()),
+            #[cfg(feature = "render")]
+            resource_pack: None,
         }
+    }
+
+    #[cfg(feature = "render")]
+    pub fn set_resource_pack(&mut self, pack: minecraft_render::ResourcePack) {
+        self.resource_pack = Some(std::sync::Arc::new(pack));
     }
 }
 
@@ -59,6 +73,10 @@ fn print_event(line: String) {
 }
 
 impl HarnessIo for CliIo {
+    #[cfg(feature = "render")]
+    fn resource_pack(&self) -> Option<std::sync::Arc<minecraft_render::ResourcePack>> {
+        self.resource_pack.clone()
+    }
     fn on_tool_call(&self, tool: &str, args: &Value) {
         print_event(format!("[tool] {tool}({args})"));
     }

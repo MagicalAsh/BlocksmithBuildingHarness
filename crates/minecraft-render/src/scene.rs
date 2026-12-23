@@ -1,12 +1,14 @@
-//! A renderable voxel scene: every block is a full 1×1×1 cube with one
-//! static colour. Partial/custom block models (slabs, doors, stairs…)
-//! are intentionally not supported yet — they render as their base
-//! material's full cube.
+//! Shared Bevy voxel scene with resource-pack models and flat-colour fallback.
 
 use crate::camera::CameraSpec;
 use crate::color::block_rgb;
+use crate::resource_pack::{BlockModel, ResourcePack};
+use bevy::asset::RenderAssetUsages;
 use bevy::camera::{ClearColorConfig, RenderTarget};
+use bevy::image::ImageSampler;
+use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use std::collections::HashMap;
 
 /// One voxel to render.
@@ -83,31 +85,17 @@ pub fn add_scene_to_app(
     camera: &CameraSpec,
     render_target: Option<Handle<Image>>,
 ) {
-    // Shared cube mesh: every block fully fills its voxel.
-    let cube = {
-        let mut meshes = app.world_mut().resource_mut::<Assets<Mesh>>();
-        meshes.add(Cuboid::new(1.0, 1.0, 1.0))
-    };
-    // One material per distinct colour.
-    let mut material_by_rgb: HashMap<[u8; 3], Handle<StandardMaterial>> = HashMap::new();
-    {
-        let mut materials = app.world_mut().resource_mut::<Assets<StandardMaterial>>();
-        for voxel in &scene.voxels {
-            let rgb = block_rgb(&voxel.block);
-            material_by_rgb.entry(rgb).or_insert_with(|| {
-                materials.add(StandardMaterial {
-                    base_color: Color::srgb(
-                        rgb[0] as f32 / 255.0,
-                        rgb[1] as f32 / 255.0,
-                        rgb[2] as f32 / 255.0,
-                    ),
-                    perceptual_roughness: 1.0,
-                    ..default()
-                })
-            });
-        }
-    }
+    add_scene_with_pack(app, scene, camera, render_target, None);
+}
 
+/// Spawn a scene using the same pack model pipeline on all targets.
+pub fn add_scene_with_pack(
+    app: &mut App,
+    scene: &RenderScene,
+    camera: &CameraSpec,
+    render_target: Option<Handle<Image>>,
+    pack: Option<&ResourcePack>,
+) {
     let cam_pos = camera.position_f64();
     let cam_target = camera.target();
     let up = if camera.pitch_degrees.abs() > 89.0 {
@@ -121,7 +109,11 @@ pub fn add_scene_to_app(
         cam_pos[2] as f32,
     ))
     .looking_at(
-        Vec3::new(cam_target[0] as f32, cam_target[1] as f32, cam_target[2] as f32),
+        Vec3::new(
+            cam_target[0] as f32,
+            cam_target[1] as f32,
+            cam_target[2] as f32,
+        ),
         up,
     );
 
@@ -159,24 +151,145 @@ pub fn add_scene_to_app(
         camera_transform,
     ));
 
-    for voxel in &scene.voxels {
-        let rgb = block_rgb(&voxel.block);
-        let material = material_by_rgb[&rgb].clone();
-        commands.spawn((
-            Mesh3d(cube.clone()),
-            MeshMaterial3d(material),
-            Transform::from_translation(Vec3::new(
-                voxel.pos[0] as f32,
-                voxel.pos[1] as f32,
-                voxel.pos[2] as f32,
-            )),
-        ));
+    drop(commands);
+    replace_voxels(app.world_mut(), scene, pack);
+}
+
+#[derive(Component)]
+struct SceneVoxel;
+
+/// Replace the voxel entities while leaving the camera and lights intact.
+/// Reusing meshes and materials for each block model lets Bevy batch instances.
+pub fn replace_voxels(world: &mut World, scene: &RenderScene, pack: Option<&ResourcePack>) {
+    let entities: Vec<Entity> = world
+        .query_filtered::<Entity, With<SceneVoxel>>()
+        .iter(world)
+        .collect();
+    for entity in entities {
+        world.despawn(entity);
     }
+
+    let cube = world
+        .resource_mut::<Assets<Mesh>>()
+        .add(Cuboid::new(1.0, 1.0, 1.0));
+    let mut materials: HashMap<String, Handle<StandardMaterial>> = HashMap::new();
+    let mut models: HashMap<String, Vec<(Handle<Mesh>, Handle<StandardMaterial>)>> = HashMap::new();
+    for voxel in &scene.voxels {
+        if !models.contains_key(&voxel.block) {
+            let parts = pack
+                .and_then(|pack| pack.model(&voxel.block).map(|model| (pack, model)))
+                .map(|(pack, model)| model_parts(world, pack, &model, &mut materials))
+                .filter(|parts| !parts.is_empty())
+                .unwrap_or_else(|| {
+                    let rgb = block_rgb(&voxel.block);
+                    let key = format!("color:{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
+                    let material = materials
+                        .entry(key)
+                        .or_insert_with(|| {
+                            world
+                                .resource_mut::<Assets<StandardMaterial>>()
+                                .add(StandardMaterial {
+                                    base_color: Color::srgb(
+                                        rgb[0] as f32 / 255.0,
+                                        rgb[1] as f32 / 255.0,
+                                        rgb[2] as f32 / 255.0,
+                                    ),
+                                    perceptual_roughness: 1.0,
+                                    ..default()
+                                })
+                        })
+                        .clone();
+                    vec![(cube.clone(), material)]
+                });
+            models.insert(voxel.block.clone(), parts);
+        }
+        for (mesh, material) in &models[&voxel.block] {
+            world.spawn((
+                SceneVoxel,
+                Mesh3d(mesh.clone()),
+                MeshMaterial3d(material.clone()),
+                Transform::from_xyz(
+                    voxel.pos[0] as f32,
+                    voxel.pos[1] as f32,
+                    voxel.pos[2] as f32,
+                ),
+            ));
+        }
+    }
+}
+
+fn model_parts(
+    world: &mut World,
+    pack: &ResourcePack,
+    model: &BlockModel,
+    materials: &mut HashMap<String, Handle<StandardMaterial>>,
+) -> Vec<(Handle<Mesh>, Handle<StandardMaterial>)> {
+    let mut grouped: HashMap<&str, Vec<&crate::resource_pack::Face>> = HashMap::new();
+    for face in &model.faces {
+        grouped.entry(&face.texture).or_default().push(face);
+    }
+    let mut parts = Vec::new();
+    for (texture, faces) in grouped {
+        let Some(pixels) = pack.texture(texture) else {
+            return Vec::new();
+        };
+        let material = materials
+            .entry(format!("texture:{texture}"))
+            .or_insert_with(|| {
+                let mut image = Image::new(
+                    Extent3d {
+                        width: pixels.width(),
+                        height: pixels.height(),
+                        depth_or_array_layers: 1,
+                    },
+                    TextureDimension::D2,
+                    pixels.as_raw().clone(),
+                    TextureFormat::Rgba8UnormSrgb,
+                    RenderAssetUsages::default(),
+                );
+                image.sampler = ImageSampler::nearest();
+                let image = world.resource_mut::<Assets<Image>>().add(image);
+                world
+                    .resource_mut::<Assets<StandardMaterial>>()
+                    .add(StandardMaterial {
+                        base_color_texture: Some(image),
+                        alpha_mode: AlphaMode::Mask(0.1),
+                        perceptual_roughness: 1.0,
+                        ..default()
+                    })
+            })
+            .clone();
+        let mut positions = Vec::new();
+        let mut normals = Vec::new();
+        let mut uvs = Vec::new();
+        let mut indices = Vec::new();
+        for face in faces {
+            let base = positions.len() as u32;
+            let a = Vec3::from_array(face.positions[1]) - Vec3::from_array(face.positions[0]);
+            let b = Vec3::from_array(face.positions[2]) - Vec3::from_array(face.positions[0]);
+            let normal = a.cross(b).normalize_or_zero().to_array();
+            positions.extend_from_slice(&face.positions);
+            normals.extend_from_slice(&[normal; 4]);
+            uvs.extend_from_slice(&face.uvs);
+            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+        let mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+        .with_inserted_indices(Indices::U32(indices));
+        parts.push((world.resource_mut::<Assets<Mesh>>().add(mesh), material));
+    }
+    parts
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Cursor, Write};
 
     #[test]
     fn scene_sorts_dedups_and_bounds() {
@@ -191,5 +304,60 @@ mod tests {
         assert_eq!(scene.bounds(), Some([[0, 0, -1], [2, 3, 0]]));
         assert!(RenderScene::default().is_empty());
         assert_eq!(RenderScene::default().bounds(), None);
+    }
+
+    #[test]
+    fn pack_meshes_are_shared_and_replaced_with_fallback() {
+        let mut png = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            1,
+            1,
+            image::Rgba([255, 0, 0, 255]),
+        ))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data) in [
+            ("assets/minecraft/blockstates/test.json", br#"{"variants":{"":{"model":"block/test"}}}"#.as_slice()),
+            ("assets/minecraft/models/block/test.json", br##"{"textures":{"all":"block/test"},"elements":[{"from":[0,0,0],"to":[16,8,16],"faces":{"up":{"texture":"#all"}}}]}"##.as_slice()),
+            ("assets/minecraft/textures/block/test.png", png.get_ref().as_slice()),
+        ] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        let pack = ResourcePack::from_zip(&zip.finish().unwrap().into_inner()).unwrap();
+        let scene = RenderScene::from_blocks([([0, 0, 0], "test"), ([1, 0, 0], "test")]);
+        let mut world = World::new();
+        world.init_resource::<Assets<Mesh>>();
+        world.init_resource::<Assets<Image>>();
+        world.init_resource::<Assets<StandardMaterial>>();
+        replace_voxels(&mut world, &scene, Some(&pack));
+        let meshes: Vec<_> = world
+            .query_filtered::<&Mesh3d, With<SceneVoxel>>()
+            .iter(&world)
+            .map(|mesh| mesh.0.clone())
+            .collect();
+        assert_eq!(meshes.len(), 2);
+        assert_eq!(meshes[0], meshes[1]);
+        let mesh = world.resource::<Assets<Mesh>>().get(&meshes[0]).unwrap();
+        assert_eq!(mesh.count_vertices(), 4);
+        let packed_mesh = meshes[0].clone();
+        replace_voxels(&mut world, &scene, None);
+        let meshes: Vec<_> = world
+            .query_filtered::<&Mesh3d, With<SceneVoxel>>()
+            .iter(&world)
+            .map(|mesh| mesh.0.clone())
+            .collect();
+        assert_eq!(meshes.len(), 2);
+        assert_eq!(meshes[0], meshes[1]);
+        assert_ne!(meshes[0], packed_mesh);
+        assert!(
+            world
+                .resource::<Assets<Mesh>>()
+                .get(&meshes[0])
+                .unwrap()
+                .count_vertices()
+                > 4
+        );
     }
 }

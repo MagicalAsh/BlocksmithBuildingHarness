@@ -1,0 +1,12 @@
+[package]
+name = "minecraft-render-web"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib"]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+minecraft-render = { path = "../minecraft-render" }
+wasm-bindgen = "0.2"

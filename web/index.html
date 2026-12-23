@@ -52,6 +52,12 @@
     <section class="world-panel" aria-label="Rendered Minecraft world">
       <div class="world-topbar">
         <div class="world-title"><span class="cube-icon" aria-hidden="true">▧</span><div><span class="section-label">WORLD VIEW</span><strong id="world-name">Untitled build</strong></div></div>
+        <div class="resource-pack-control">
+          <label class="pack-button" for="resource-pack-file">Load resource pack</label>
+          <input id="resource-pack-file" type="file" accept=".zip,application/zip" hidden>
+          <button id="clear-resource-pack" class="pack-clear" type="button" hidden>Clear</button>
+          <span id="resource-pack-status" role="status">No resource pack</span>
+        </div>
         <div class="world-stats"><span id="phase" class="phase-pill"><i></i> Waiting</span><span class="stat"><b id="block-count">0</b> blocks</span></div>
       </div>
       <div id="viewport" class="viewport">
@@ -65,7 +71,7 @@
         <div class="view-controls"><span class="mouse-icon" aria-hidden="true">⌖</span><span>Drag to orbit <b>·</b> right-drag to pan <b>·</b> scroll to zoom</span></div>
         <div class="axis-hint"><span>X</span><i></i><span>Z</span></div>
       </div>
-      <div class="world-footer"><span><i class="render-indicator"></i><span id="render-status">Renderer standing by</span></span><span>Voxel preview <b>·</b> simplified block shapes</span></div>
+      <div class="world-footer"><span><i class="render-indicator"></i><span id="render-status">Renderer standing by</span></span><span>Voxel preview <b>·</b> pack models when available</span></div>
     </section>
   </main>
   <script src="/app.js" defer></script>

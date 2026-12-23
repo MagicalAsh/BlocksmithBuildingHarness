@@ -1,21 +1,21 @@
 //! Bevy-based voxel renderer for the Minecraft build harness.
 //!
-//! Every block renders as a full 1×1×1 cube with a single static colour
-//! ([`color::block_rgb`]); partial/custom block models (slabs, doors,
-//! stairs…) are not supported yet and render as full cubes.
+//! Resource-pack block models and textures are shared across targets;
+//! blocks without supported assets fall back to flat-colour cubes.
 //!
 //! Targets:
 //! - Native: [`render_to_png`] (feature `png-capture`) renders
 //!   offscreen headlessly and returns PNG bytes — used by the harness
 //!   `render` tool.
-//! - WASM / web UI: [`run_interactive`] runs a live Bevy window/canvas
-//!   (bevy_winit) with the same scene construction, ready to embed in
-//!   the future web UI. The crate builds for `wasm32-unknown-unknown`
-//!   (`cargo check -p minecraft-render --target wasm32-unknown-unknown`).
+//! - WASM / web UI: [`browser`] embeds the same scene in a live canvas.
 
 pub mod camera;
 pub mod color;
+pub mod resource_pack;
 pub mod scene;
+
+#[cfg(target_arch = "wasm32")]
+pub mod browser;
 
 #[cfg(all(feature = "png-capture", not(target_arch = "wasm32")))]
 pub mod capture;
@@ -25,7 +25,8 @@ pub use color::block_rgb;
 pub use scene::{RenderScene, Voxel};
 
 #[cfg(all(feature = "png-capture", not(target_arch = "wasm32")))]
-pub use capture::render_to_png;
+pub use capture::{render_to_png, render_to_png_with_pack};
+pub use resource_pack::ResourcePack;
 
 use bevy::prelude::*;
 
