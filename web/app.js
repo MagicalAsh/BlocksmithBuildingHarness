@@ -78,7 +78,14 @@
   function setResourcePackStatus(message, failed = false) {
     resourcePackStatus.textContent = message;
     resourcePackStatus.classList.toggle('error', failed);
+  }
+
+  function updateResourcePack(name, sequence = packSequence) {
+    currentPack = Boolean(name);
+    packName = name;
     clearResourcePack.hidden = !currentPack;
+    if (sequence === packSequence) setResourcePackStatus(name || 'No resource pack');
+    updateRenderStatus();
   }
 
   async function checkResponse(response, fallback) {
@@ -110,20 +117,16 @@
       if (sequence !== packSequence) return;
       if (response.status === 404) {
         module.clear_resource_pack();
-        currentPack = false;
         packName = '';
-        setResourcePackStatus('No resource pack');
       } else {
         await checkResponse(response, 'Server resource pack request failed');
         const bytes = new Uint8Array(await response.arrayBuffer());
         if (sequence !== packSequence) return;
         module.set_resource_pack(bytes);
-        currentPack = true;
         packName = response.headers.get('x-resource-pack-name') || 'Server resource pack';
-        setResourcePackStatus(packName);
       }
+      updateResourcePack(packName, sequence);
       serverPackRevision = revision;
-      updateRenderStatus();
     } catch (error) {
       if (sequence === packSequence) setResourcePackStatus(errorText(error, 'Could not load the server resource pack.'), true);
     } finally {
@@ -145,10 +148,7 @@
       });
       await checkResponse(response, 'Resource pack upload failed');
       module.set_resource_pack(bytes);
-      currentPack = true;
-      packName = file.name || 'Resource pack';
-      if (sequence === packSequence) setResourcePackStatus(packName);
-      updateRenderStatus();
+      updateResourcePack(file.name || 'Resource pack', sequence);
     });
   });
 
@@ -159,10 +159,7 @@
       });
       await checkResponse(response, 'Resource pack removal failed');
       module.clear_resource_pack();
-      currentPack = false;
-      packName = '';
-      if (sequence === packSequence) setResourcePackStatus('No resource pack');
-      updateRenderStatus();
+      updateResourcePack('', sequence);
     });
   });
 
@@ -277,7 +274,7 @@
     pollBusy = true;
     try {
       const response = await fetch('/api/state', { cache: 'no-store' });
-      if (!response.ok) throw new Error(`Status request failed (${response.status})`);
+      await checkResponse(response, 'Status request failed');
       displayState(await response.json());
     } catch (error) {
       connection.classList.remove('connected');
@@ -300,8 +297,8 @@
       const response = await fetch('/api/prompt', {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prompt }),
       });
+      await checkResponse(response, 'Could not send prompt');
       const body = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(body.error || `Could not send prompt (${response.status})`);
       promptBox.value = '';
       formError.textContent = body.message || '';
       formError.dataset.kind = 'run';
