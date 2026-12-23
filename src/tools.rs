@@ -41,6 +41,8 @@ pub fn shared_world(world: World) -> SharedWorld {
 type Handler =
     Arc<dyn Fn(&mut World, &Value) -> Result<Value, HarnessError> + Send + Sync + 'static>;
 
+const MAX_FEEDBACK_BYTES: usize = 4_000;
+
 fn make_tool(
     world: &SharedWorld,
     io: &Arc<dyn HarnessIo>,
@@ -81,6 +83,72 @@ fn make_tool(
             })
         },
     )
+}
+
+fn make_feedback_tool(io: &Arc<dyn HarnessIo>) -> DynamicTool {
+    let io = io.clone();
+    DynamicTool::new_with_context(
+        ToolName::new("request_feedback").expect("static tool names are valid"),
+        "Ask the user a necessary clarification question and wait for their response before continuing.",
+        obj(
+            json!({
+                "question": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_FEEDBACK_BYTES,
+                    "description": "A concise question needed to complete the user's request correctly"
+                }
+            }),
+            &["question"],
+        ),
+        move |_context, args| {
+            let io = io.clone();
+            Box::pin(async move {
+                io.on_tool_call("request_feedback", &args);
+                let result = match feedback_question(&args) {
+                    Ok(question) => request_feedback(io.as_ref(), question).await,
+                    Err(error) => Err(error),
+                };
+                match result {
+                    Ok(value) => {
+                        io.on_tool_result("request_feedback", &value);
+                        Ok(ToolOutput::json(value))
+                    }
+                    Err(error) => {
+                        io.on_tool_result("request_feedback", &json!({"error": error.0}));
+                        Err(ToolExecutionError::invalid_args(error.0))
+                    }
+                }
+            })
+        },
+    )
+}
+
+fn feedback_question(args: &Value) -> Result<String, HarnessError> {
+    let question = str_at(args, "question")?;
+    let question = question.trim();
+    if question.is_empty() {
+        return Err(bad("question must not be empty"));
+    }
+    if question.len() > MAX_FEEDBACK_BYTES {
+        return Err(bad(format!(
+            "question must be at most {MAX_FEEDBACK_BYTES} bytes"
+        )));
+    }
+    Ok(question.to_string())
+}
+
+async fn request_feedback(io: &dyn HarnessIo, question: String) -> Result<Value, HarnessError> {
+    match io.request_feedback(&question).await {
+        Some(feedback) if feedback.len() <= MAX_FEEDBACK_BYTES => Ok(json!({"feedback": feedback})),
+        Some(_) => Err(bad(format!(
+            "feedback must be at most {MAX_FEEDBACK_BYTES} bytes"
+        ))),
+        None => {
+            io.cancel_session();
+            Err(bad("user input closed while awaiting feedback"))
+        }
+    }
 }
 
 // -- argument parsing helpers ----------------------------------------------
@@ -211,6 +279,8 @@ fn palette_schema() -> Value {
 /// Build every harness tool bound to `world`, reporting through `io`.
 pub fn all_tools(world: &SharedWorld, io: &Arc<dyn HarnessIo>) -> Vec<DynamicTool> {
     let mut tools = Vec::new();
+
+    tools.push(make_feedback_tool(io));
 
     tools.push(make_tool(world, io, "inspect",
         "Report what is in a region of the composite world: block counts, a few sample blocks, and occupied bounds. Omit the region for the whole world.",
@@ -721,6 +791,7 @@ fn make_render_tool(world: &SharedWorld, io: &Arc<dyn HarnessIo>) -> DynamicTool
 pub fn tool_names() -> Vec<&'static str> {
     #[allow(unused_mut)]
     let mut names = vec![
+        "request_feedback",
         "inspect",
         "bounds",
         "count",
@@ -764,13 +835,55 @@ pub fn tool_names() -> Vec<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::io::NullIo;
+    use crate::io::{IoFuture, NullIo, SessionCancellation};
     use crate::litematic_io::RegionSelector;
+
+    struct FeedbackTestIo {
+        response: Mutex<Option<tokio::sync::oneshot::Receiver<String>>>,
+        cancellation: SessionCancellation,
+    }
+
+    impl FeedbackTestIo {
+        fn new() -> (Self, tokio::sync::oneshot::Sender<String>) {
+            let (sender, receiver) = tokio::sync::oneshot::channel();
+            (
+                Self {
+                    response: Mutex::new(Some(receiver)),
+                    cancellation: SessionCancellation::default(),
+                },
+                sender,
+            )
+        }
+    }
+
+    impl HarnessIo for FeedbackTestIo {
+        fn on_tool_call(&self, _tool: &str, _args: &Value) {}
+        fn on_tool_result(&self, _tool: &str, _result: &Value) {}
+        fn on_assistant_text(&self, _text: &str) {}
+        fn read_line(&self, _prompt: &str) -> Option<String> {
+            None
+        }
+        fn request_feedback(&self, _question: &str) -> IoFuture<'_, Option<String>> {
+            let receiver = self.response.lock().unwrap().take();
+            Box::pin(async move {
+                match receiver {
+                    Some(receiver) => receiver.await.ok(),
+                    None => None,
+                }
+            })
+        }
+        fn cancel_session(&self) {
+            self.cancellation.cancel();
+        }
+        fn session_cancelled(&self) -> IoFuture<'_, ()> {
+            self.cancellation.cancelled()
+        }
+    }
 
     #[test]
     fn every_named_tool_is_registered_once() {
         let world = shared_world(World::new());
-        let io: Arc<dyn HarnessIo> = Arc::new(NullIo);
+        let io: Arc<dyn HarnessIo> = Arc::new(NullIo::default());
         let tools = all_tools(&world, &io);
         let names: Vec<String> = tools
             .iter()
@@ -787,6 +900,58 @@ mod tests {
         assert!(names.iter().any(|name| name == "render"));
         #[cfg(not(feature = "render"))]
         assert!(!names.iter().any(|name| name == "render"));
+    }
+
+    #[tokio::test]
+    async fn request_feedback_waits_then_returns_the_user_response() {
+        let (io_state, response_sender) = FeedbackTestIo::new();
+        let io_state = Arc::new(io_state);
+        let io: Arc<dyn HarnessIo> = io_state.clone();
+        let tool = make_feedback_tool(&io);
+        let task = tokio::spawn(async move {
+            tool.run(json!({"question": "Which entrance should face the path?"}))
+                .await
+        });
+
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished());
+        response_sender
+            .send("Face the entrance east.".to_string())
+            .unwrap();
+
+        let output = task.await.unwrap().unwrap();
+        let content = format!("{:?}", output.as_content());
+        assert!(content.contains("feedback"), "{content}");
+        assert!(content.contains("Face the entrance east."), "{content}");
+    }
+
+    #[tokio::test]
+    async fn request_feedback_input_closure_cancels_the_session() {
+        let (io_state, response_sender) = FeedbackTestIo::new();
+        let io_state = Arc::new(io_state);
+        let io: Arc<dyn HarnessIo> = io_state.clone();
+        let tool = make_feedback_tool(&io);
+        drop(response_sender);
+
+        let result = tool
+            .run(json!({"question": "Which style do you prefer?"}))
+            .await;
+
+        assert!(result.is_err());
+        io_state.session_cancelled().await;
+    }
+
+    #[test]
+    fn feedback_questions_must_be_nonempty_and_bounded() {
+        assert!(feedback_question(&json!({"question": "  "})).is_err());
+        assert!(feedback_question(&json!({
+            "question": "x".repeat(MAX_FEEDBACK_BYTES + 1)
+        }))
+        .is_err());
+        assert_eq!(
+            feedback_question(&json!({"question": "  Which side?  "})).unwrap(),
+            "Which side?"
+        );
     }
 
     #[cfg(feature = "render")]
@@ -867,6 +1032,13 @@ mod tests {
             fn read_line(&self, _prompt: &str) -> Option<String> {
                 None
             }
+            fn request_feedback(&self, _question: &str) -> IoFuture<'_, Option<String>> {
+                Box::pin(async { None })
+            }
+            fn cancel_session(&self) {}
+            fn session_cancelled(&self) -> IoFuture<'_, ()> {
+                Box::pin(std::future::pending())
+            }
         }
 
         let io = RecordingIo::default();
@@ -884,7 +1056,7 @@ mod tests {
         let mut world = World::new();
         world.place("stone", [0, 0, 0]).unwrap();
         let world = shared_world(world);
-        let io: Arc<dyn HarnessIo> = Arc::new(NullIo);
+        let io: Arc<dyn HarnessIo> = Arc::new(NullIo::default());
         let tool = make_render_tool(&world, &io);
 
         let output = tool

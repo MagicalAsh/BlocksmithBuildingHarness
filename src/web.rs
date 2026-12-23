@@ -1,6 +1,6 @@
 //! Loopback-only browser front end for the build harness.
 
-use crate::io::HarnessIo;
+use crate::io::{HarnessIo, IoFuture, SessionCancellation};
 use crate::session::{build_agent, fresh_world, run_session, SessionConfig, SessionError};
 use crate::tools::SharedWorld;
 use axum::body::Bytes;
@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock};
+use tokio::sync::{oneshot, Mutex as AsyncMutex, Notify, RwLock};
 
 const MAX_PROMPT_BYTES: usize = 4_000;
 const MAX_QUEUED_DIRECTIONS: usize = 16;
@@ -65,6 +65,7 @@ struct UiEvent {
 struct UiData {
     phase: String,
     error: Option<String>,
+    feedback_question: Option<String>,
     revision: u64,
     next_event_id: u64,
     events: VecDeque<UiEvent>,
@@ -75,6 +76,7 @@ impl Default for UiData {
         Self {
             phase: "idle".to_string(),
             error: None,
+            feedback_question: None,
             revision: 0,
             next_event_id: 1,
             events: VecDeque::new(),
@@ -85,9 +87,49 @@ impl Default for UiData {
 struct WebIo {
     data: Mutex<UiData>,
     directions: Mutex<VecDeque<String>>,
+    feedback: Mutex<Option<PendingFeedback>>,
+    next_feedback_id: AtomicU64,
+    cancellation: SessionCancellation,
     export_signal: Mutex<Option<Arc<Notify>>>,
     resource_pack: Mutex<Option<DefaultResourcePack>>,
     pack_revision: AtomicU64,
+}
+
+struct PendingFeedback {
+    id: u64,
+    sender: oneshot::Sender<String>,
+}
+
+struct FeedbackRegistration<'a> {
+    io: &'a WebIo,
+    id: u64,
+}
+
+impl Drop for FeedbackRegistration<'_> {
+    fn drop(&mut self) {
+        let mut feedback = self
+            .io
+            .feedback
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if feedback
+            .as_ref()
+            .is_some_and(|pending| pending.id == self.id)
+        {
+            feedback.take();
+            self.io
+                .data
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .feedback_question = None;
+        }
+    }
+}
+
+enum PromptDisposition {
+    Feedback,
+    Queued,
+    Full,
 }
 
 impl WebIo {
@@ -95,6 +137,9 @@ impl WebIo {
         Self {
             data: Mutex::new(UiData::default()),
             directions: Mutex::new(VecDeque::new()),
+            feedback: Mutex::new(None),
+            next_feedback_id: AtomicU64::new(1),
+            cancellation: SessionCancellation::default(),
             export_signal: Mutex::new(None),
             resource_pack: Mutex::new(None),
             pack_revision: AtomicU64::new(0),
@@ -102,6 +147,8 @@ impl WebIo {
     }
 
     fn reset(&self) {
+        let mut feedback = self.feedback.lock().unwrap_or_else(PoisonError::into_inner);
+        feedback.take();
         let mut data = self.data.lock().unwrap_or_else(PoisonError::into_inner);
         let revision = data.revision.saturating_add(1);
         *data = UiData {
@@ -109,6 +156,8 @@ impl WebIo {
             ..UiData::default()
         };
         drop(data);
+        drop(feedback);
+        self.cancellation.reset();
         self.directions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -159,16 +208,57 @@ impl WebIo {
             .clone()
     }
 
-    fn enqueue_direction(&self, direction: String) -> bool {
+    fn submit_prompt(&self, prompt: String) -> PromptDisposition {
+        let mut feedback = self.feedback.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(pending) = feedback.take() {
+            if pending.sender.send(prompt.clone()).is_ok() {
+                self.data
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .feedback_question = None;
+                drop(feedback);
+                self.record("user", prompt, false);
+                return PromptDisposition::Feedback;
+            }
+            self.data
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .feedback_question = None;
+        }
+
         let mut directions = self
             .directions
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if directions.len() >= MAX_QUEUED_DIRECTIONS {
-            return false;
+            return PromptDisposition::Full;
         }
-        directions.push_back(direction);
-        true
+        directions.push_back(prompt.clone());
+        drop(directions);
+        drop(feedback);
+        self.record("user", prompt, false);
+        PromptDisposition::Queued
+    }
+
+    fn request_feedback<'a>(&'a self, question: &str) -> IoFuture<'a, Option<String>> {
+        let id = self.next_feedback_id.fetch_add(1, Ordering::SeqCst);
+        let (sender, receiver) = oneshot::channel();
+        {
+            let mut feedback = self.feedback.lock().unwrap_or_else(PoisonError::into_inner);
+            if feedback.is_some() {
+                return Box::pin(async { None });
+            }
+            self.data
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .feedback_question = Some(question.to_string());
+            *feedback = Some(PendingFeedback { id, sender });
+        }
+        let registration = FeedbackRegistration { io: self, id };
+        Box::pin(async move {
+            let _registration = registration;
+            receiver.await.ok()
+        })
     }
 }
 
@@ -223,6 +313,18 @@ impl HarnessIo for WebIo {
                 .unwrap_or_default(),
         )
     }
+
+    fn request_feedback(&self, question: &str) -> IoFuture<'_, Option<String>> {
+        WebIo::request_feedback(self, question)
+    }
+
+    fn cancel_session(&self) {
+        self.cancellation.cancel();
+    }
+
+    fn session_cancelled(&self) -> IoFuture<'_, ()> {
+        self.cancellation.cancelled()
+    }
 }
 
 #[derive(Debug)]
@@ -264,6 +366,7 @@ struct StateResponse {
     completed: bool,
     download_ready: bool,
     error: Option<String>,
+    feedback_question: Option<String>,
     block_count: usize,
     revision: u64,
     pack_revision: u64,
@@ -648,6 +751,7 @@ async fn state_handler(State(state): State<WebState>) -> Json<StateResponse> {
         phase: data.phase,
         download_ready: ready,
         error: data.error,
+        feedback_question: data.feedback_question,
         block_count,
         revision: data.revision,
         pack_revision: state.0.io.pack_revision.load(Ordering::SeqCst),
@@ -669,18 +773,22 @@ async fn prompt_handler(
         .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
     let mut control = state.0.control.lock().await;
     if control.active {
-        if !state.0.io.enqueue_direction(prompt.clone()) {
-            return Err(ApiError(
+        return match state.0.io.submit_prompt(prompt) {
+            PromptDisposition::Feedback => Ok(Json(PromptResponse {
+                started: false,
+                queued: false,
+                message: "Feedback sent to the agent.",
+            })),
+            PromptDisposition::Queued => Ok(Json(PromptResponse {
+                started: false,
+                queued: true,
+                message: "Direction queued for the next agent round.",
+            })),
+            PromptDisposition::Full => Err(ApiError(
                 StatusCode::TOO_MANY_REQUESTS,
                 "the direction queue is full; wait for another agent round".to_string(),
-            ));
-        }
-        state.0.io.record("user", prompt, false);
-        return Ok(Json(PromptResponse {
-            started: false,
-            queued: true,
-            message: "Direction queued for the next agent round.",
-        }));
+            )),
+        };
     }
 
     let provider = OpenAIConfig::from_env()
@@ -865,18 +973,72 @@ mod tests {
     #[test]
     fn queued_directions_are_consumed_once_then_auto_continue() {
         let io = WebIo::new();
-        assert!(io.enqueue_direction("add a doorway".to_string()));
+        assert!(matches!(
+            io.submit_prompt("add a doorway".to_string()),
+            PromptDisposition::Queued
+        ));
         assert_eq!(io.read_line(""), Some("add a doorway".to_string()));
         assert_eq!(io.read_line(""), Some(String::new()));
+    }
+
+    #[tokio::test]
+    async fn feedback_wait_wakes_on_submission_and_preserves_queued_directions() {
+        let io = WebIo::new();
+        assert!(matches!(
+            io.submit_prompt("add a doorway".to_string()),
+            PromptDisposition::Queued
+        ));
+        let waiting = io.request_feedback("Which side should the entrance face?");
+        tokio::pin!(waiting);
+        assert_eq!(
+            io.snapshot().feedback_question.as_deref(),
+            Some("Which side should the entrance face?")
+        );
+
+        tokio::select! {
+            biased;
+            response = &mut waiting => panic!("feedback unexpectedly completed: {response:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert!(matches!(
+            io.submit_prompt("Face the path.".to_string()),
+            PromptDisposition::Feedback
+        ));
+        assert_eq!(waiting.await, Some("Face the path.".to_string()));
+        assert_eq!(io.snapshot().feedback_question, None);
+
+        assert!(matches!(
+            io.submit_prompt("Add a porch too.".to_string()),
+            PromptDisposition::Queued
+        ));
+        assert_eq!(io.read_line(""), Some("add a doorway".to_string()));
+        assert_eq!(io.read_line(""), Some("Add a porch too.".to_string()));
+    }
+
+    #[tokio::test]
+    async fn feedback_submission_is_not_lost_before_wait_is_polled() {
+        let io = WebIo::new();
+        let waiting = io.request_feedback("What color should the roof be?");
+        assert!(matches!(
+            io.submit_prompt("Dark oak.".to_string()),
+            PromptDisposition::Feedback
+        ));
+        assert_eq!(waiting.await, Some("Dark oak.".to_string()));
     }
 
     #[test]
     fn direction_queue_is_bounded_and_preserves_order() {
         let io = WebIo::new();
         for index in 0..MAX_QUEUED_DIRECTIONS {
-            assert!(io.enqueue_direction(index.to_string()));
+            assert!(matches!(
+                io.submit_prompt(index.to_string()),
+                PromptDisposition::Queued
+            ));
         }
-        assert!(!io.enqueue_direction("overflow".to_string()));
+        assert!(matches!(
+            io.submit_prompt("overflow".to_string()),
+            PromptDisposition::Full
+        ));
         for index in 0..MAX_QUEUED_DIRECTIONS {
             assert_eq!(io.read_line(""), Some(index.to_string()));
         }
@@ -887,7 +1049,10 @@ mod tests {
         let io = WebIo::new();
         io.set_phase("error", Some("previous failure".to_string()));
         io.record("user", "previous prompt", true);
-        io.enqueue_direction("stale direction".to_string());
+        assert!(matches!(
+            io.submit_prompt("stale direction".to_string()),
+            PromptDisposition::Queued
+        ));
         io.begin_run();
 
         io.reset();

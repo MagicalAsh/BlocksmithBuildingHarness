@@ -1,6 +1,8 @@
 (() => {
   const form = document.querySelector('#prompt-form');
   const promptBox = document.querySelector('#prompt');
+  const promptLabel = document.querySelector('#prompt-label');
+  const feedbackQuestion = document.querySelector('#feedback-question');
   const sendButton = document.querySelector('#send');
   const sendLabel = sendButton.querySelector('span');
   const promptHint = document.querySelector('#prompt-hint');
@@ -243,14 +245,21 @@
     connection.classList.add('connected');
     connection.innerHTML = '<i></i> Connected';
     blockCount.textContent = state.block_count.toLocaleString();
+    const question = typeof state.feedback_question === 'string' ? state.feedback_question : '';
+    feedbackQuestion.hidden = !question;
+    feedbackQuestion.textContent = question;
     phasePill.className = `phase-pill ${state.phase}`;
-    const labels = { idle: 'Waiting', running: 'Building', completed: 'Complete', error: 'Needs attention' };
+    const labels = { idle: 'Waiting', running: question ? 'Feedback needed' : 'Building', completed: 'Complete', error: 'Needs attention' };
     phasePill.innerHTML = `<i></i> ${labels[state.phase] || state.phase}`;
-    sendLabel.textContent = state.running ? 'Send direction' : 'Start building';
-    promptHint.textContent = state.running ? 'Send a direction for the next agent round' : 'Be as specific as you like';
+    promptLabel.textContent = question ? 'YOUR FEEDBACK' : 'DESCRIBE YOUR BUILD';
+    sendLabel.textContent = question ? 'Send feedback' : state.running ? 'Send direction' : 'Start building';
+    promptHint.textContent = question
+      ? 'Reply to resume the agent'
+      : state.running ? 'Send a direction for the next agent round' : 'Be as specific as you like';
     download.classList.toggle('disabled', !state.download_ready);
     download.setAttribute('aria-disabled', String(!state.download_ready));
     if (state.completed) document.querySelector('#world-name').textContent = 'Build complete';
+    else if (question) document.querySelector('#world-name').textContent = 'Waiting for feedback';
     else if (state.running) document.querySelector('#world-name').textContent = 'Agent at work';
     else document.querySelector('#world-name').textContent = 'Untitled build';
     if (state.error) {

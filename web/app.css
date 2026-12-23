@@ -48,6 +48,8 @@ button, textarea { font: inherit; }
 .event-message { margin: 0; color: #c4c9bf; font: 11px/1.55 var(--mono); overflow-wrap: anywhere; white-space: pre-wrap; }
 .event.assistant .event-message, .event.user .event-message { font: 12px/1.55 'DM Sans', sans-serif; }
 .prompt-form { padding-top: 18px; border-top: 1px solid var(--line); }
+.feedback-question { padding: 10px 12px; margin: 0 0 14px; border: 1px solid rgba(196,240,111,.2); border-radius: 7px; background: rgba(196,240,111,.045); color: #dce8ca; font-size: 12px; line-height: 1.5; white-space: pre-wrap; }
+.feedback-question[hidden] { display: none; }
 .prompt-form label { display: block; margin-bottom: 9px; color: var(--muted); font: 500 9px var(--mono); letter-spacing: .12em; }
 .prompt-form textarea { width: 100%; min-height: 96px; resize: vertical; padding: 13px 14px; border: 1px solid rgba(215,229,202,.13); border-radius: 8px; outline: none; background: #101510; color: var(--ink); font-size: 13px; line-height: 1.55; transition: border-color .2s, box-shadow .2s; }
 .prompt-form textarea:focus { border-color: rgba(196,240,111,.65); box-shadow: 0 0 0 3px rgba(196,240,111,.07); }

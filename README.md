@@ -32,6 +32,12 @@ shows every tool call/result as the model works, and lets you add
 direction whenever the model pauses without exporting. The program
 exits as soon as `export_litematic` succeeds.
 
+If the agent needs a required clarification, it can call
+`request_feedback(question)`. The CLI waits for a response on stdin without
+blocking the async runtime; closing stdin cancels the run. A file-supplied
+initial prompt disables ordinary between-round input, but explicit feedback
+can still be answered on stdin when it is available.
+
 Headless mode reads the initial prompt from a file and auto-continues
 until export:
 
@@ -83,7 +89,10 @@ cargo run --features web -- --web --env-file configs\local.env --output builds\g
 ```
 
 Submit another prompt while the agent is working to queue direction for its
-next round; without queued direction it continues automatically. Once the
+next round; without queued direction it continues automatically. When the
+agent calls `request_feedback`, the question appears above the prompt field
+and the next submitted prompt is delivered as the answer, resuming the active
+agent turn. Once the
 agent successfully exports to the configured output path, use **Download
 schematic**. Drag to orbit, right-drag (or Shift-drag) to pan, and scroll to
 zoom. The preview uses full cubes with flat block colours by default

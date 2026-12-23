@@ -62,6 +62,8 @@ pub fn system_prompt(export_path: &str, schematics_dir: &str) -> String {
          x[{mnx}..{mxx}], y[{mny}..{mxy}], z[{mnz}..{mxz}] (inclusive). Coordinates are [x,y,z] arrays. \
          Simple builds need only the default layer.\n\
          Rules:\n\
+         - Do only the work the user requested and what is necessary to complete it; do not add unrelated features or extra work. Ask for clarification if the requested scope is unclear.\n\
+         - Use request_feedback(question) only when a necessary ambiguity blocks correct completion; it pauses work until the user replies. Do not guess or continue before the answer, and do not ask optional questions.\n\
          - Block ids are plain Minecraft ids without namespace: stone, cobblestone, mossy_cobblestone, \
            oak_planks, oak_log, spruce_planks, glass, white_wool, bricks, dirt, sand, gravel, \
            smooth_stone, stone_bricks, quartz_block, obsidian, glowstone, lantern, tnt, barrier, and the \
@@ -144,12 +146,16 @@ pub async fn run_session(
     let mut prompt = config.initial_prompt.clone();
 
     for round in 0..config.max_rounds {
-        let response = agent
-            .prompt(prompt.clone())
-            .history(history.iter().cloned())
-            .max_turns(config.max_turns)
-            .await
-            .map_err(|e| SessionError(format!("model run failed: {e}")))?;
+        let response = tokio::select! {
+            result = agent
+                .prompt(prompt.clone())
+                .history(history.iter().cloned())
+                .max_turns(config.max_turns) => result
+                    .map_err(|e| SessionError(format!("model run failed: {e}")))?,
+            _ = io.session_cancelled() => {
+                return Err(SessionError("user input closed while awaiting feedback".to_string()));
+            }
+        };
         history.extend(response.messages.iter().cloned());
         io.on_assistant_text(&response.output());
 
@@ -199,6 +205,7 @@ mod tests {
         let p = system_prompt("out.litematic", "schematics");
         assert!(p.contains("export_litematic"));
         assert!(p.contains("out.litematic"));
+        assert!(p.contains("request_feedback(question)"));
         assert!(p.contains("-64"));
         #[cfg(feature = "render")]
         assert!(p.contains("render(camera_pos, yaw, pitch)"));
