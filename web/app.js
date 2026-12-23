@@ -25,7 +25,7 @@
 
   const view = { target: [0, 5, 0], yaw: 44, pitch: -32, distance: 34 };
   let latestRevision = -1;
-  let latestEventIds = '';
+  let latestEventsSignature = '';
   let pollBusy = false;
   let sceneBusy = false;
   let scenePending = false;
@@ -213,6 +213,51 @@
     }
   }
 
+  function parseToolCall(message) {
+    const separator = message.indexOf('(');
+    const name = message.slice(0, separator).trim();
+    if (separator <= 0 || !message.endsWith(')') || !/^[a-zA-Z0-9_]+$/.test(name)) return null;
+    return { name, args: message.slice(separator + 1, -1) };
+  }
+
+  function parseToolResult(message) {
+    const separator = message.indexOf(':');
+    const name = message.slice(0, separator).trim();
+    if (separator <= 0 || !/^[a-zA-Z0-9_]+$/.test(name)) return null;
+    return { name, response: message.slice(separator + 1).trimStart() };
+  }
+
+  function buildEventCards(events) {
+    const cards = [];
+    const pending = new Map();
+    for (const event of events) {
+      if (event.kind === 'tool') {
+        const call = parseToolCall(event.message);
+        if (call) {
+          const card = { type: 'tool', call, callEvent: event, result: null };
+          cards.push(card);
+          const calls = pending.get(call.name) || [];
+          calls.push(card);
+          pending.set(call.name, calls);
+          continue;
+        }
+      } else if (event.kind === 'result') {
+        const result = parseToolResult(event.message);
+        if (result) {
+          const calls = pending.get(result.name);
+          if (calls && calls.length) {
+            calls.shift().result = { ...result, event };
+          } else {
+            cards.push({ type: 'orphan-result', result, event });
+          }
+          continue;
+        }
+      }
+      cards.push({ type: 'event', event });
+    }
+    return cards;
+  }
+
   function addEvent(event) {
     const article = document.createElement('article');
     article.className = `event ${event.kind}`;
@@ -230,20 +275,124 @@
     return article;
   }
 
+  function addToolCard(card) {
+    const item = document.createElement('details');
+    const callEvent = card.callEvent;
+    const name = card.call ? card.call.name : card.result.name;
+    item.className = 'event tool-card';
+    item.dataset.cardKey = callEvent
+      ? JSON.stringify([callEvent.id, callEvent.message])
+      : JSON.stringify(['result', card.event.id, card.event.message]);
+
+    const summary = document.createElement('summary');
+    summary.className = 'event-top';
+    const dot = document.createElement('i');
+    dot.className = 'event-dot';
+    const label = document.createElement('span');
+    label.className = 'tool-kind';
+    label.textContent = callEvent ? 'TOOL CALL' : 'TOOL RESULT';
+    if (callEvent) label.classList.add(...toolTipClasses(name, card.result));
+    const toolName = document.createElement('span');
+    toolName.className = 'tool-name';
+    toolName.textContent = name;
+    summary.append(dot, label, toolName);
+
+    const details = document.createElement('div');
+    details.className = 'tool-details';
+    if (callEvent) {
+      appendToolField(details, 'Call', callEvent.message);
+    } else {
+      appendToolField(details, 'Call', 'Call is no longer in the retained log.');
+    }
+    if (card.result) {
+      const failed = isToolError(card.result.response);
+      appendToolField(details, 'Response', card.result.response, failed);
+    } else {
+      const pending = document.createElement('p');
+      pending.className = 'tool-pending';
+      pending.textContent = 'Waiting for response…';
+      details.append(pending);
+    }
+    item.append(summary, details);
+    return item;
+  }
+
+  function toolTipClasses(name, result) {
+    if (name === 'validate') return [`tip-${validationTipState(result)}`];
+    if (name === 'undo') return ['tip-orange'];
+    if (name.startsWith('layer_') || name === 'clear_layer' || name === 'copy_layer') return ['tip-layer'];
+    if (isPlacementTool(name)) return ['tip-placement'];
+    return [];
+  }
+
+  function validationTipState(result) {
+    if (!result) return 'yellow';
+    try {
+      const value = JSON.parse(result.response);
+      if (value?.error != null || value?.ok === false || (Array.isArray(value?.errors) && value.errors.length > 0)) {
+        return 'red';
+      }
+      if (value?.ok === true) {
+        return Array.isArray(value.warnings) && value.warnings.length > 0 ? 'yellow' : 'green';
+      }
+    } catch {
+      return 'yellow';
+    }
+    return 'yellow';
+  }
+
+  function isPlacementTool(name) {
+    return [
+      'place', 'fill', 'replace', 'fill_weighted', 'replace_weighted', 'shell', 'hollow_shell',
+      'outline', 'line', 'slope', 'ball', 'cylinder', 'cone', 'torus', 'copy', 'move',
+      'mirror', 'rotate', 'clear', 'paste',
+    ].includes(name);
+  }
+
+  function appendToolField(parent, labelText, value, failed = false) {
+    const field = document.createElement('div');
+    field.className = 'tool-field';
+    const label = document.createElement('span');
+    label.className = 'tool-field-label';
+    label.textContent = labelText;
+    const message = document.createElement('pre');
+    message.className = `event-message${failed ? ' tool-failed' : ''}`;
+    message.textContent = value;
+    field.append(label, message);
+    parent.append(field);
+  }
+
+  function isToolError(response) {
+    try {
+      const value = JSON.parse(response);
+      return value !== null && typeof value === 'object' && value.error != null;
+    } catch {
+      return false;
+    }
+  }
+
   function showEvents(events) {
-    const signature = events.map(event => event.id).join(',');
-    if (signature === latestEventIds) return;
-    latestEventIds = signature;
+    const signature = JSON.stringify(events.map(event => [event.id, event.kind, event.message]));
+    if (signature === latestEventsSignature) return;
+    latestEventsSignature = signature;
+    const expanded = new Set([...eventsBox.querySelectorAll('details.tool-card[open]')]
+      .map(card => card.dataset.cardKey));
+    const wasAtBottom = eventsBox.scrollHeight - eventsBox.scrollTop - eventsBox.clientHeight < 20;
     eventsBox.replaceChildren();
     if (!events.length) {
       const empty = document.createElement('div');
       empty.className = 'empty-log';
       empty.innerHTML = '<span class="empty-icon">✳</span><p>Your build story<br>will unfold here.</p>';
       eventsBox.append(empty);
+      if (wasAtBottom) eventsBox.scrollTop = eventsBox.scrollHeight;
       return;
     }
-    for (const event of events) eventsBox.append(addEvent(event));
-    eventsBox.scrollTop = eventsBox.scrollHeight;
+    for (const card of buildEventCards(events)) {
+      const element = card.type === 'event' ? addEvent(card.event) : addToolCard(card);
+      if (card.type !== 'event') element.open = expanded.has(element.dataset.cardKey);
+      eventsBox.append(element);
+    }
+    if (wasAtBottom) eventsBox.scrollTop = eventsBox.scrollHeight;
   }
 
   function displayState(state) {

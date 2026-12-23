@@ -47,6 +47,25 @@ button, textarea, select { font: inherit; }
 .event.error .event-dot { background: #ed8e75; }
 .event-message { margin: 0; color: #c4c9bf; font: 11px/1.55 var(--mono); overflow-wrap: anywhere; white-space: pre-wrap; }
 .event.assistant .event-message, .event.user .event-message { font: 12px/1.55 'DM Sans', sans-serif; }
+.event.tool-card { padding: 0; overflow: hidden; }
+.tool-card > summary { display: flex; align-items: center; gap: 7px; padding: 10px 12px; margin: 0; cursor: pointer; list-style: none; }
+.tool-card > summary::-webkit-details-marker { display: none; }
+.tool-card > summary::after { margin-left: auto; color: var(--muted); font: 14px var(--mono); content: '+'; }
+.tool-card[open] > summary::after { content: '−'; }
+.tool-kind { display: inline-flex; align-items: center; padding: 3px 6px; border-radius: 3px; background: rgba(215,229,202,.07); color: var(--muted); font: 700 8px var(--mono); letter-spacing: .06em; }
+.tool-kind.tip-green { background: rgba(196,240,111,.12); color: var(--green); }
+.tool-kind.tip-yellow { background: rgba(244,211,94,.12); color: #f4d35e; }
+.tool-kind.tip-red { background: rgba(255,45,55,.16); color: #ff2d37; }
+.tool-kind.tip-orange { background: rgba(244,163,89,.13); color: #f4a359; }
+.tool-kind.tip-layer { background: rgba(43,75,116,.42); color: #87aeda; }
+.tool-kind.tip-placement { background: rgba(115,190,242,.12); color: #a9ddff; }
+.tool-name { color: #dce1d7; font: 10px var(--mono); letter-spacing: 0; text-transform: none; }
+.tool-details { padding: 0 12px 11px; border-top: 1px solid var(--line); }
+.tool-field { padding-top: 9px; }
+.tool-field-label { display: block; margin-bottom: 4px; color: var(--green); font: 9px var(--mono); text-transform: uppercase; letter-spacing: .08em; }
+.tool-field .event-message { max-height: 24vh; overflow: auto; }
+.tool-failed { color: #ed9b84; }
+.tool-pending { margin: 9px 0 0; color: var(--muted); font: 10px var(--mono); }
 .prompt-form { padding-top: 18px; border-top: 1px solid var(--line); }
 .feedback-question { padding: 10px 12px; margin: 0 0 14px; border: 1px solid rgba(196,240,111,.2); border-radius: 7px; background: rgba(196,240,111,.045); color: #dce8ca; font-size: 12px; line-height: 1.5; white-space: pre-wrap; }
 .feedback-question[hidden] { display: none; }
