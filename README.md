@@ -109,8 +109,10 @@ run. Support depends on the configured model endpoint; unsupported settings
 are reported as build errors. The build log shows only reasoning text the
 configured provider explicitly returns: streamed reasoning updates as it
 arrives, while a provider-supplied summary appears when the response completes.
-Some providers and models expose no reasoning content. Drag to orbit,
-right-drag (or Shift-drag) to pan, and scroll to zoom. The preview uses full
+Some providers and models expose no reasoning content. Focus the world view
+and hold W/A/S/D to fly through it in noclip; W/S follow the view direction,
+including its vertical angle, while A/D strafe. Drag to orbit, right-drag (or
+Shift-drag) to pan, and scroll to zoom. The preview uses full
 cubes with flat block colours by default
 and resource-pack models/textures when available. It remains a visual
 approximation rather than a full Minecraft renderer. Camera movement is

@@ -40,6 +40,9 @@
   let syncingPack = false;
   let renderer = null;
   let drag = null;
+  const movementKeys = new Set();
+  let movementFrame = 0;
+  let lastMovementTime = null;
   let promptBusy = false;
   let stopBusy = false;
   let runStopping = false;
@@ -71,6 +74,46 @@
 
   function requestDraw() {
     if (renderer) renderer.set_camera(...view.target, view.yaw, view.pitch, view.distance);
+  }
+
+  function moveView(timestamp) {
+    movementFrame = 0;
+    if (!movementKeys.size || document.hidden || document.activeElement !== viewport) {
+      lastMovementTime = null;
+      return;
+    }
+
+    const elapsed = lastMovementTime === null ? 0 : Math.min((timestamp - lastMovementTime) / 1000, .05);
+    lastMovementTime = timestamp;
+    if (elapsed > 0) {
+      const yaw = view.yaw * Math.PI / 180;
+      const pitch = view.pitch * Math.PI / 180;
+      const forward = [-Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), -Math.cos(yaw) * Math.cos(pitch)];
+      const right = [Math.cos(yaw), 0, -Math.sin(yaw)];
+      const direction = [0, 0, 0];
+      if (movementKeys.has('w')) for (let axis = 0; axis < 3; axis++) direction[axis] += forward[axis];
+      if (movementKeys.has('s')) for (let axis = 0; axis < 3; axis++) direction[axis] -= forward[axis];
+      if (movementKeys.has('d')) for (let axis = 0; axis < 3; axis++) direction[axis] += right[axis];
+      if (movementKeys.has('a')) for (let axis = 0; axis < 3; axis++) direction[axis] -= right[axis];
+      const magnitude = Math.hypot(...direction);
+      if (magnitude > 0) {
+        const distance = 10 * elapsed / magnitude;
+        view.target = view.target.map((coordinate, axis) => coordinate + direction[axis] * distance);
+        requestDraw();
+      }
+    }
+    movementFrame = requestAnimationFrame(moveView);
+  }
+
+  function startMoving() {
+    if (!movementFrame) movementFrame = requestAnimationFrame(moveView);
+  }
+
+  function stopMoving() {
+    movementKeys.clear();
+    if (movementFrame) cancelAnimationFrame(movementFrame);
+    movementFrame = 0;
+    lastMovementTime = null;
   }
 
   const rendererReady = (async () => {
@@ -614,8 +657,29 @@
   viewport.addEventListener('contextmenu', event => event.preventDefault());
   viewport.addEventListener('pointerdown', event => {
     if (event.button !== 0 && event.button !== 1 && event.button !== 2) return;
+    viewport.focus({ preventScroll: true });
     viewport.setPointerCapture(event.pointerId);
     drag = { x: event.clientX, y: event.clientY, pan: event.button !== 0 || event.shiftKey };
+  });
+  viewport.addEventListener('keydown', event => {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    const key = event.key.toLowerCase();
+    if (!['w', 'a', 's', 'd'].includes(key)) return;
+    event.preventDefault();
+    movementKeys.add(key);
+    startMoving();
+  });
+  viewport.addEventListener('keyup', event => {
+    const key = event.key.toLowerCase();
+    if (!['w', 'a', 's', 'd'].includes(key)) return;
+    event.preventDefault();
+    movementKeys.delete(key);
+    if (!movementKeys.size) stopMoving();
+  });
+  viewport.addEventListener('blur', stopMoving);
+  window.addEventListener('blur', stopMoving);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) stopMoving();
   });
   viewport.addEventListener('pointermove', event => {
     if (!drag) return;
