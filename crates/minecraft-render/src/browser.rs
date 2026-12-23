@@ -2,6 +2,8 @@
 
 use std::cell::{Cell, RefCell};
 
+use bevy::asset::RenderAssetUsages;
+use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use bevy::window::{Window, WindowPlugin};
 use wasm_bindgen::prelude::*;
@@ -13,6 +15,8 @@ thread_local! {
     static SCENE: RefCell<RenderScene> = RefCell::new(RenderScene::default());
     static PACK: RefCell<Option<ResourcePack>> = const { RefCell::new(None) };
     static DIRTY: Cell<bool> = const { Cell::new(false) };
+    static HIGHLIGHTS: RefCell<Vec<[i32; 3]>> = const { RefCell::new(Vec::new()) };
+    static HIGHLIGHTS_DIRTY: Cell<bool> = const { Cell::new(false) };
     static CAMERA: Cell<OrbitCamera> = const { Cell::new(OrbitCamera {
         target: [0.0, 5.0, 0.0], yaw: 44.0, pitch: -32.0, distance: 34.0,
     }) };
@@ -46,7 +50,7 @@ pub fn start_renderer() -> Result<(), JsValue> {
         &CameraSpec::new([0, 5, 34], 0.0, 0.0),
         None,
     );
-    app.add_systems(Update, (update_scene, update_camera));
+    app.add_systems(Update, (update_scene, update_camera, update_highlights));
     app.run();
     Ok(())
 }
@@ -104,6 +108,18 @@ pub fn clear_resource_pack() {
     DIRTY.with(|dirty| dirty.set(true));
 }
 
+/// Replace the highlighted block positions with a JSON array of coordinates.
+pub fn set_highlights(json: &str) -> Result<(), JsValue> {
+    let positions: Vec<[i32; 3]> = serde_json::from_str(json)
+        .map_err(|error| JsValue::from_str(&format!("invalid highlight positions: {error}")))?;
+    if positions.len() > 100_000 {
+        return Err(JsValue::from_str("too many highlighted positions"));
+    }
+    HIGHLIGHTS.with(|highlights| *highlights.borrow_mut() = positions);
+    HIGHLIGHTS_DIRTY.with(|dirty| dirty.set(true));
+    Ok(())
+}
+
 pub fn set_camera(
     target_x: f32,
     target_y: f32,
@@ -137,6 +153,56 @@ fn update_scene(world: &mut World) {
             })
         });
     }
+}
+
+#[derive(Component)]
+struct HighlightOverlay;
+
+fn update_highlights(world: &mut World) {
+    if !HIGHLIGHTS_DIRTY.with(|dirty| dirty.replace(false)) {
+        return;
+    }
+    let old: Vec<Entity> = world
+        .query_filtered::<Entity, With<HighlightOverlay>>()
+        .iter(world)
+        .collect();
+    for entity in old {
+        world.despawn(entity);
+    }
+    HIGHLIGHTS.with(|highlights| {
+        let positions = highlights.borrow();
+        if positions.is_empty() {
+            return;
+        }
+        let mut vertices = Vec::with_capacity(positions.len() * 8);
+        let mut indices = Vec::with_capacity(positions.len() * 24);
+        const EDGES: [u32; 24] = [
+            0, 1, 0, 2, 0, 4, 1, 3, 1, 5, 2, 3, 2, 6, 3, 7, 4, 5, 4, 6, 5, 7, 6, 7,
+        ];
+        for &[x, y, z] in positions.iter() {
+            let base = vertices.len() as u32;
+            for corner in 0..8 {
+                vertices.push([
+                    x as f32 + if corner & 1 == 0 { -0.51 } else { 0.51 },
+                    y as f32 + if corner & 2 == 0 { -0.51 } else { 0.51 },
+                    z as f32 + if corner & 4 == 0 { -0.51 } else { 0.51 },
+                ]);
+            }
+            indices.extend(EDGES.iter().map(|index| base + index));
+        }
+        let mut mesh = Mesh::new(PrimitiveTopology::LineList, RenderAssetUsages::default());
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, vertices);
+        mesh.insert_indices(Indices::U32(indices));
+        let mesh = world.resource_mut::<Assets<Mesh>>().add(mesh);
+        let material = world
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(StandardMaterial {
+                base_color: Color::srgb(0.25, 0.9, 1.0),
+                unlit: true,
+                ..default()
+            });
+        world.spawn((HighlightOverlay, Mesh3d(mesh), MeshMaterial3d(material)));
+    });
 }
 
 fn update_camera(mut cameras: Query<&mut Transform, With<Camera3d>>) {

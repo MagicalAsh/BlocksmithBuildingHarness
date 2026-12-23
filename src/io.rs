@@ -4,6 +4,7 @@
 //! stdin. The web UI implements the same seam to push events and suspend
 //! the agent until the user answers an explicit feedback request.
 
+use crate::world::AffectedPositions;
 use serde_json::Value;
 use std::future::Future;
 use std::io::{BufRead, Write};
@@ -59,6 +60,19 @@ pub trait HarnessIo: Send + Sync {
     fn on_tool_call(&self, tool: &str, args: &Value);
     /// A tool call finished; `result` is its summary (or `{"error": ..}`).
     fn on_tool_result(&self, tool: &str, result: &Value);
+    /// Maximum positions to retain for a single tool call, if requested.
+    fn affected_positions_limit(&self) -> Option<usize> {
+        None
+    }
+    /// Report optional placement metadata without changing the model-facing result.
+    fn on_tool_result_with_positions(
+        &self,
+        tool: &str,
+        result: &Value,
+        _affected: Option<AffectedPositions>,
+    ) {
+        self.on_tool_result(tool, result);
+    }
     /// Assistant text produced outside tool calls.
     fn on_assistant_text(&self, text: &str);
     /// Show `prompt`, read one line of user input. `None` means EOF.

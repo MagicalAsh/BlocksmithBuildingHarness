@@ -64,15 +64,20 @@ fn make_tool(
             let handler = handler.clone();
             Box::pin(async move {
                 io.on_tool_call(name, &args);
-                let result = {
+                let (result, affected) = {
                     let mut world = world
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    handler(&mut world, &args)
+                    if let Some(limit) = io.affected_positions_limit() {
+                        world.begin_position_capture(limit);
+                    }
+                    let result = handler(&mut world, &args);
+                    let affected = world.finish_position_capture();
+                    (result, affected)
                 };
                 match result {
                     Ok(value) => {
-                        io.on_tool_result(name, &value);
+                        io.on_tool_result_with_positions(name, &value, affected);
                         Ok(ToolOutput::json(value))
                     }
                     Err(e) => {

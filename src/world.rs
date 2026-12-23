@@ -34,6 +34,25 @@ pub type Pos = [i32; 3];
 /// An inclusive region `(min, max)` after normalisation.
 pub type Region = (Pos, Pos);
 
+/// A changed layer cell and whether its visible composite value changed.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AffectedPosition {
+    pub pos: Pos,
+    pub composite_changed: bool,
+}
+
+#[derive(Debug)]
+pub struct AffectedPositions {
+    pub layer: String,
+    pub total: usize,
+    pub positions: Vec<AffectedPosition>,
+}
+
+struct PositionCapture {
+    limit: usize,
+    affected: Option<AffectedPositions>,
+}
+
 /// Maximum volume any capped fill/shape call may touch.
 pub const MAX_FILL: i64 = 4096;
 /// Maximum number of blocks one derived shape primitive may place.
@@ -144,6 +163,7 @@ pub struct World {
     undo: VecDeque<UndoEntry>,
     schematics_dir: PathBuf,
     exported_path: Option<PathBuf>,
+    position_capture: Option<PositionCapture>,
 }
 
 impl Default for World {
@@ -168,6 +188,7 @@ impl World {
             undo: VecDeque::new(),
             schematics_dir: PathBuf::from("schematics"),
             exported_path: None,
+            position_capture: None,
         }
     }
 
@@ -320,6 +341,19 @@ impl World {
 
     // -- mutation plumbing --------------------------------------------------
 
+    pub(crate) fn begin_position_capture(&mut self, limit: usize) {
+        self.position_capture = Some(PositionCapture {
+            limit,
+            affected: None,
+        });
+    }
+
+    pub(crate) fn finish_position_capture(&mut self) -> Option<AffectedPositions> {
+        self.position_capture
+            .take()
+            .and_then(|capture| capture.affected)
+    }
+
     fn push_undo(&mut self, entry: UndoEntry) {
         self.undo.push_back(entry);
         while self.undo.len() > UNDO_LIMIT {
@@ -346,6 +380,16 @@ impl World {
         for (pos, block) in writes {
             deduped.insert(pos, block);
         }
+        let mut affected = self.position_capture.as_ref().map(|capture| {
+            (
+                capture.limit,
+                AffectedPositions {
+                    layer: layer_name.clone(),
+                    total: 0,
+                    positions: Vec::new(),
+                },
+            )
+        });
         let mut stats = Stats::default();
         let mut before: Vec<(String, Pos, Option<String>)> = Vec::new();
         for (pos, after) in &deduped {
@@ -357,8 +401,35 @@ impl World {
                 (None, None) => {}
             }
             if prior != *after {
+                if let Some((limit, affected)) = &mut affected {
+                    affected.total += 1;
+                    if affected.positions.len() < *limit {
+                        let before_composite = self.composite_at(*pos);
+                        let after_composite = self
+                            .layers
+                            .iter()
+                            .enumerate()
+                            .rev()
+                            .filter(|(_, layer)| layer.enabled)
+                            .find_map(|(idx, layer)| {
+                                if idx == layer_idx {
+                                    after.as_deref()
+                                } else {
+                                    layer.blocks.get(pos).map(String::as_str)
+                                }
+                            });
+                        affected.positions.push(AffectedPosition {
+                            pos: *pos,
+                            composite_changed: before_composite != after_composite,
+                        });
+                    }
+                }
                 before.push((layer_name.clone(), *pos, prior));
             }
+        }
+        if let Some((_, mut affected)) = affected {
+            affected.positions.sort_unstable_by_key(|entry| entry.pos);
+            self.position_capture.as_mut().unwrap().affected = Some(affected);
         }
         if !before.is_empty() {
             let active_before = self.active.clone();
@@ -1684,6 +1755,83 @@ pub fn canonical_block_set() -> &'static HashSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn affected_positions_track_actual_writes_removals_and_composite() {
+        let mut world = World::new();
+        world.fill("stone", [0, 0, 0], [2, 0, 0]).unwrap();
+        world.begin_position_capture(100);
+        world
+            .replace("glass", [0, 0, 0], [3, 0, 0], true, Some("stone"))
+            .unwrap();
+        let affected = world.finish_position_capture().unwrap();
+        assert_eq!(affected.layer, "default");
+        assert_eq!(affected.total, 3);
+        assert_eq!(
+            affected.positions.iter().map(|p| p.pos).collect::<Vec<_>>(),
+            vec![[0, 0, 0], [1, 0, 0], [2, 0, 0]]
+        );
+        assert!(affected.positions.iter().all(|p| p.composite_changed));
+
+        world.begin_position_capture(100);
+        world
+            .move_region(([0, 0, 0], [2, 0, 0]), [1, 0, 0])
+            .unwrap();
+        let affected = world.finish_position_capture().unwrap();
+        assert_eq!(
+            affected.positions.iter().map(|p| p.pos).collect::<Vec<_>>(),
+            vec![[0, 0, 0], [3, 0, 0]]
+        );
+        assert!(affected.positions.iter().all(|p| p.composite_changed));
+
+        world.layer_create("l1").unwrap();
+        world.layer_select("l1").unwrap();
+        world.place("stone", [1, 0, 0]).unwrap();
+        world.layer_select("default").unwrap();
+        world.begin_position_capture(100);
+        world.clear([1, 0, 0], [2, 0, 0]).unwrap();
+        let affected = world.finish_position_capture().unwrap();
+        assert_eq!(
+            affected.positions,
+            vec![
+                AffectedPosition {
+                    pos: [1, 0, 0],
+                    composite_changed: false
+                },
+                AffectedPosition {
+                    pos: [2, 0, 0],
+                    composite_changed: true
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn affected_positions_capture_noops_failures_shapes_and_limits() {
+        let mut world = World::new();
+        world.begin_position_capture(100);
+        world.outline("stone", [0, 0, 0], [2, 2, 2]).unwrap();
+        let affected = world.finish_position_capture().unwrap();
+        assert_eq!(affected.total, 20);
+        assert!(!affected
+            .positions
+            .iter()
+            .any(|entry| entry.pos == [1, 1, 1]));
+
+        world.begin_position_capture(100);
+        world.outline("stone", [0, 0, 0], [2, 2, 2]).unwrap();
+        assert_eq!(world.finish_position_capture().unwrap().total, 0);
+
+        world.begin_position_capture(100);
+        assert!(world.place("invalid_block", [0, 0, 0]).is_err());
+        assert!(world.finish_position_capture().is_none());
+
+        world.begin_position_capture(2);
+        world.fill("glass", [0, 0, 0], [3, 0, 0]).unwrap();
+        let affected = world.finish_position_capture().unwrap();
+        assert_eq!(affected.total, 4);
+        assert_eq!(affected.positions.len(), 2);
+    }
 
     #[test]
     fn validate_catches_injected_out_of_bounds_block() {

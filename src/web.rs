@@ -7,8 +7,9 @@ use crate::session::{
     ThinkingEffort,
 };
 use crate::tools::SharedWorld;
+use crate::world::{AffectedPosition, AffectedPositions};
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Query, State};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -28,6 +29,8 @@ use tokio::sync::{oneshot, Mutex as AsyncMutex, Notify, RwLock};
 const MAX_PROMPT_BYTES: usize = 4_000;
 const MAX_QUEUED_DIRECTIONS: usize = 16;
 const MAX_EVENTS: usize = 300;
+const MAX_AFFECTED_PER_EVENT: usize = 16_384;
+const MAX_AFFECTED_TOTAL: usize = 131_072;
 const MAX_RENDER_PIXELS: u64 = 786_432;
 const MAX_RESOURCE_PACK_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -63,6 +66,19 @@ struct UiEvent {
     id: u64,
     kind: String,
     message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    affected: Option<AffectedSummary>,
+    #[serde(skip)]
+    positions: Option<Arc<Vec<AffectedPosition>>>,
+}
+
+#[derive(Clone, Serialize)]
+struct AffectedSummary {
+    layer: String,
+    total: usize,
+    retained: usize,
+    truncated: bool,
+    available: bool,
 }
 
 #[derive(Clone)]
@@ -155,8 +171,10 @@ impl WebIo {
         feedback.take();
         let mut data = self.data.lock().unwrap_or_else(PoisonError::into_inner);
         let revision = data.revision.saturating_add(1);
+        let next_event_id = data.next_event_id;
         *data = UiData {
             revision,
+            next_event_id,
             ..UiData::default()
         };
         drop(data);
@@ -182,17 +200,62 @@ impl WebIo {
     }
 
     fn record(&self, kind: &str, message: impl AsRef<str>, changes_world: bool) {
+        self.record_with_positions(kind, message, changes_world, None);
+    }
+
+    fn record_with_positions(
+        &self,
+        kind: &str,
+        message: impl AsRef<str>,
+        changes_world: bool,
+        affected: Option<AffectedPositions>,
+    ) {
         let mut data = self.data.lock().unwrap_or_else(PoisonError::into_inner);
         let message: String = message.as_ref().chars().take(12_000).collect();
         let id = data.next_event_id;
         data.next_event_id += 1;
+        let (summary, positions) = match affected {
+            Some(affected) => {
+                let retained = affected.positions.len();
+                (
+                    Some(AffectedSummary {
+                        layer: affected.layer,
+                        total: affected.total,
+                        retained,
+                        truncated: retained < affected.total,
+                        available: true,
+                    }),
+                    Some(Arc::new(affected.positions)),
+                )
+            }
+            None => (None, None),
+        };
         data.events.push_back(UiEvent {
             id,
             kind: kind.to_string(),
             message,
+            affected: summary,
+            positions,
         });
         while data.events.len() > MAX_EVENTS {
             data.events.pop_front();
+        }
+        let mut retained: usize = data
+            .events
+            .iter()
+            .filter_map(|event| event.positions.as_ref())
+            .map(|positions| positions.len())
+            .sum();
+        for event in &mut data.events {
+            if retained <= MAX_AFFECTED_TOTAL {
+                break;
+            }
+            if let Some(positions) = event.positions.take() {
+                retained -= positions.len();
+                if let Some(summary) = &mut event.affected {
+                    summary.available = false;
+                }
+            }
         }
         if changes_world {
             data.revision = data.revision.saturating_add(1);
@@ -288,7 +351,20 @@ impl HarnessIo for WebIo {
     }
 
     fn on_tool_result(&self, tool: &str, result: &serde_json::Value) {
-        self.record("result", format!("{tool}: {result}"), true);
+        self.on_tool_result_with_positions(tool, result, None);
+    }
+
+    fn affected_positions_limit(&self) -> Option<usize> {
+        Some(MAX_AFFECTED_PER_EVENT)
+    }
+
+    fn on_tool_result_with_positions(
+        &self,
+        tool: &str,
+        result: &serde_json::Value,
+        affected: Option<AffectedPositions>,
+    ) {
+        self.record_with_positions("result", format!("{tool}: {result}"), true, affected);
         if is_successful_export(tool, result) {
             if let Some(signal) = self
                 .export_signal
@@ -467,6 +543,7 @@ pub async fn serve_with_resource_pack(
         .route("/app.css", get(stylesheet))
         .route("/app.js", get(script))
         .route("/api/state", get(state_handler))
+        .route("/api/events/{id}/affected", get(affected_handler))
         .route("/api/scene", get(scene_handler))
         .route(
             "/api/resource-pack",
@@ -782,6 +859,30 @@ async fn state_handler(State(state): State<WebState>) -> Json<StateResponse> {
     })
 }
 
+async fn affected_handler(
+    State(state): State<WebState>,
+    AxumPath(id): AxumPath<u64>,
+) -> Result<Json<Vec<AffectedPosition>>, ApiError> {
+    let data = state
+        .0
+        .io
+        .data
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let positions = data
+        .events
+        .iter()
+        .find(|event| event.id == id)
+        .and_then(|event| event.positions.as_ref())
+        .ok_or_else(|| {
+            ApiError(
+                StatusCode::NOT_FOUND,
+                "affected positions unavailable".to_string(),
+            )
+        })?;
+    Ok(Json(positions.as_ref().clone()))
+}
+
 async fn scene_handler(State(state): State<WebState>) -> Json<SceneResponse> {
     let revision = state.0.io.snapshot().revision;
     let world = state.0.world.read().await.clone();
@@ -1038,6 +1139,137 @@ mod tests {
             max_turns: 1,
             max_rounds: 1,
         }))
+    }
+
+    #[tokio::test]
+    async fn placement_events_expose_bounded_positions_without_changing_results() {
+        let state = test_state();
+        let world = state.0.world.read().await.clone();
+        let io: Arc<dyn HarnessIo> = state.0.io.clone();
+        let tools = crate::tools::all_tools(&world, &io);
+        let place = tools
+            .iter()
+            .find(|tool| tool.name().as_str() == "place")
+            .unwrap();
+        let result = place
+            .run(json!({"block": "stone", "pos": [0, 0, 0]}))
+            .await
+            .unwrap();
+        let content = format!("{:?}", result.as_content());
+        assert!(content.contains("blocks_added"));
+        assert!(!content.contains("affected"));
+        let snapshot = state.0.io.snapshot();
+        assert_eq!(snapshot.events.len(), 2);
+        let event = snapshot.events.back().unwrap();
+        let id = event.id;
+        let summary = event.affected.as_ref().unwrap();
+        assert_eq!(summary.total, 1);
+        assert_eq!(summary.retained, 1);
+        assert!(summary.available && !summary.truncated);
+        let serialized = serde_json::to_value(event).unwrap();
+        assert!(serialized.get("positions").is_none());
+        let Json(positions) = affected_handler(State(state.clone()), AxumPath(id))
+            .await
+            .unwrap();
+        assert_eq!(
+            positions,
+            vec![AffectedPosition {
+                pos: [0, 0, 0],
+                composite_changed: true
+            }]
+        );
+
+        place
+            .run(json!({"block": "stone", "pos": [0, 0, 0]}))
+            .await
+            .unwrap();
+        let snapshot = state.0.io.snapshot();
+        assert_eq!(
+            snapshot
+                .events
+                .back()
+                .unwrap()
+                .affected
+                .as_ref()
+                .unwrap()
+                .total,
+            0
+        );
+        assert!(place
+            .run(json!({"block": "invalid_block", "pos": [0, 0, 0]}))
+            .await
+            .is_err());
+        assert!(state
+            .0
+            .io
+            .snapshot()
+            .events
+            .back()
+            .unwrap()
+            .affected
+            .is_none());
+        state.0.io.reset();
+        assert!(affected_handler(State(state.clone()), AxumPath(id))
+            .await
+            .is_err());
+        place
+            .run(json!({"block": "glass", "pos": [0, 0, 0]}))
+            .await
+            .unwrap();
+        assert!(state.0.io.snapshot().events.back().unwrap().id > id);
+    }
+
+    #[tokio::test]
+    async fn affected_positions_are_evicted_with_budget_and_event_log() {
+        let state = test_state();
+        for _ in 0..=MAX_AFFECTED_TOTAL / MAX_AFFECTED_PER_EVENT {
+            state.0.io.on_tool_result_with_positions(
+                "fill",
+                &json!({}),
+                Some(AffectedPositions {
+                    layer: "default".into(),
+                    total: MAX_AFFECTED_PER_EVENT + 1,
+                    positions: vec![
+                        AffectedPosition {
+                            pos: [0, 0, 0],
+                            composite_changed: true
+                        };
+                        MAX_AFFECTED_PER_EVENT
+                    ],
+                }),
+            );
+        }
+        let snapshot = state.0.io.snapshot();
+        let first = snapshot.events.front().unwrap();
+        let id = first.id;
+        let summary = first.affected.as_ref().unwrap();
+        assert!(summary.truncated && !summary.available);
+        assert!(affected_handler(State(state.clone()), AxumPath(id))
+            .await
+            .is_err());
+        let last = snapshot.events.back().unwrap();
+        assert!(last.affected.as_ref().unwrap().available);
+        assert_eq!(
+            affected_handler(State(state.clone()), AxumPath(last.id))
+                .await
+                .unwrap()
+                .0
+                .len(),
+            MAX_AFFECTED_PER_EVENT
+        );
+        for _ in 0..MAX_EVENTS {
+            state.0.io.record("user", "x", false);
+        }
+        assert!(state
+            .0
+            .io
+            .snapshot()
+            .events
+            .iter()
+            .all(|event| event.affected.is_none()));
+        assert!(affected_handler(State(state), AxumPath(last.id))
+            .await
+            .is_err());
     }
 
     fn stop_headers() -> HeaderMap {

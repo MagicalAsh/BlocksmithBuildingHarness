@@ -117,6 +117,11 @@ refreshed only when the world changes.
 Expand a successful `render` call in the build log and choose **View viewpoint**
 to move the current world view to that call's camera position and orientation.
 The world may have changed since the call; no rendered image is stored.
+Placement cards can highlight the positions they changed; selecting another
+card replaces the highlight, and selecting it again clears it. Highlights mark
+historical positions even if those blocks were later changed or removed. Very
+large changes and older log entries may have limited or unavailable position
+history, as indicated on the card.
 
 Use **Load resource pack** to choose a Java Edition resource-pack `.zip` in
 the browser, or set `DEFAULT_RESOURCE_PACK` to a ZIP path before starting the

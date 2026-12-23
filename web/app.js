@@ -43,6 +43,8 @@
   let promptBusy = false;
   let stopBusy = false;
   let runStopping = false;
+  let highlightedEvent = null;
+  let highlightSequence = 0;
 
   function errorText(error, fallback) {
     return (error && error.message) || (typeof error === 'string' && error) || fallback;
@@ -316,6 +318,25 @@
         button.addEventListener('click', () => moveToViewpoint(viewpoint));
         details.append(button);
       }
+      const resultEvent = card.result.event || card.event;
+      const affected = resultEvent.affected;
+      if (isPlacementTool(name) && affected) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'tool-action highlight-action';
+        button.dataset.eventId = resultEvent.id;
+        button.dataset.available = String(affected.available && affected.total > 0);
+        button.title = !affected.available ? 'Affected positions are no longer available.'
+          : affected.total === 0 ? 'This call changed no blocks.' : '';
+        button.addEventListener('click', () => toggleHighlight(resultEvent.id));
+        details.append(button);
+        if (affected.truncated) {
+          const note = document.createElement('p');
+          note.className = 'tool-pending';
+          note.textContent = `Showing up to ${affected.retained} of ${affected.total} changed positions.`;
+          details.append(note);
+        }
+      }
     } else {
       const pending = document.createElement('p');
       pending.className = 'tool-pending';
@@ -324,6 +345,49 @@
     }
     item.append(summary, details);
     return item;
+  }
+
+  function updateHighlightButtons() {
+    for (const button of eventsBox.querySelectorAll('.highlight-action')) {
+      const selected = Number(button.dataset.eventId) === highlightedEvent;
+      button.disabled = !selected && button.dataset.available !== 'true';
+      button.textContent = selected ? 'Remove highlight' : 'Highlight';
+      button.setAttribute('aria-pressed', String(selected));
+    }
+  }
+
+  function clearHighlight() {
+    highlightSequence++;
+    highlightedEvent = null;
+    if (renderer) renderer.set_highlights('[]');
+    updateHighlightButtons();
+  }
+
+  async function toggleHighlight(eventId) {
+    if (highlightedEvent === eventId) {
+      clearHighlight();
+      return;
+    }
+    const sequence = ++highlightSequence;
+    highlightedEvent = eventId;
+    if (renderer) renderer.set_highlights('[]');
+    updateHighlightButtons();
+    try {
+      const response = await fetch(`/api/events/${eventId}/affected`, { cache: 'no-store' });
+      await checkResponse(response, 'Could not load affected positions');
+      const positions = await response.json();
+      if (!Array.isArray(positions) || !positions.every(item => Array.isArray(item.pos) &&
+          item.pos.length === 3 && item.pos.every(Number.isSafeInteger))) {
+        throw new Error('The server returned invalid affected positions.');
+      }
+      const module = await rendererReady;
+      if (sequence !== highlightSequence) return;
+      module.set_highlights(JSON.stringify(positions.map(item => item.pos)));
+    } catch (error) {
+      if (sequence !== highlightSequence) return;
+      clearHighlight();
+      setRenderError(errorText(error, 'Could not highlight affected positions.'));
+    }
   }
 
   function renderViewpoint(response) {
@@ -403,9 +467,10 @@
   }
 
   function showEvents(events) {
-    const signature = JSON.stringify(events.map(event => [event.id, event.kind, event.message]));
+    const signature = JSON.stringify(events.map(event => [event.id, event.kind, event.message, event.affected]));
     if (signature === latestEventsSignature) return;
     latestEventsSignature = signature;
+    if (highlightedEvent !== null && !events.some(event => event.id === highlightedEvent)) clearHighlight();
     const expanded = new Set([...eventsBox.querySelectorAll('details.tool-card[open]')]
       .map(card => card.dataset.cardKey));
     const wasAtBottom = eventsBox.scrollHeight - eventsBox.scrollTop - eventsBox.clientHeight < 20;
@@ -423,6 +488,7 @@
       if (card.type !== 'event') element.open = expanded.has(element.dataset.cardKey);
       eventsBox.append(element);
     }
+    updateHighlightButtons();
     if (wasAtBottom) eventsBox.scrollTop = eventsBox.scrollHeight;
   }
 

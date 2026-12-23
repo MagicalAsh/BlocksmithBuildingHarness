@@ -31,6 +31,11 @@ mod web {
     }
 
     #[wasm_bindgen]
+    pub fn set_highlights(json: &str) -> Result<(), JsValue> {
+        browser::set_highlights(json)
+    }
+
+    #[wasm_bindgen]
     pub fn set_camera(x: f32, y: f32, z: f32, yaw: f32, pitch: f32, distance: f32) {
         browser::set_camera(x, y, z, yaw, pitch, distance);
     }
