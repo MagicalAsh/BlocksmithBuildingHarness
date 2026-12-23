@@ -8,9 +8,13 @@
 use crate::io::HarnessIo;
 use crate::tools::SharedWorld;
 use crate::world::{World, DEFAULT_BOUNDS_MAX, DEFAULT_BOUNDS_MIN, MAX_FILL, MAX_SHAPE};
+use futures_util::StreamExt;
+use rig::agent::MultiTurnStreamItem;
 use rig::completion::{Effort, GenerationOptions, Reasoning};
+use rig::streaming::{Item as StreamItem, StreamEvent};
 use rig::{Agent, AgentBuilder};
 use serde::Deserialize;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -209,6 +213,80 @@ fn continuation_prompt(world: &SharedWorld, export_path: &str) -> String {
     }
 }
 
+#[derive(Default)]
+struct ReasoningStream {
+    next_turn: u64,
+    current_turn: Option<u64>,
+    attempts: Vec<u64>,
+    reported_parts: HashSet<(u64, usize)>,
+}
+
+impl ReasoningStream {
+    fn begin_run(&mut self) {
+        self.current_turn = None;
+        self.attempts.clear();
+        self.reported_parts.clear();
+    }
+
+    fn start_turn(&mut self) -> u64 {
+        self.next_turn = self.next_turn.saturating_add(1);
+        let turn = self.next_turn;
+        self.current_turn = Some(turn);
+        self.attempts.push(turn);
+        turn
+    }
+
+    fn current_turn(&mut self) -> u64 {
+        self.current_turn.unwrap_or_else(|| self.start_turn())
+    }
+
+    fn on_event(&mut self, event: StreamEvent, io: &dyn HarnessIo) {
+        match event {
+            StreamEvent::Start { part, .. } if part.index() == 0 => {
+                self.start_turn();
+            }
+            StreamEvent::Reasoning { part, text } if !text.is_empty() => {
+                let turn = self.current_turn();
+                let part = part.index();
+                self.reported_parts.insert((turn, part));
+                io.on_reasoning_update(turn, part, &text);
+            }
+            StreamEvent::End { part, content } => {
+                if let rig::message::AssistantContent::Reasoning(reasoning) = content {
+                    if !reasoning.text.is_empty() {
+                        let turn = self.current_turn();
+                        let part = part.index();
+                        if self.reported_parts.insert((turn, part)) {
+                            io.on_reasoning_update(turn, part, &reasoning.text);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_retry(&self, turn: usize, io: &dyn HarnessIo) {
+        if let Some(turn_id) = turn
+            .checked_sub(1)
+            .and_then(|index| self.attempts.get(index))
+        {
+            io.on_reasoning_discard(*turn_id);
+        }
+    }
+
+    fn on_final_content(&mut self, content: &[rig::message::AssistantContent], io: &dyn HarnessIo) {
+        let turn = self.current_turn();
+        for (part, item) in content.iter().enumerate() {
+            if let rig::message::AssistantContent::Reasoning(reasoning) = item {
+                if !reasoning.text.is_empty() && self.reported_parts.insert((turn, part)) {
+                    io.on_reasoning_update(turn, part, &reasoning.text);
+                }
+            }
+        }
+    }
+}
+
 /// Run prompt rounds until the model exports a schematic, the user ends
 /// the session, or `max_rounds` is exhausted. Returns the exported path.
 pub async fn run_session(
@@ -219,16 +297,70 @@ pub async fn run_session(
 ) -> SessionResult<PathBuf> {
     let mut history: Vec<rig::message::Message> = Vec::new();
     let mut prompt = config.initial_prompt.clone();
+    let mut reasoning = ReasoningStream::default();
 
     for round in 0..config.max_rounds {
-        let response = tokio::select! {
-            result = agent
-                .prompt(prompt.clone())
-                .history(history.iter().cloned())
-                .max_turns(config.max_turns) => result
-                    .map_err(|e| SessionError(format!("model run failed: {e}")))?,
-            _ = io.session_cancelled() => {
-                return Err(SessionError("user input closed while awaiting feedback".to_string()));
+        reasoning.begin_run();
+        let mut stream = agent
+            .prompt(prompt.clone())
+            .history(history.iter().cloned())
+            .max_turns(config.max_turns)
+            .stream();
+        let mut saw_stream_item = false;
+        let streamed_response = loop {
+            let next_item = tokio::select! {
+                item = stream.next() => item,
+                _ = io.session_cancelled() => {
+                    return Err(SessionError("user input closed while awaiting feedback".to_string()));
+                }
+            };
+            match next_item {
+                Some(Ok(item)) => {
+                    saw_stream_item = true;
+                    match item {
+                        MultiTurnStreamItem::StreamAssistantItem(StreamItem::Event(event)) => {
+                            reasoning.on_event(event, io);
+                        }
+                        MultiTurnStreamItem::ModelTurnRetried { turn } => {
+                            reasoning.on_retry(turn, io);
+                        }
+                        MultiTurnStreamItem::FinalResponse(response) => {
+                            reasoning.on_final_content(&response.content, io);
+                            break Some(response);
+                        }
+                        _ => {}
+                    }
+                }
+                Some(Err(_)) | None if !saw_stream_item => {
+                    break None;
+                }
+                Some(Err(error)) => {
+                    return Err(SessionError(format!("model run failed: {error}")));
+                }
+                None => {
+                    return Err(SessionError(
+                        "model stream ended without a final response".to_string(),
+                    ));
+                }
+            }
+        };
+        let response = match streamed_response {
+            Some(response) => response,
+            None => {
+                let result = tokio::select! {
+                    result = agent
+                        .prompt(prompt.clone())
+                        .history(history.iter().cloned())
+                        .max_turns(config.max_turns)
+                        .run() => result,
+                    _ = io.session_cancelled() => {
+                        return Err(SessionError("user input closed while awaiting feedback".to_string()));
+                    }
+                };
+                let response =
+                    result.map_err(|error| SessionError(format!("model run failed: {error}")))?;
+                reasoning.on_final_content(&response.content, io);
+                response
             }
         };
         history.extend(response.messages.iter().cloned());
@@ -274,6 +406,37 @@ pub fn fresh_world(schematics_dir: &str) -> SharedWorld {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::io::IoFuture;
+    use serde_json::Value;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct ReasoningRecorder(Mutex<Vec<(u64, usize, String)>>);
+
+    impl HarnessIo for ReasoningRecorder {
+        fn on_tool_call(&self, _tool: &str, _args: &Value) {}
+        fn on_tool_result(&self, _tool: &str, _result: &Value) {}
+        fn on_assistant_text(&self, _text: &str) {}
+        fn on_reasoning_update(&self, turn: u64, part: usize, text: &str) {
+            self.0.lock().unwrap().push((turn, part, text.to_string()));
+        }
+        fn on_reasoning_discard(&self, turn: u64) {
+            self.0
+                .lock()
+                .unwrap()
+                .push((turn, usize::MAX, String::new()));
+        }
+        fn read_line(&self, _prompt: &str) -> Option<String> {
+            None
+        }
+        fn request_feedback(&self, _question: &str) -> IoFuture<'_, Option<String>> {
+            Box::pin(async { None })
+        }
+        fn cancel_session(&self) {}
+        fn session_cancelled(&self) -> IoFuture<'_, ()> {
+            Box::pin(std::future::pending())
+        }
+    }
 
     #[test]
     fn system_prompt_mentions_export_and_bounds() {
@@ -286,5 +449,181 @@ mod tests {
         assert!(p.contains("render(camera_pos, yaw, pitch)"));
         #[cfg(not(feature = "render"))]
         assert!(!p.contains("render(camera_pos, yaw, pitch)"));
+    }
+
+    #[test]
+    fn reasoning_fragments_are_forwarded_as_one_part_and_final_content_is_not_duplicated() {
+        let io = ReasoningRecorder::default();
+        let mut reasoning = ReasoningStream::default();
+        reasoning.begin_run();
+        reasoning.on_event(
+            StreamEvent::Start {
+                part: rig::streaming::Part::new(0),
+                kind: rig::streaming::PartKind::Reasoning,
+                name: None,
+            },
+            &io,
+        );
+        reasoning.on_event(
+            StreamEvent::Reasoning {
+                part: rig::streaming::Part::new(0),
+                text: "first ".to_string(),
+            },
+            &io,
+        );
+        reasoning.on_event(
+            StreamEvent::Reasoning {
+                part: rig::streaming::Part::new(0),
+                text: "fragment".to_string(),
+            },
+            &io,
+        );
+
+        let content: rig::message::AssistantContent = serde_json::from_value(serde_json::json!({
+            "type": "reasoning",
+            "text": "first fragment"
+        }))
+        .unwrap();
+        reasoning.on_event(
+            StreamEvent::End {
+                part: rig::streaming::Part::new(0),
+                content: content.clone(),
+            },
+            &io,
+        );
+        reasoning.on_final_content(&[content], &io);
+
+        assert_eq!(
+            *io.0.lock().unwrap(),
+            vec![(1, 0, "first ".to_string()), (1, 0, "fragment".to_string())]
+        );
+    }
+
+    #[test]
+    fn reasoning_summary_is_forwarded_when_no_stream_fragment_arrives() {
+        let io = ReasoningRecorder::default();
+        let mut reasoning = ReasoningStream::default();
+        reasoning.begin_run();
+        let content: rig::message::AssistantContent = serde_json::from_value(serde_json::json!({
+            "type": "reasoning",
+            "text": "provider summary"
+        }))
+        .unwrap();
+
+        reasoning.on_final_content(&[content], &io);
+
+        assert_eq!(
+            *io.0.lock().unwrap(),
+            vec![(1, 0, "provider summary".to_string())]
+        );
+    }
+
+    #[test]
+    fn reasoning_parts_keep_their_turn_and_part_identity() {
+        let io = ReasoningRecorder::default();
+        let mut reasoning = ReasoningStream::default();
+        reasoning.begin_run();
+        reasoning.on_event(
+            StreamEvent::Start {
+                part: rig::streaming::Part::new(0),
+                kind: rig::streaming::PartKind::Reasoning,
+                name: None,
+            },
+            &io,
+        );
+        reasoning.on_event(
+            StreamEvent::Reasoning {
+                part: rig::streaming::Part::new(0),
+                text: "turn one, part zero".to_string(),
+            },
+            &io,
+        );
+        reasoning.on_event(
+            StreamEvent::Reasoning {
+                part: rig::streaming::Part::new(1),
+                text: "turn one, part one".to_string(),
+            },
+            &io,
+        );
+        reasoning.on_event(
+            StreamEvent::Start {
+                part: rig::streaming::Part::new(0),
+                kind: rig::streaming::PartKind::Text,
+                name: None,
+            },
+            &io,
+        );
+        reasoning.on_event(
+            StreamEvent::Reasoning {
+                part: rig::streaming::Part::new(0),
+                text: "turn two".to_string(),
+            },
+            &io,
+        );
+
+        assert_eq!(
+            *io.0.lock().unwrap(),
+            vec![
+                (1, 0, "turn one, part zero".to_string()),
+                (1, 1, "turn one, part one".to_string()),
+                (2, 0, "turn two".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn no_provider_reasoning_creates_no_thinking_updates() {
+        let io = ReasoningRecorder::default();
+        let mut reasoning = ReasoningStream::default();
+        reasoning.begin_run();
+        reasoning.on_event(
+            StreamEvent::Start {
+                part: rig::streaming::Part::new(0),
+                kind: rig::streaming::PartKind::Text,
+                name: None,
+            },
+            &io,
+        );
+        reasoning.on_event(
+            StreamEvent::End {
+                part: rig::streaming::Part::new(0),
+                content: rig::message::AssistantContent::text("answer"),
+            },
+            &io,
+        );
+        reasoning.on_final_content(&[rig::message::AssistantContent::text("answer")], &io);
+
+        assert!(io.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn reasoning_from_retried_turn_is_marked_discarded() {
+        let io = ReasoningRecorder::default();
+        let mut reasoning = ReasoningStream::default();
+        reasoning.begin_run();
+        reasoning.on_event(
+            StreamEvent::Start {
+                part: rig::streaming::Part::new(0),
+                kind: rig::streaming::PartKind::Reasoning,
+                name: None,
+            },
+            &io,
+        );
+        reasoning.on_event(
+            StreamEvent::Reasoning {
+                part: rig::streaming::Part::new(0),
+                text: "rejected attempt".to_string(),
+            },
+            &io,
+        );
+        reasoning.on_retry(1, &io);
+
+        assert_eq!(
+            *io.0.lock().unwrap(),
+            vec![
+                (1, 0, "rejected attempt".to_string()),
+                (1, usize::MAX, String::new())
+            ]
+        );
     }
 }

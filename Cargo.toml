@@ -16,6 +16,7 @@ web = ["dep:axum", "render"]
 
 [dependencies]
 dotenvy = "0.15.7"
+futures-util = "0.3"
 litematica = "0.2.3"
 # Default features pull in rig's terminal coding-agent binary (and its
 # Linux/macOS-only CLI stack); we only need the library agent runtime,

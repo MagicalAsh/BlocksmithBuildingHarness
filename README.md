@@ -106,7 +106,10 @@ in control, while **Off**, **Low**, **Medium**, and **High** request the
 corresponding OpenAI-compatible reasoning effort (`Off` is sent as `none`).
 The selection applies only to a new build, not queued directions or an active
 run. Support depends on the configured model endpoint; unsupported settings
-are reported as build errors. Drag to orbit,
+are reported as build errors. The build log shows only reasoning text the
+configured provider explicitly returns: streamed reasoning updates as it
+arrives, while a provider-supplied summary appears when the response completes.
+Some providers and models expose no reasoning content. Drag to orbit,
 right-drag (or Shift-drag) to pan, and scroll to zoom. The preview uses full
 cubes with flat block colours by default
 and resource-pack models/textures when available. It remains a visual

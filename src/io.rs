@@ -75,6 +75,10 @@ pub trait HarnessIo: Send + Sync {
     }
     /// Assistant text produced outside tool calls.
     fn on_assistant_text(&self, text: &str);
+    /// Append reasoning explicitly surfaced by the configured model provider.
+    fn on_reasoning_update(&self, _turn: u64, _part: usize, _text: &str) {}
+    /// Mark reasoning from a model turn that was rejected and retried.
+    fn on_reasoning_discard(&self, _turn: u64) {}
     /// Show `prompt`, read one line of user input. `None` means EOF.
     fn read_line(&self, prompt: &str) -> Option<String>;
     /// Ask a blocking question and asynchronously wait for user feedback.

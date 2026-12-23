@@ -262,13 +262,15 @@
 
   function addEvent(event) {
     const article = document.createElement('article');
-    article.className = `event ${event.kind}`;
+    article.className = `event ${event.kind}${event.discarded ? ' thinking-discarded' : ''}`;
     const heading = document.createElement('div');
     heading.className = 'event-top';
     const dot = document.createElement('i');
     dot.className = 'event-dot';
     const label = document.createElement('span');
-    label.textContent = event.kind === 'result' ? 'Tool result' : event.kind;
+    label.textContent = event.kind === 'thinking'
+      ? `${event.discarded ? 'THINKING · DISCARDED RETRY' : 'THINKING'}${Number.isSafeInteger(event.turn) ? ` · TURN ${event.turn}` : ''}`
+      : event.kind === 'result' ? 'Tool result' : event.kind;
     heading.append(dot, label);
     const message = document.createElement('p');
     message.className = 'event-message';

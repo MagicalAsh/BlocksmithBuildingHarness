@@ -29,6 +29,7 @@ use tokio::sync::{oneshot, Mutex as AsyncMutex, Notify, RwLock};
 const MAX_PROMPT_BYTES: usize = 4_000;
 const MAX_QUEUED_DIRECTIONS: usize = 16;
 const MAX_EVENTS: usize = 300;
+const MAX_EVENT_MESSAGE_CHARS: usize = 12_000;
 const MAX_AFFECTED_PER_EVENT: usize = 16_384;
 const MAX_AFFECTED_TOTAL: usize = 131_072;
 const MAX_RENDER_PIXELS: u64 = 786_432;
@@ -68,6 +69,12 @@ struct UiEvent {
     message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     affected: Option<AffectedSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    turn: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    part: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    discarded: Option<bool>,
     #[serde(skip)]
     positions: Option<Arc<Vec<AffectedPosition>>>,
 }
@@ -211,7 +218,11 @@ impl WebIo {
         affected: Option<AffectedPositions>,
     ) {
         let mut data = self.data.lock().unwrap_or_else(PoisonError::into_inner);
-        let message: String = message.as_ref().chars().take(12_000).collect();
+        let message: String = message
+            .as_ref()
+            .chars()
+            .take(MAX_EVENT_MESSAGE_CHARS)
+            .collect();
         let id = data.next_event_id;
         data.next_event_id += 1;
         let (summary, positions) = match affected {
@@ -235,6 +246,9 @@ impl WebIo {
             kind: kind.to_string(),
             message,
             affected: summary,
+            turn: None,
+            part: None,
+            discarded: None,
             positions,
         });
         while data.events.len() > MAX_EVENTS {
@@ -259,6 +273,45 @@ impl WebIo {
         }
         if changes_world {
             data.revision = data.revision.saturating_add(1);
+        }
+    }
+
+    fn record_reasoning(&self, turn: u64, part: usize, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let mut data = self.data.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(event) = data.events.iter_mut().find(|event| {
+            event.kind == "thinking" && event.turn == Some(turn) && event.part == Some(part)
+        }) {
+            let remaining = MAX_EVENT_MESSAGE_CHARS.saturating_sub(event.message.chars().count());
+            event.message.extend(text.chars().take(remaining));
+            return;
+        }
+
+        let id = data.next_event_id;
+        data.next_event_id += 1;
+        data.events.push_back(UiEvent {
+            id,
+            kind: "thinking".to_string(),
+            message: text.chars().take(MAX_EVENT_MESSAGE_CHARS).collect(),
+            affected: None,
+            turn: Some(turn),
+            part: Some(part),
+            discarded: Some(false),
+            positions: None,
+        });
+        while data.events.len() > MAX_EVENTS {
+            data.events.pop_front();
+        }
+    }
+
+    fn discard_reasoning(&self, turn: u64) {
+        let mut data = self.data.lock().unwrap_or_else(PoisonError::into_inner);
+        for event in &mut data.events {
+            if event.kind == "thinking" && event.turn == Some(turn) {
+                event.discarded = Some(true);
+            }
         }
     }
 
@@ -382,6 +435,14 @@ impl HarnessIo for WebIo {
         if !text.is_empty() {
             self.record("assistant", text, false);
         }
+    }
+
+    fn on_reasoning_update(&self, turn: u64, part: usize, text: &str) {
+        self.record_reasoning(turn, part, text);
+    }
+
+    fn on_reasoning_discard(&self, turn: u64) {
+        self.discard_reasoning(turn);
     }
 
     fn read_line(&self, _prompt: &str) -> Option<String> {
@@ -1217,6 +1278,46 @@ mod tests {
             .await
             .unwrap();
         assert!(state.0.io.snapshot().events.back().unwrap().id > id);
+    }
+
+    #[test]
+    fn reasoning_fragments_update_one_bounded_event_and_retries_are_marked() {
+        let io = WebIo::new();
+        io.on_reasoning_update(3, 1, "A short ");
+        io.on_reasoning_update(3, 1, "reasoning part");
+
+        let snapshot = io.snapshot();
+        assert_eq!(snapshot.events.len(), 1);
+        let event = snapshot.events.front().unwrap();
+        assert_eq!(event.kind, "thinking");
+        assert_eq!(event.message, "A short reasoning part");
+        assert_eq!(event.turn, Some(3));
+        assert_eq!(event.part, Some(1));
+        assert_eq!(event.discarded, Some(false));
+
+        io.on_reasoning_discard(3);
+        assert_eq!(io.snapshot().events.front().unwrap().discarded, Some(true));
+        let serialized = serde_json::to_value(io.snapshot().events.front().unwrap()).unwrap();
+        assert_eq!(serialized["turn"], 3);
+        assert_eq!(serialized["part"], 1);
+        assert_eq!(serialized["discarded"], true);
+    }
+
+    #[test]
+    fn reasoning_event_text_is_capped_and_non_reasoning_events_stay_unchanged() {
+        let io = WebIo::new();
+        io.on_reasoning_update(1, 0, &"x".repeat(MAX_EVENT_MESSAGE_CHARS + 10));
+        io.on_reasoning_update(1, 0, "additional text");
+        io.record("assistant", "visible response", false);
+
+        let events = io.snapshot().events;
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events.front().unwrap().message.chars().count(),
+            MAX_EVENT_MESSAGE_CHARS
+        );
+        assert_eq!(events.back().unwrap().kind, "assistant");
+        assert_eq!(events.back().unwrap().message, "visible response");
     }
 
     #[tokio::test]

@@ -47,6 +47,12 @@ button, textarea, select { font: inherit; }
 .event.error .event-dot { background: #ed8e75; }
 .event-message { margin: 0; color: #c4c9bf; font: 11px/1.55 var(--mono); overflow-wrap: anywhere; white-space: pre-wrap; }
 .event.assistant .event-message, .event.user .event-message { font: 12px/1.55 'DM Sans', sans-serif; }
+.event.thinking { border-color: rgba(144,177,221,.2); background: rgba(68,94,126,.08); }
+.event.thinking .event-top { color: #91afd2; }
+.event.thinking .event-dot { background: #91afd2; }
+.event.thinking .event-message { color: #c0cede; }
+.event.thinking-discarded { opacity: .58; border-style: dashed; }
+.event.thinking-discarded .event-message { color: var(--muted); }
 .event.tool-card { padding: 0; overflow: hidden; }
 .tool-card > summary { display: flex; align-items: center; gap: 7px; padding: 10px 12px; margin: 0; cursor: pointer; list-style: none; }
 .tool-card > summary::-webkit-details-marker { display: none; }
