@@ -414,6 +414,7 @@
 
   function toolTipClasses(name, result) {
     if (result && isToolError(result.response)) return ['tip-red'];
+    if (name === 'export_litematic') return ['tip-export'];
     if (name === 'validate') return [`tip-${validationTipState(result)}`];
     if (name === 'undo') return ['tip-orange'];
     if (name.startsWith('layer_') || name === 'clear_layer' || name === 'copy_layer') return ['tip-layer'];

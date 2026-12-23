@@ -57,6 +57,7 @@ button, textarea, select { font: inherit; }
 .tool-kind.tip-yellow { background: rgba(244,211,94,.12); color: #f4d35e; }
 .tool-kind.tip-red { background: rgba(255,45,55,.16); color: #ff2d37; }
 .tool-kind.tip-orange { background: rgba(244,163,89,.13); color: #f4a359; }
+.tool-kind.tip-export { border: 1px solid #fff176; background: rgba(255,215,0,.16); color: #ffd700; box-shadow: 0 0 6px rgba(255,215,0,.45); }
 .tool-kind.tip-layer { background: rgba(43,75,116,.42); color: #6f9bc9; }
 .tool-kind.tip-placement { background: rgba(115,190,242,.12); color: #a9ddff; }
 .tool-name { color: #dce1d7; font: 10px var(--mono); letter-spacing: 0; text-transform: none; }
