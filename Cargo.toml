@@ -4,3 +4,12 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+dotenvy = "0.15.7"
+litematica = "0.2.3"
+# Default features pull in rig's terminal coding-agent binary (and its
+# Linux/macOS-only CLI stack); we only need the library agent runtime,
+# the reqwest transport, and derive macros.
+rig = { version = "0.47.2", default-features = false, features = ["agent", "derive", "reqwest", "rustls"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
