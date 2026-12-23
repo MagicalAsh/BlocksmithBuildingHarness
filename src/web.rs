@@ -2,7 +2,10 @@
 
 use crate::io::{HarnessIo, IoFuture, SessionCancellation};
 use crate::litematic_io::{write_litematic_bytes, SnapshotLayout};
-use crate::session::{build_agent, fresh_world, run_session, SessionConfig, SessionError};
+use crate::session::{
+    build_agent_with_thinking, fresh_world, run_session, SessionConfig, SessionError,
+    ThinkingEffort,
+};
 use crate::tools::SharedWorld;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Query, State};
@@ -340,6 +343,8 @@ impl IntoResponse for ApiError {
 #[derive(Deserialize)]
 struct PromptRequest {
     prompt: String,
+    #[serde(default)]
+    thinking_effort: ThinkingEffort,
 }
 
 #[derive(Serialize)]
@@ -800,12 +805,13 @@ async fn prompt_handler(
         .client();
     let world = fresh_world(&state.0.schematics_dir);
     let io: Arc<dyn HarnessIo> = state.0.io.clone();
-    let agent = build_agent(
+    let agent = build_agent_with_thinking(
         provider.chat(&state.0.model_name),
         &world,
         &io,
         &state.0.output_string,
         &state.0.schematics_dir,
+        request.thinking_effort,
     );
     let config = SessionConfig {
         initial_prompt: prompt.clone(),
@@ -1038,6 +1044,31 @@ mod tests {
     }
 
     #[test]
+    fn prompt_request_defaults_effort_and_rejects_unknown_levels() {
+        let default =
+            serde_json::from_str::<PromptRequest>(r#"{"prompt":"build a tower"}"#).unwrap();
+        assert_eq!(default.thinking_effort, ThinkingEffort::Default);
+
+        for (level, expected) in [
+            ("off", ThinkingEffort::Off),
+            ("low", ThinkingEffort::Low),
+            ("medium", ThinkingEffort::Medium),
+            ("high", ThinkingEffort::High),
+        ] {
+            let request = serde_json::from_str::<PromptRequest>(&format!(
+                r#"{{"prompt":"build a tower","thinking_effort":"{level}"}}"#
+            ))
+            .unwrap();
+            assert_eq!(request.thinking_effort, expected);
+        }
+
+        assert!(serde_json::from_str::<PromptRequest>(
+            r#"{"prompt":"build a tower","thinking_effort":"maximum"}"#
+        )
+        .is_err());
+    }
+
+    #[test]
     fn camera_validation_checks_orientation_bounds_and_pixel_budget() {
         let valid = RenderQuery {
             x: 1,
@@ -1152,6 +1183,7 @@ mod tests {
             State(state.clone()),
             Json(PromptRequest {
                 prompt: "add a doorway".to_string(),
+                thinking_effort: ThinkingEffort::High,
             }),
         )
         .await
@@ -1161,6 +1193,37 @@ mod tests {
         };
         assert_eq!(prompt_error.0, StatusCode::CONFLICT);
         assert!(state.0.io.directions.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn thinking_effort_on_active_prompt_remains_a_direction() {
+        let state = test_state();
+        mark_run_active(&state).await;
+
+        let Json(response) = prompt_handler(
+            State(state.clone()),
+            Json(PromptRequest {
+                prompt: "add a porch".to_string(),
+                thinking_effort: ThinkingEffort::High,
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert!(!response.started);
+        assert!(response.queued);
+        assert_eq!(state.0.io.snapshot().phase, "running");
+        assert_eq!(
+            state
+                .0
+                .io
+                .directions
+                .lock()
+                .unwrap()
+                .front()
+                .map(String::as_str),
+            Some("add a porch")
+        );
     }
 
     #[tokio::test]

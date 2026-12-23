@@ -98,7 +98,13 @@ contains blocks, **Download current schematic** creates a snapshot of the
 current composite, including partial builds; it remains available after a
 stop or agent error. This download does not call the agent's export tool,
 write the configured output file, or mark the run complete. The agent must
-still successfully call `export_litematic` to complete its run. Drag to orbit,
+still successfully call `export_litematic` to complete its run. Choose model
+thinking effort before starting a build: the default leaves the model endpoint
+in control, while **Off**, **Low**, **Medium**, and **High** request the
+corresponding OpenAI-compatible reasoning effort (`Off` is sent as `none`).
+The selection applies only to a new build, not queued directions or an active
+run. Support depends on the configured model endpoint; unsupported settings
+are reported as build errors. Drag to orbit,
 right-drag (or Shift-drag) to pan, and scroll to zoom. The preview uses full
 cubes with flat block colours by default
 and resource-pack models/textures when available. It remains a visual

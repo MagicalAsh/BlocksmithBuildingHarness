@@ -35,6 +35,17 @@
         <p id="feedback-question" class="feedback-question" hidden role="status"></p>
         <label for="prompt" id="prompt-label">DESCRIBE YOUR BUILD</label>
         <textarea id="prompt" name="prompt" maxlength="4000" placeholder="A cozy hillside cabin with a stone chimney..." required></textarea>
+        <div class="thinking-control">
+          <label for="thinking-effort">MODEL THINKING</label>
+          <select id="thinking-effort" name="thinking_effort" aria-describedby="thinking-hint">
+            <option value="default">Provider default</option>
+            <option value="off">Off</option>
+            <option value="low">Low</option>
+            <option value="medium">Medium</option>
+            <option value="high">High</option>
+          </select>
+          <span id="thinking-hint">Applies to the next build</span>
+        </div>
         <div class="form-footer">
           <span id="prompt-hint">Be as specific as you like</span>
           <div class="form-actions">

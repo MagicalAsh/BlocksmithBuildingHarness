@@ -1,6 +1,7 @@
 (() => {
   const form = document.querySelector('#prompt-form');
   const promptBox = document.querySelector('#prompt');
+  const thinkingEffort = document.querySelector('#thinking-effort');
   const promptLabel = document.querySelector('#prompt-label');
   const feedbackQuestion = document.querySelector('#feedback-question');
   const stopButton = document.querySelector('#stop');
@@ -317,7 +318,8 @@
     sendButton.disabled = true;
     try {
       const response = await fetch('/api/prompt', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prompt }),
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt, thinking_effort: thinkingEffort.value }),
       });
       await checkResponse(response, 'Could not send prompt');
       const body = await response.json().catch(() => ({}));

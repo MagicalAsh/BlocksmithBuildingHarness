@@ -16,7 +16,7 @@
 
 * { box-sizing: border-box; }
 body { margin: 0; min-width: 760px; min-height: 100vh; background: #101510; }
-button, textarea { font: inherit; }
+button, textarea, select { font: inherit; }
 .shell { display: grid; grid-template-columns: minmax(340px, 410px) minmax(0, 1fr); min-height: 100vh; }
 .conversation-panel { min-height: 100vh; display: flex; flex-direction: column; padding: 27px 28px 20px; background: #151a16; border-right: 1px solid var(--line); }
 .brand { display: flex; align-items: center; gap: 12px; }
@@ -54,6 +54,11 @@ button, textarea { font: inherit; }
 .prompt-form textarea { width: 100%; min-height: 96px; resize: vertical; padding: 13px 14px; border: 1px solid rgba(215,229,202,.13); border-radius: 8px; outline: none; background: #101510; color: var(--ink); font-size: 13px; line-height: 1.55; transition: border-color .2s, box-shadow .2s; }
 .prompt-form textarea:focus { border-color: rgba(196,240,111,.65); box-shadow: 0 0 0 3px rgba(196,240,111,.07); }
 .prompt-form textarea::placeholder { color: #687267; }
+.thinking-control { display: flex; align-items: center; gap: 9px; margin-top: 11px; }
+.thinking-control label { flex: none; margin: 0; }
+.thinking-control select { min-width: 0; flex: 1; padding: 7px 9px; border: 1px solid rgba(215,229,202,.13); border-radius: 6px; outline: none; background: #101510; color: var(--ink); font-size: 11px; }
+.thinking-control select:focus { border-color: rgba(196,240,111,.65); box-shadow: 0 0 0 3px rgba(196,240,111,.07); }
+.thinking-control span { flex: none; color: var(--soft); font-size: 9px; }
 .form-footer { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 11px; }
 .form-actions { display: flex; align-items: center; gap: 8px; }
 #prompt-hint { color: var(--soft); font-size: 10px; }

@@ -8,7 +8,9 @@
 use crate::io::HarnessIo;
 use crate::tools::SharedWorld;
 use crate::world::{World, DEFAULT_BOUNDS_MAX, DEFAULT_BOUNDS_MIN, MAX_FILL, MAX_SHAPE};
+use rig::completion::{Effort, GenerationOptions, Reasoning};
 use rig::{Agent, AgentBuilder};
+use serde::Deserialize;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -31,6 +33,30 @@ impl From<String> for SessionError {
 }
 
 pub type SessionResult<T> = Result<T, SessionError>;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ThinkingEffort {
+    #[default]
+    Default,
+    Off,
+    Low,
+    Medium,
+    High,
+}
+
+impl ThinkingEffort {
+    fn options(self) -> Option<GenerationOptions> {
+        let reasoning = match self {
+            Self::Default => return None,
+            Self::Off => Reasoning::Off,
+            Self::Low => Reasoning::Effort(Effort::Low),
+            Self::Medium => Reasoning::Effort(Effort::Medium),
+            Self::High => Reasoning::Effort(Effort::High),
+        };
+        Some(GenerationOptions::default().reasoning(reasoning))
+    }
+}
 
 /// Configuration for one interactive/headless run.
 #[derive(Debug, Clone)]
@@ -99,12 +125,60 @@ pub fn build_agent(
     export_path: &str,
     schematics_dir: &str,
 ) -> Agent {
-    AgentBuilder::new(model)
+    build_agent_with_thinking(
+        model,
+        world,
+        io,
+        export_path,
+        schematics_dir,
+        ThinkingEffort::Default,
+    )
+}
+
+pub fn build_agent_with_thinking(
+    model: impl Into<rig::DynModel<rig::operation::Completion>>,
+    world: &SharedWorld,
+    io: &Arc<dyn HarnessIo>,
+    export_path: &str,
+    schematics_dir: &str,
+    thinking_effort: ThinkingEffort,
+) -> Agent {
+    let builder = AgentBuilder::new(model)
         .name("minecraft-builder")
-        .preamble(system_prompt(export_path, schematics_dir))
-        .temperature(0.2)
+        .preamble(system_prompt(export_path, schematics_dir));
+    let builder = match thinking_effort.options() {
+        Some(options) => builder.options(options),
+        None => builder.temperature(0.2),
+    };
+    builder
         .dynamic_tools(crate::tools::all_tools(world, io))
         .build()
+}
+
+#[cfg(test)]
+mod thinking_effort_tests {
+    use super::*;
+
+    #[test]
+    fn thinking_effort_builds_optional_rig_reasoning_options() {
+        assert!(ThinkingEffort::Default.options().is_none());
+        assert_eq!(
+            ThinkingEffort::Off.options().unwrap().reasoning,
+            Some(Reasoning::Off)
+        );
+        assert_eq!(
+            ThinkingEffort::Low.options().unwrap().reasoning,
+            Some(Reasoning::Effort(Effort::Low))
+        );
+        assert_eq!(
+            ThinkingEffort::Medium.options().unwrap().reasoning,
+            Some(Reasoning::Effort(Effort::Medium))
+        );
+        assert_eq!(
+            ThinkingEffort::High.options().unwrap().reasoning,
+            Some(Reasoning::Effort(Effort::High))
+        );
+    }
 }
 
 fn exported(world: &SharedWorld) -> Option<PathBuf> {
