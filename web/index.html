@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101510">
+  <title>Minecraft Build Harness</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <main class="shell">
+    <aside class="conversation-panel">
+      <header class="brand">
+        <div class="brand-mark" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
+        <div><p class="eyebrow">LOCAL BUILD STUDIO</p><h1>Blocksmith</h1></div>
+      </header>
+
+      <section class="intro">
+        <span class="section-label">YOUR BUILDER</span>
+        <h2>Make something<br><em>remarkable.</em></h2>
+        <p>Describe a world. Your agent will shape it, one block at a time.</p>
+      </section>
+
+      <section class="activity" aria-label="Agent conversation">
+        <div class="activity-heading">
+          <span class="section-label">BUILD LOG</span>
+          <span id="connection" class="connection"><i></i> Connecting</span>
+        </div>
+        <div id="events" class="events" aria-live="polite">
+          <div class="empty-log"><span class="empty-icon">✳</span><p>Your build story<br>will unfold here.</p></div>
+        </div>
+      </section>
+
+      <form id="prompt-form" class="prompt-form">
+        <label for="prompt" id="prompt-label">DESCRIBE YOUR BUILD</label>
+        <textarea id="prompt" name="prompt" maxlength="4000" placeholder="A cozy hillside cabin with a stone chimney..." required></textarea>
+        <div class="form-footer">
+          <span id="prompt-hint">Be as specific as you like</span>
+          <button id="send" class="send-button" type="submit"><span>Start building</span><b aria-hidden="true">↗</b></button>
+        </div>
+        <p id="form-error" class="form-error" role="alert"></p>
+      </form>
+
+      <footer class="panel-footer">
+        <span><i class="local-dot"></i> Private · running on your machine</span>
+        <a id="download" class="download-button disabled" href="/api/download" aria-disabled="true">
+          <span class="download-icon" aria-hidden="true">↓</span><span>Download schematic</span>
+        </a>
+      </footer>
+    </aside>
+
+    <section class="world-panel" aria-label="Rendered Minecraft world">
+      <div class="world-topbar">
+        <div class="world-title"><span class="cube-icon" aria-hidden="true">▧</span><div><span class="section-label">WORLD VIEW</span><strong id="world-name">Untitled build</strong></div></div>
+        <div class="world-stats"><span id="phase" class="phase-pill"><i></i> Waiting</span><span class="stat"><b id="block-count">0</b> blocks</span></div>
+      </div>
+      <div id="viewport" class="viewport">
+        <div class="sky-glow"></div>
+        <img id="render" class="render-image" alt="Rendered view of the current Minecraft build" draggable="false">
+        <div id="render-message" class="render-message">
+          <div class="placeholder-art" aria-hidden="true"><span class="sun"></span><span class="hill hill-back"></span><span class="hill hill-front"></span><span class="starter-block">▧</span></div>
+          <p>Ready when you are</p><span>Start with a prompt to bring this world to life.</span>
+        </div>
+        <div id="render-error" class="render-error" role="status"></div>
+        <div class="view-controls"><span class="mouse-icon" aria-hidden="true">⌖</span><span>Drag to orbit <b>·</b> right-drag to pan <b>·</b> scroll to zoom</span></div>
+        <div class="axis-hint"><span>X</span><i></i><span>Z</span></div>
+      </div>
+      <div class="world-footer"><span><i class="render-indicator"></i><span id="render-status">Renderer standing by</span></span><span>Voxel preview <b>·</b> simplified block shapes</span></div>
+    </section>
+  </main>
+  <script src="/app.js" defer></script>
+</body>
+</html>

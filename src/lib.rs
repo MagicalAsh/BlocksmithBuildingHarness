@@ -12,6 +12,8 @@ pub mod io;
 pub mod litematic_io;
 pub mod session;
 pub mod tools;
+#[cfg(feature = "web")]
+pub mod web;
 pub mod world;
 
 pub use io::{CliIo, HarnessIo, NullIo};

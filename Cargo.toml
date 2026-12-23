@@ -11,6 +11,8 @@ edition = "2021"
 default = []
 # Optional `render` tool (Bevy offscreen PNG capture, separate crate).
 render = ["dep:minecraft-render"]
+# Localhost browser UI; includes the renderer for world snapshots.
+web = ["dep:axum", "render"]
 
 [dependencies]
 dotenvy = "0.15.7"
@@ -21,5 +23,6 @@ litematica = "0.2.3"
 rig = { version = "0.47.2", default-features = false, features = ["agent", "derive", "reqwest", "rustls"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "fs"] }
 minecraft-render = { path = "crates/minecraft-render", optional = true, default-features = false, features = ["png-capture"] }
+axum = { version = "0.8", optional = true, features = ["json", "query"] }

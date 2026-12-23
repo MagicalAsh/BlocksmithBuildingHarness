@@ -44,6 +44,35 @@ Options: `--prompt <FILE>`, `--output <PATH>` (default
 `--max-rounds <N>`, plus an optional positional prompt.
 `--help` prints usage.
 
+## Browser UI
+
+The optional browser UI provides a build conversation on the left and a
+pan/zoom world preview on the right. It is served only on loopback; the
+agent remains idle until a prompt is submitted. The browser needs access to
+a working native `wgpu` adapter to render previews, while builds and
+schematic export can still run if preview capture fails.
+
+```powershell
+cargo run --features web -- --web
+```
+
+Open the printed `http://127.0.0.1:8080/` address. Set `WEB_PORT` to choose
+another local port. Configure `MODEL`, `OPENAI_BASE_URL`, and
+`OPENAI_API_KEY` as for CLI runs (a `.env` file is loaded automatically).
+The usual `--output`, `--schematics`, `--max-turns`, and `--max-rounds`
+options also apply, for example:
+
+```powershell
+cargo run --features web -- --web --output builds\garden.litematic
+```
+
+Submit another prompt while the agent is working to queue direction for its
+next round; without queued direction it continues automatically. Once the
+agent successfully exports to the configured output path, use **Download
+schematic**. Drag to orbit, right-drag (or Shift-drag) to pan, and scroll to
+zoom. The preview uses full cubes with flat block colours and is a visual
+approximation rather than a full Minecraft renderer.
+
 ## Optional renderer
 
 The offscreen `render` tool is opt-in and is not included in the default

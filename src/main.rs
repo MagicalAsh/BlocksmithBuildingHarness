@@ -3,6 +3,7 @@
 //! ```text
 //! minecraft-build-harness [--prompt FILE] [--output PATH]
 //!                         [--schematics DIR] [--max-turns N] [--max-rounds N]
+//!                         [--web]
 //!                         [PROMPT TEXT...]
 //! ```
 //!
@@ -26,6 +27,7 @@ struct Cli {
     schematics: String,
     max_turns: usize,
     max_rounds: usize,
+    web: bool,
 }
 
 const USAGE: &str = "\
@@ -37,6 +39,7 @@ Options:
   --schematics <DIR>  Directory paste resolves .litematic names in (default: schematics)
   --max-turns <N>     Model/tool turns per prompt round (default: 64)
   --max-rounds <N>    Prompt rounds before giving up (default: 20 interactive, 6 headless)
+  --web               Start the localhost browser UI (build with --features web)
   -h, --help          Show this help
 
 Environment: OPENAI_BASE_URL, OPENAI_API_KEY, MODEL (loaded from .env if present).
@@ -50,6 +53,7 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
         schematics: "schematics".to_string(),
         max_turns: 64,
         max_rounds: 0, // resolved below
+        web: false,
     };
     let mut words: Vec<String> = Vec::new();
     let mut i = 0;
@@ -66,6 +70,7 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
             "--prompt" => cli.prompt_file = Some(PathBuf::from(take_value("--prompt", &mut i)?)),
             "--output" => cli.output = take_value("--output", &mut i)?,
             "--schematics" => cli.schematics = take_value("--schematics", &mut i)?,
+            "--web" => cli.web = true,
             "--max-turns" => {
                 let v = take_value("--max-turns", &mut i)?;
                 cli.max_turns = v.parse().map_err(|_| "--max-turns must be a number")?;
@@ -119,6 +124,23 @@ async fn run() -> Result<(), String> {
     };
 
     let _ = dotenvy::dotenv();
+
+    if cli.web {
+        #[cfg(feature = "web")]
+        {
+            return minecraft_build_harness::web::serve(
+                cli.output,
+                cli.schematics,
+                cli.max_turns,
+                cli.max_rounds,
+            )
+            .await;
+        }
+        #[cfg(not(feature = "web"))]
+        {
+            return Err("web mode requires building with --features web".to_string());
+        }
+    }
 
     let io: Arc<dyn HarnessIo> = Arc::new(CliIo::new());
     let world = fresh_world(&cli.schematics);
