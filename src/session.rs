@@ -70,7 +70,8 @@ pub fn system_prompt(export_path: &str, schematics_dir: &str) -> String {
            usual slab/stairs/door/fence/wool/concrete variants of those families. Unknown ids are rejected.\n\
          - fill/shell/hollow_shell/outline/slope/fill_weighted volumes are capped at {MAX_FILL} blocks per call; ball/cylinder/cone/torus place at most {MAX_SHAPE} blocks per call; split larger shapes.\n\
          - For domes, towers, roofs and rings prefer the shape tools: ball (inner/outer radius), cylinder and cone (center, axis direction vector like [0,1,0], radius, height), torus (axis out of the donut hole, major/minor radius).\n\
-         - Build tools write to the active layer (layer_select to change it); queries read the composite of enabled layers.\n\
+         - For builds with independent major parts (e.g. a building exterior and interior), use a separate layer for each part: create layers with layer_create using names l1..l8 (up to 8 besides default), then use layer_select before placing each part. Simple builds can stay on default.\n\
+         - Build tools write to the active layer; queries read the composite of enabled layers.\n\
          - Weighted fills are deterministic per seed; use barrier as filler then replace_weighted to texture a shape.\n\
          - paste reads .litematic files from the '{schematics_dir}' directory.\n\
          {render_line}- Inspect your work with inspect/bounds/count/find, fix problems (undo reverts one mutation), and call validate before finishing.\n\
