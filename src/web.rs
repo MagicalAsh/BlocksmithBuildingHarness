@@ -8,7 +8,7 @@ use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use minecraft_render::{render_to_png, CameraSpec, RenderScene};
+use minecraft_render::{block_rgb, render_to_png, CameraSpec, RenderScene};
 use rig::providers::openai::OpenAIConfig;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -89,7 +89,13 @@ impl WebIo {
     }
 
     fn reset(&self) {
-        *self.data.lock().unwrap_or_else(PoisonError::into_inner) = UiData::default();
+        let mut data = self.data.lock().unwrap_or_else(PoisonError::into_inner);
+        let revision = data.revision.saturating_add(1);
+        *data = UiData {
+            revision,
+            ..UiData::default()
+        };
+        drop(data);
         self.directions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -123,7 +129,7 @@ impl WebIo {
             data.events.pop_front();
         }
         if changes_world {
-            data.revision += 1;
+            data.revision = data.revision.saturating_add(1);
         }
     }
 
@@ -243,6 +249,18 @@ struct StateResponse {
     events: Vec<UiEvent>,
 }
 
+#[derive(Serialize)]
+struct SceneVoxel {
+    pos: [i32; 3],
+    color: [u8; 3],
+}
+
+#[derive(Serialize)]
+struct SceneResponse {
+    revision: u64,
+    voxels: Vec<SceneVoxel>,
+}
+
 /// Start the browser interface on `127.0.0.1:8080` (or `WEB_PORT`).
 pub async fn serve(
     output_path: String,
@@ -284,6 +302,7 @@ pub async fn serve(
         .route("/app.css", get(stylesheet))
         .route("/app.js", get(script))
         .route("/api/state", get(state_handler))
+        .route("/api/scene", get(scene_handler))
         .route("/api/prompt", post(prompt_handler))
         .route("/api/render.png", get(render_handler))
         .route("/api/download", get(download_handler))
@@ -352,6 +371,21 @@ fn snapshot_scene(world: &SharedWorld) -> RenderScene {
     RenderScene::from_map(&world.composite())
 }
 
+fn snapshot_voxels(world: &SharedWorld, revision: u64) -> SceneResponse {
+    let scene = snapshot_scene(world);
+    SceneResponse {
+        revision,
+        voxels: scene
+            .voxels
+            .into_iter()
+            .map(|voxel| SceneVoxel {
+                pos: voxel.pos,
+                color: block_rgb(&voxel.block),
+            })
+            .collect(),
+    }
+}
+
 fn exported_path(world: &SharedWorld) -> Option<PathBuf> {
     world
         .lock()
@@ -404,6 +438,12 @@ async fn state_handler(State(state): State<WebState>) -> Json<StateResponse> {
         revision: data.revision,
         events: data.events.into_iter().collect(),
     })
+}
+
+async fn scene_handler(State(state): State<WebState>) -> Json<SceneResponse> {
+    let revision = state.0.io.snapshot().revision;
+    let world = state.0.world.read().await.clone();
+    Json(snapshot_voxels(&world, revision))
 }
 
 async fn prompt_handler(
@@ -625,7 +665,7 @@ mod tests {
     }
 
     #[test]
-    fn reset_discards_the_previous_run_and_pending_directions() {
+    fn reset_discards_previous_run_but_keeps_revision_monotonic() {
         let io = WebIo::new();
         io.set_phase("error", Some("previous failure".to_string()));
         io.record("user", "previous prompt", true);
@@ -637,7 +677,9 @@ mod tests {
         let data = io.snapshot();
         assert_eq!(data.phase, "idle");
         assert!(data.error.is_none());
-        assert_eq!(data.revision, 0);
+        assert_eq!(data.revision, 2);
+        io.record("result", "next run", true);
+        assert_eq!(io.snapshot().revision, 3);
         assert!(data.events.is_empty());
         assert_eq!(io.read_line(""), Some(String::new()));
         assert!(io
@@ -651,9 +693,15 @@ mod tests {
     fn world_snapshot_contains_composite_blocks() {
         let mut world = World::new();
         world.place("stone", [3, 4, 5]).unwrap();
-        let scene = snapshot_scene(&crate::tools::shared_world(world));
+        let world = crate::tools::shared_world(world);
+        let scene = snapshot_scene(&world);
         assert_eq!(scene.len(), 1);
         assert_eq!(scene.bounds(), Some([[3, 4, 5], [3, 4, 5]]));
+        let response = snapshot_voxels(&world, 8);
+        assert_eq!(response.revision, 8);
+        assert_eq!(response.voxels.len(), 1);
+        assert_eq!(response.voxels[0].pos, [3, 4, 5]);
+        assert_eq!(response.voxels[0].color, [125, 125, 125]);
     }
 
     #[test]

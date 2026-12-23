@@ -48,9 +48,10 @@ Options: `--prompt <FILE>`, `--output <PATH>` (default
 
 The optional browser UI provides a build conversation on the left and a
 pan/zoom world preview on the right. It is served only on loopback; the
-agent remains idle until a prompt is submitted. The browser needs access to
-a working native `wgpu` adapter to render previews, while builds and
-schematic export can still run if preview capture fails.
+agent remains idle until a prompt is submitted. The world view uses browser
+WebGL2 to draw voxel snapshots and animate camera movement locally; a native
+`wgpu` adapter is not required for the browser preview. The optional PNG
+capture endpoint remains available for the render tool.
 
 ```powershell
 cargo run --features web -- --web
@@ -70,8 +71,10 @@ Submit another prompt while the agent is working to queue direction for its
 next round; without queued direction it continues automatically. Once the
 agent successfully exports to the configured output path, use **Download
 schematic**. Drag to orbit, right-drag (or Shift-drag) to pan, and scroll to
-zoom. The preview uses full cubes with flat block colours and is a visual
-approximation rather than a full Minecraft renderer.
+zoom. The preview draws full cubes with flat block colours in WebGL2 and is a
+visual approximation rather than a full Minecraft renderer. Camera movement
+is rendered locally at the browser's animation-frame rate; voxel data is
+refreshed only when the world changes.
 
 ## Optional renderer
 
@@ -117,7 +120,7 @@ the `example_house_session_and_litematic_round_trip` test.
 | `src/blocks.rs` + `blocks.json` | Curated block-id list (machine-readable `BlockID` enum, embedded at compile time). Ids are validated on every call. |
 | `src/litematic_io.rs` | `.litematic` reading/writing on top of the `litematica` crate (single-region writer layout; multi-region reader for `paste`). |
 | `src/tools.rs` | Rig `DynamicTool` definitions binding tool names/schemas to `World` methods over a shared `Arc<Mutex<World>>`. |
-| `src/io.rs` | `HarnessIo` trait — the front-end seam. `CliIo` prints to the terminal; a future web UI implements the same trait. |
+| `src/io.rs` | `HarnessIo` trait — the front-end seam. `CliIo` prints to the terminal; `WebIo` backs the local browser UI. |
 | `src/session.rs` | The agentic loop (rig `Agent`): prompt rounds with chat history until `export_litematic` succeeds, asking the user for extra input between rounds in interactive mode. |
 | `src/main.rs` | CLI parsing, env loading, model construction (OpenAI chat wire via rig). |
 

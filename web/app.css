@@ -84,8 +84,8 @@ button, textarea { font: inherit; }
 .stat b { color: #d5dacd; font-weight: 500; }
 .viewport { position: relative; display: grid; flex: 1; min-height: 450px; overflow: hidden; place-items: center; margin: 20px 0 13px; border: 1px solid rgba(215,229,202,.08); border-radius: 9px; background: linear-gradient(160deg, #293d39 0%, #24342f 43%, #1d2925 100%); }
 .sky-glow { position: absolute; inset: 0; pointer-events: none; background: radial-gradient(ellipse at 70% 22%, rgba(196,240,111,.09), transparent 35%), linear-gradient(0deg, rgba(7,13,12,.25), transparent 50%); }
-.render-image { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; user-select: none; cursor: grab; }
-.render-image:active { cursor: grabbing; }
+.render-canvas { position: absolute; inset: 0; width: 100%; height: 100%; user-select: none; cursor: grab; touch-action: none; }
+.render-canvas:active { cursor: grabbing; }
 .render-message { z-index: 1; display: flex; align-items: center; flex-direction: column; justify-content: center; margin-top: 5px; text-align: center; pointer-events: none; }
 .render-message.hidden { display: none; }
 .placeholder-art { position: relative; width: 210px; height: 150px; overflow: hidden; margin-bottom: 13px; }
