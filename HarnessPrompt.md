@@ -255,6 +255,89 @@ not any individual layer.
   itself are not recorded. `undo` on an empty history returns an error,
   not a crash.
 
+## Optional tools
+
+The harness may conditionally include extra tools based on the calling model's
+capabilities and the target build distribution. Two groups:
+
+- **Shape primitives** — derived geometric tools that collapse multi-step
+  box compositions into a single atomic, validated call. Include them when
+  the target builds contain shapes that are awkward to compose from boxes
+  (domes, spheres, cylinders, cones).
+- **`render`** — visual verification, only exposed to models that support
+  image input.
+
+### Shape primitives
+
+All shape tools take bounded integer arguments and must enforce a volume cap
+(`MAX_SHAPE`, e.g. 4096) — reject oversized calls with an error telling the
+caller to reduce the radius or split the build. Every shape tool returns the
+same summary format as `fill`.
+
+- **`ball(block, center, inner_radius, outer_radius)`** — Place blocks whose
+  distance from `center` is ≥ `inner_radius` and ≤ `outer_radius` (squared
+  distance comparison; no floating point). `inner_radius = 0` gives a solid
+  ball; `inner_radius = outer_radius - 1` gives a hollow shell. Radii bounded
+  to `[0, 16]`.
+- **`cylinder(block, center, axis, radius, height)`** — Solid cylinder whose
+  `axis` is a direction vector `(dx, dy, dz)` normal to the cylinder's starting
+  plane and pointing along the direction it extends. The base disk is centered
+  at `center`, lies perpendicular to `axis`, and the cylinder extends `height`
+  blocks along `axis`. Radius bounded to `[1, 16]`, height to `[1, 32]`.
+- **`cone(block, center, axis, base_radius, height)`** — Solid cone with the
+  apex at `center`; `axis` is a direction vector `(dx, dy, dz)` and the cone
+  extends `height` blocks along it, base radius `base_radius` at the far end.
+  Same bounds as `cylinder`.
+- **`torus(block, center, axis, major_radius, minor_radius)`** — Ring of
+  blocks lying in the plane through `center` that is normal to `axis`, a
+  direction vector `(dx, dy, dz)` pointing out of the donut hole. Blocks sit at
+  distance `major_radius` from the axis, with a circular cross-section of
+  `minor_radius`. Radii bounded to `[1, 16]`.
+
+Design notes:
+
+- Use integer arithmetic only (compare squared distances) so results are
+  fully deterministic across languages.
+- The `axis` vector on `cylinder`, `cone`, and `torus` is a direction
+  `(dx, dy, dz)` with integer components; it must be non-zero and only its
+  direction matters (the harness normalizes it when placing blocks).
+- Shapes overwrite existing blocks in the affected region; the summary reports
+  `blocks_added` and `blocks_replaced` like `fill`.
+- These are convenience primitives, not a mini-DSL: no free-form equations.
+  If a build needs an arbitrary surface, express it as a pre-made `.litematic`
+  and use `paste`.
+
+### `render(camera_pos, yaw, pitch)` — Visual verification
+
+Render the current world state as an image from a specified viewpoint.
+
+**Arguments:**
+- `camera_pos`: `(x, y, z)` — the camera position in world coordinates
+- `yaw`: horizontal rotation angle in degrees (0–360)
+- `pitch`: vertical rotation angle in degrees (−90 to 90)
+
+**Returns:**
+- An image (PNG format) showing the build from the specified viewpoint
+- Use simplified textures (solid colors per block type) rather than full
+  Minecraft texture packs
+
+**Implementation notes:**
+- Rendering code should be in a separate module/file, not embedded in the
+  main harness logic
+- Use an external rendering library if available in the implementation
+  language (e.g., for Python: `matplotlib`, `PIL`/`Pillow`, or a 3D
+  rendering library like `pyrender` or `trimesh`)
+- Fall back to manual rendering (isometric projection with solid colors)
+  if no suitable library is available
+- Handle empty worlds gracefully (return a blank canvas or error message)
+- Downsample or clip very large builds to a reasonable resolution
+
+**When to use:**
+- After a series of placement calls, to verify the build matches the
+  model's intent
+- This is a verification tool, not a generation tool — the model still
+  builds via `fill`, `shell`, `place`, etc.
+
 ## Argument constraints (enforce in code, and document for grammar generation)
 
 - `BlockID`: an enum of valid Minecraft block IDs. Ship a curated list of at
