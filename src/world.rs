@@ -1,0 +1,1490 @@
+//! The voxel world: layered sparse state plus every deterministic tool the
+//! harness exposes.
+//!
+//! Semantics (see `HarnessPrompt.md`):
+//! - The world is an ordered stack of layers, bottom to top. `default` is
+//!   always first, always enabled, and cannot be deleted. At most eight
+//!   further layers (`l1`..=`l8`) may exist.
+//! - The composite (what queries and `export_litematic` see) folds enabled
+//!   layers bottom-to-top; later layers win on collisions.
+//! - Build tools write to the *active* layer. Writing while the active
+//!   layer is disabled is an error.
+//! - Every mutating tool validates *all* arguments (coordinate ranges,
+//!   world bounds, block ids, volumes) before touching state, so a failed
+//!   call never partially mutates the world.
+//! - Mutating tools return a short JSON summary (`blocks_added`,
+//!   `blocks_replaced`, ...). `blocks_added`/`blocks_replaced` are scoped
+//!   to the active layer, and `bounds` is that layer's occupied extent
+//!   after the call (or `null` when it is empty).
+//! - Every block mutation records an undo entry holding the before-state
+//!   of only the coordinates it touched (32 entries, FIFO). Layer-stack
+//!   operations instead snapshot the stack, which is exactly the state
+//!   they touch.
+
+use crate::blocks::{display_block, is_valid_block, normalize_block};
+use crate::litematic_io::{read_blocks, transform_blocks, write_litematic, RegionSelector, SnapshotLayout};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+
+/// A world position `(x, y, z)`.
+pub type Pos = [i32; 3];
+/// An inclusive region `(min, max)` after normalisation.
+pub type Region = (Pos, Pos);
+
+/// Maximum volume any capped fill/shape call may touch.
+pub const MAX_FILL: i64 = 4096;
+/// Smallest legal coordinate component (grammar bound `Pos`).
+pub const COORD_MIN: i32 = -64;
+/// Largest legal coordinate component (grammar bound `Pos`).
+pub const COORD_MAX: i32 = 319;
+/// Default world extent, inclusive corners.
+pub const DEFAULT_BOUNDS_MIN: Pos = [-64, 0, -64];
+/// Default world extent, inclusive corners.
+pub const DEFAULT_BOUNDS_MAX: Pos = [64, 32, 64];
+/// Maximum non-`default` layers.
+pub const MAX_LAYERS: usize = 8;
+/// Undo history depth.
+pub const UNDO_LIMIT: usize = 32;
+
+/// One axis of the world.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Axis {
+    X,
+    Y,
+    Z,
+}
+
+impl Axis {
+    pub fn index(self) -> usize {
+        match self {
+            Axis::X => 0,
+            Axis::Y => 1,
+            Axis::Z => 2,
+        }
+    }
+
+    pub fn parse(input: &str) -> std::result::Result<Axis, String> {
+        match input.trim().to_ascii_lowercase().as_str() {
+            "x" => Ok(Axis::X),
+            "y" => Ok(Axis::Y),
+            "z" => Ok(Axis::Z),
+            other => Err(format!(
+                "invalid axis '{other}'; expected \"x\", \"y\", or \"z\""
+            )),
+        }
+    }
+}
+
+/// Error type returned by every tool. The message is model-facing.
+#[derive(Debug, Clone)]
+pub struct HarnessError(pub String);
+
+impl std::fmt::Display for HarnessError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for HarnessError {}
+
+impl From<String> for HarnessError {
+    fn from(s: String) -> Self {
+        HarnessError(s)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, HarnessError>;
+
+fn err<T>(msg: impl Into<String>) -> Result<T> {
+    Err(HarnessError(msg.into()))
+}
+
+/// One layer of the stack: a name, a visibility flag, and sparse blocks.
+#[derive(Debug, Clone)]
+pub struct Layer {
+    pub name: String,
+    pub enabled: bool,
+    /// Sparse map from position to canonical block id (`minecraft:<id>`).
+    pub blocks: HashMap<Pos, String>,
+}
+
+enum UndoKind {
+    /// Before-values of the coordinates one block mutation touched:
+    /// `(layer_name, pos, before_block_or_none)`.
+    Blocks(Vec<(String, Pos, Option<String>)>),
+    /// Whole stack snapshot for layer-structure operations (create /
+    /// delete / clear_layer / copy_layer toggle the whole layer).
+    Layers(Vec<Layer>),
+}
+
+struct UndoEntry {
+    active_before: String,
+    kind: UndoKind,
+}
+
+/// Counters describing what one applied write set did to the active layer.
+#[derive(Debug, Default, Clone, Copy)]
+struct Stats {
+    added: usize,
+    replaced: usize,
+    removed: usize,
+}
+
+/// The mutable harness world. All mutation goes through the tool methods.
+pub struct World {
+    bounds_min: Pos,
+    bounds_max: Pos,
+    layers: Vec<Layer>,
+    active: String,
+    undo: VecDeque<UndoEntry>,
+    schematics_dir: PathBuf,
+    exported_path: Option<PathBuf>,
+}
+
+impl Default for World {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl World {
+    /// A fresh world with a single empty, enabled, undeletable `default`
+    /// layer and the default bounds `(-64,0,-64)..(64,32,64)`.
+    pub fn new() -> Self {
+        World {
+            bounds_min: DEFAULT_BOUNDS_MIN,
+            bounds_max: DEFAULT_BOUNDS_MAX,
+            layers: vec![Layer {
+                name: "default".to_string(),
+                enabled: true,
+                blocks: HashMap::new(),
+            }],
+            active: "default".to_string(),
+            undo: VecDeque::new(),
+            schematics_dir: PathBuf::from("schematics"),
+            exported_path: None,
+        }
+    }
+
+    /// Directory `paste` resolves bare schematic names against.
+    pub fn set_schematics_dir(&mut self, dir: impl Into<PathBuf>) {
+        self.schematics_dir = dir.into();
+    }
+
+    pub fn schematics_dir(&self) -> &Path {
+        &self.schematics_dir
+    }
+
+    /// Path of the last successful `export_litematic`, if any.
+    pub fn exported_path(&self) -> Option<&Path> {
+        self.exported_path.as_deref()
+    }
+
+    /// Inclusive world bounds as `[x0, y0, z0, x1, y1, z1]`.
+    pub fn world_bounds(&self) -> [i32; 6] {
+        [
+            self.bounds_min[0],
+            self.bounds_min[1],
+            self.bounds_min[2],
+            self.bounds_max[0],
+            self.bounds_max[1],
+            self.bounds_max[2],
+        ]
+    }
+
+    pub fn active_layer(&self) -> &str {
+        &self.active
+    }
+
+    /// The composite block map (enabled layers, bottom-to-top, later wins).
+    pub fn composite(&self) -> HashMap<Pos, String> {
+        let mut out = HashMap::new();
+        for layer in &self.layers {
+            if layer.enabled {
+                out.extend(layer.blocks.iter().map(|(p, b)| (*p, b.clone())));
+            }
+        }
+        out
+    }
+
+    /// The composite block at `pos`, if any.
+    pub fn composite_at(&self, pos: Pos) -> Option<&str> {
+        self.layers
+            .iter()
+            .rev()
+            .filter(|l| l.enabled)
+            .find_map(|l| l.blocks.get(&pos).map(String::as_str))
+    }
+
+    // -- validation helpers -------------------------------------------------
+
+    fn check_coord_range(&self, pos: Pos, what: &str) -> Result<()> {
+        for (i, &c) in pos.iter().enumerate() {
+            if c < COORD_MIN || c > COORD_MAX {
+                return err(format!(
+                    "{what} coordinate {} = {c} is outside the valid range [{COORD_MIN}, {COORD_MAX}]",
+                    ["x", "y", "z"][i]
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn in_world(&self, pos: Pos) -> bool {
+        (0..3).all(|a| pos[a] >= self.bounds_min[a] && pos[a] <= self.bounds_max[a])
+    }
+
+    fn check_in_world(&self, pos: Pos) -> Result<()> {
+        if self.in_world(pos) {
+            Ok(())
+        } else {
+            err(format!(
+                "position {} is outside world bounds {:?}..{:?}",
+                fmt_pos(pos),
+                self.bounds_min,
+                self.bounds_max
+            ))
+        }
+    }
+
+    fn check_pos(&self, pos: Pos, what: &str) -> Result<()> {
+        self.check_coord_range(pos, what)?;
+        self.check_in_world(pos)
+    }
+
+    /// Validate one layer name against the fixed grammar set.
+    fn check_layer_name(name: &str) -> Result<()> {
+        const NAMES: [&str; 9] = [
+            "default", "l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8",
+        ];
+        if NAMES.contains(&name) {
+            Ok(())
+        } else {
+            err(format!(
+                "invalid layer name '{name}'; expected \"default\" or one of \"l1\"..=\"l8\""
+            ))
+        }
+    }
+
+    /// Validate and normalise a region. When `cap` is set, reject volumes
+    /// above it with a "split the call" message.
+    fn check_region(&self, from: Pos, to: Pos, cap: Option<i64>) -> Result<(Pos, Pos, i64)> {
+        self.check_pos(from, "from_pos")?;
+        self.check_pos(to, "to_pos")?;
+        let min = [from[0].min(to[0]), from[1].min(to[1]), from[2].min(to[2])];
+        let max = [from[0].max(to[0]), from[1].max(to[1]), from[2].max(to[2])];
+        let volume =
+            (max[0] - min[0] + 1) as i64 * (max[1] - min[1] + 1) as i64 * (max[2] - min[2] + 1) as i64;
+        if let Some(cap) = cap {
+            if volume > cap {
+                return err(format!(
+                    "region volume {volume} exceeds MAX_FILL ({cap}); split the call into smaller regions"
+                ));
+            }
+        }
+        Ok((min, max, volume))
+    }
+
+    fn layer_idx(&self, name: &str) -> Result<usize> {
+        Self::check_layer_name(name)?;
+        self.layers
+            .iter()
+            .position(|l| l.name == name)
+            .ok_or_else(|| HarnessError(format!("layer '{name}' does not exist")))
+    }
+
+    fn active_idx(&self) -> usize {
+        self.layers
+            .iter()
+            .position(|l| l.name == self.active)
+            .expect("active layer invariant")
+    }
+
+    /// Index of the active layer for a build tool: it must exist (invariant)
+    /// and be enabled.
+    fn writable_active_idx(&self) -> Result<usize> {
+        let idx = self.active_idx();
+        if self.layers[idx].enabled {
+            Ok(idx)
+        } else {
+            err(format!(
+                "active layer '{}' is disabled; enable it with layer_set_enabled or select another layer",
+                self.active
+            ))
+        }
+    }
+
+    // -- mutation plumbing --------------------------------------------------
+
+    fn push_undo(&mut self, entry: UndoEntry) {
+        self.undo.push_back(entry);
+        while self.undo.len() > UNDO_LIMIT {
+            self.undo.pop_front();
+        }
+    }
+
+    fn layer_snapshot(&self) -> (Vec<Layer>, String) {
+        (self.layers.clone(), self.active.clone())
+    }
+
+    fn push_layers_undo(&mut self, snapshot: (Vec<Layer>, String)) {
+        self.push_undo(UndoEntry {
+            active_before: snapshot.1,
+            kind: UndoKind::Layers(snapshot.0),
+        });
+    }
+
+    /// Apply a pre-validated write set to one layer as a single undoable
+    /// mutation. `None` removes a block. Duplicate positions: last wins.
+    fn apply_writes(&mut self, layer_idx: usize, writes: Vec<(Pos, Option<String>)>) -> Stats {
+        let layer_name = self.layers[layer_idx].name.clone();
+        let mut deduped: HashMap<Pos, Option<String>> = HashMap::new();
+        for (pos, block) in writes {
+            deduped.insert(pos, block);
+        }
+        let mut stats = Stats::default();
+        let mut before: Vec<(String, Pos, Option<String>)> = Vec::new();
+        for (pos, after) in &deduped {
+            let prior = self.layers[layer_idx].blocks.get(pos).cloned();
+            match (&prior, after) {
+                (None, Some(_)) => stats.added += 1,
+                (Some(_), Some(_)) => stats.replaced += 1,
+                (Some(_), None) => stats.removed += 1,
+                (None, None) => {}
+            }
+            if prior != *after {
+                before.push((layer_name.clone(), *pos, prior));
+            }
+        }
+        if !before.is_empty() {
+            let active_before = self.active.clone();
+            self.push_undo(UndoEntry {
+                active_before,
+                kind: UndoKind::Blocks(before),
+            });
+        }
+        for (pos, after) in deduped {
+            match after {
+                Some(block) => {
+                    self.layers[layer_idx].blocks.insert(pos, block);
+                }
+                None => {
+                    self.layers[layer_idx].blocks.remove(&pos);
+                }
+            }
+        }
+        stats
+    }
+
+    fn layer_bounds(&self, layer_idx: usize) -> Option<[i32; 6]> {
+        occupied_bounds(&self.layers[layer_idx].blocks)
+    }
+
+    fn summary(&self, tool: &str, stats: Stats, layer_idx: usize) -> Value {
+        json!({
+            "tool": tool,
+            "blocks_added": stats.added,
+            "blocks_replaced": stats.replaced,
+            "blocks_removed": stats.removed,
+            "bounds": self.layer_bounds(layer_idx),
+        })
+    }
+
+    fn summary_active(&self, tool: &str, stats: Stats) -> Value {
+        let idx = self.active_idx();
+        self.summary(tool, stats, idx)
+    }
+
+    // -- query tools --------------------------------------------------------
+
+    /// `bounds()` — occupied extent of the composite, or null if empty.
+    pub fn bounds_tool(&self) -> Value {
+        let composite = self.composite();
+        json!({
+            "tool": "bounds",
+            "bounds": occupied_bounds(&composite),
+            "blocks": composite.len(),
+        })
+    }
+
+    /// `count(block_id)` — composite count of one block id.
+    pub fn count(&self, block: &str) -> Result<Value> {
+        let canonical = normalize_block(block).map_err(HarnessError)?;
+        let n = self
+            .composite()
+            .values()
+            .filter(|b| *b == &canonical)
+            .count();
+        Ok(json!({
+            "tool": "count",
+            "block": display_block(&canonical),
+            "count": n,
+        }))
+    }
+
+    /// `inspect(region)` — counts, samples and occupied bounds of the
+    /// composite within `region` (whole world when omitted).
+    pub fn inspect(&self, region: Option<(Pos, Pos)>) -> Result<Value> {
+        let (min, max) = match region {
+            Some((a, b)) => {
+                let (min, max, _) = self.check_region(a, b, None)?;
+                (min, max)
+            }
+            None => (self.bounds_min, self.bounds_max),
+        };
+        let composite = self.composite();
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut inside: Vec<(&Pos, &String)> = Vec::new();
+        for (pos, block) in &composite {
+            if in_region(*pos, min, max) {
+                *counts.entry(display_block(block).to_string()).or_default() += 1;
+                inside.push((pos, block));
+            }
+        }
+        inside.sort_by_key(|(p, _)| **p);
+        let samples: Vec<Value> = inside
+            .iter()
+            .take(16)
+            .map(|(p, b)| json!({"pos": p, "block": display_block(b)}))
+            .collect();
+        let occupied: Option<HashMap<Pos, String>> = if inside.is_empty() {
+            None
+        } else {
+            Some(inside.iter().map(|(p, b)| (**p, (*b).clone())).collect())
+        };
+        Ok(json!({
+            "tool": "inspect",
+            "region": [min, max],
+            "total_blocks": inside.len(),
+            "counts": counts,
+            "occupied_bounds": occupied.and_then(|m| occupied_bounds(&m)),
+            "samples": samples,
+            "samples_truncated": inside.len() > 16,
+        }))
+    }
+
+    /// `find(block_id, region)` — up to 256 matching composite positions
+    /// (sorted) plus the total count.
+    pub fn find(&self, block: &str, region: Option<(Pos, Pos)>) -> Result<Value> {
+        let canonical = normalize_block(block).map_err(HarnessError)?;
+        let (min, max) = match region {
+            Some((a, b)) => {
+                let (min, max, _) = self.check_region(a, b, None)?;
+                (min, max)
+            }
+            None => (self.bounds_min, self.bounds_max),
+        };
+        let composite = self.composite();
+        let mut hits: Vec<Pos> = composite
+            .iter()
+            .filter(|(p, b)| **b == canonical && in_region(**p, min, max))
+            .map(|(p, _)| *p)
+            .collect();
+        hits.sort();
+        let total = hits.len();
+        Ok(json!({
+            "tool": "find",
+            "block": display_block(&canonical),
+            "total": total,
+            "truncated": total > 256,
+            "positions": hits.into_iter().take(256).collect::<Vec<_>>(),
+        }))
+    }
+
+    // -- layer tools --------------------------------------------------------
+
+    /// `layer_list()` — stack order, enabled flags, per-layer counts.
+    pub fn layer_list(&self) -> Value {
+        json!({
+            "tool": "layer_list",
+            "active_layer": self.active,
+            "layers": self.layers.iter().map(|l| json!({
+                "name": l.name,
+                "enabled": l.enabled,
+                "blocks": l.blocks.len(),
+            })).collect::<Vec<_>>(),
+        })
+    }
+
+    /// `layer_create(name)` — new empty enabled layer on top of the stack.
+    pub fn layer_create(&mut self, name: &str) -> Result<Value> {
+        Self::check_layer_name(name)?;
+        if name == "default" {
+            return err("layer 'default' already exists");
+        }
+        if self.layers.iter().any(|l| l.name == name) {
+            return err(format!("layer '{name}' already exists"));
+        }
+        if self.layers.len() - 1 >= MAX_LAYERS {
+            return err(format!("layer cap reached ({MAX_LAYERS} layers besides 'default')"));
+        }
+        let snapshot = self.layer_snapshot();
+        self.layers.push(Layer {
+            name: name.to_string(),
+            enabled: true,
+            blocks: HashMap::new(),
+        });
+        self.push_layers_undo(snapshot);
+        Ok(json!({
+            "tool": "layer_create",
+            "layer": name,
+            "enabled": true,
+            "layers": self.layers.len() - 1,
+        }))
+    }
+
+    /// `layer_delete(name)` — remove a layer and its blocks.
+    pub fn layer_delete(&mut self, name: &str) -> Result<Value> {
+        Self::check_layer_name(name)?;
+        if name == "default" {
+            return err("layer 'default' cannot be deleted");
+        }
+        let idx = self.layer_idx(name)?;
+        let snapshot = self.layer_snapshot();
+        let removed = self.layers.remove(idx);
+        if self.active == name {
+            self.active = "default".to_string();
+        }
+        self.push_layers_undo(snapshot);
+        Ok(json!({
+            "tool": "layer_delete",
+            "layer": name,
+            "blocks_removed": removed.blocks.len(),
+        }))
+    }
+
+    /// `layer_set_enabled(name, enabled)` — toggle composite visibility.
+    pub fn layer_set_enabled(&mut self, name: &str, enabled: bool) -> Result<Value> {
+        let idx = self.layer_idx(name)?;
+        if name == "default" && !enabled {
+            return err("layer 'default' is always enabled");
+        }
+        if self.layers[idx].enabled == enabled {
+            return Ok(json!({
+                "tool": "layer_set_enabled",
+                "layer": name,
+                "enabled": enabled,
+            }));
+        }
+        let snapshot = self.layer_snapshot();
+        self.layers[idx].enabled = enabled;
+        self.push_layers_undo(snapshot);
+        Ok(json!({
+            "tool": "layer_set_enabled",
+            "layer": name,
+            "enabled": enabled,
+        }))
+    }
+
+    /// `layer_select(name)` — set the active (writing) layer.
+    pub fn layer_select(&mut self, name: &str) -> Result<Value> {
+        let _ = self.layer_idx(name)?;
+        if self.active != name {
+            let snapshot = self.layer_snapshot();
+            self.active = name.to_string();
+            self.push_layers_undo(snapshot);
+        }
+        Ok(json!({
+            "tool": "layer_select",
+            "active_layer": name,
+        }))
+    }
+
+    /// `clear_layer(name)` — empty a layer, keeping name/flag/position.
+    pub fn clear_layer(&mut self, name: &str) -> Result<Value> {
+        let idx = self.layer_idx(name)?;
+        let removed = self.layers[idx].blocks.len();
+        if removed > 0 {
+            let snapshot = self.layer_snapshot();
+            self.layers[idx].blocks.clear();
+            self.push_layers_undo(snapshot);
+        }
+        Ok(json!({
+            "tool": "clear_layer",
+            "layer": name,
+            "blocks_removed": removed,
+        }))
+    }
+
+    /// `copy_layer(name, new_name)` — snapshot a layer's blocks into a new
+    /// layer on top of the stack (same enabled flag as the source).
+    pub fn copy_layer(&mut self, name: &str, new_name: &str) -> Result<Value> {
+        Self::check_layer_name(new_name)?;
+        if new_name == "default" {
+            return err("layer 'default' already exists");
+        }
+        let src = self.layer_idx(name)?;
+        if self.layers.iter().any(|l| l.name == new_name) {
+            return err(format!("layer '{new_name}' already exists"));
+        }
+        if self.layers.len() - 1 >= MAX_LAYERS {
+            return err(format!("layer cap reached ({MAX_LAYERS} layers besides 'default')"));
+        }
+        let snapshot = self.layer_snapshot();
+        let copy = Layer {
+            name: new_name.to_string(),
+            enabled: self.layers[src].enabled,
+            blocks: self.layers[src].blocks.clone(),
+        };
+        let n = copy.blocks.len();
+        self.layers.push(copy);
+        self.push_layers_undo(snapshot);
+        Ok(json!({
+            "tool": "copy_layer",
+            "layer": new_name,
+            "source": name,
+            "blocks": n,
+        }))
+    }
+
+    // -- placement primitives ----------------------------------------------
+
+    /// `place(block, pos)` — place a single block in the active layer.
+    pub fn place(&mut self, block: &str, pos: Pos) -> Result<Value> {
+        let canonical = normalize_block(block).map_err(HarnessError)?;
+        self.check_pos(pos, "pos")?;
+        let idx = self.writable_active_idx()?;
+        let stats = self.apply_writes(idx, vec![(pos, Some(canonical))]);
+        Ok(self.summary_active("place", stats))
+    }
+
+    /// `fill(block, from, to)` — solid box, volume ≤ `MAX_FILL`.
+    pub fn fill(&mut self, block: &str, from: Pos, to: Pos) -> Result<Value> {
+        let canonical = normalize_block(block).map_err(HarnessError)?;
+        let (min, max, _) = self.check_region(from, to, Some(MAX_FILL))?;
+        let idx = self.writable_active_idx()?;
+        let writes = region_positions(min, max)
+            .into_iter()
+            .map(|p| (p, Some(canonical.clone())))
+            .collect();
+        let stats = self.apply_writes(idx, writes);
+        Ok(self.summary_active("fill", stats))
+    }
+
+    /// `replace(block, from, to, only_matching, target)` — overwrite a
+    /// region, optionally only cells whose current id equals `target`
+    /// (required when `only_matching` is set).
+    pub fn replace(
+        &mut self,
+        block: &str,
+        from: Pos,
+        to: Pos,
+        only_matching: bool,
+        target: Option<&str>,
+    ) -> Result<Value> {
+        let canonical = normalize_block(block).map_err(HarnessError)?;
+        let target_canonical = if only_matching {
+            let t = target.ok_or_else(|| {
+                HarnessError("target is required when only_matching is true".to_string())
+            })?;
+            Some(normalize_block(t).map_err(HarnessError)?)
+        } else {
+            None
+        };
+        let (min, max, _) = self.check_region(from, to, None)?;
+        let idx = self.writable_active_idx()?;
+        let writes: Vec<(Pos, Option<String>)> = match &target_canonical {
+            Some(target) => self.layers[idx]
+                .blocks
+                .iter()
+                .filter(|(p, b)| in_region(**p, min, max) && **b == *target)
+                .map(|(p, _)| (*p, Some(canonical.clone())))
+                .collect(),
+            None => region_positions(min, max)
+                .into_iter()
+                .map(|p| (p, Some(canonical.clone())))
+                .collect(),
+        };
+        let stats = self.apply_writes(idx, writes);
+        Ok(self.summary_active("replace", stats))
+    }
+
+    /// `fill_weighted(palette, from, to, seed)` — deterministic weighted
+    /// mix. The block at each coordinate derives from `hash(seed, x, y, z)`
+    /// (see [`cell_hash`]), so the result is independent of call order and
+    /// region splitting.
+    pub fn fill_weighted(
+        &mut self,
+        palette: &BTreeMap<String, i64>,
+        from: Pos,
+        to: Pos,
+        seed: Option<i64>,
+    ) -> Result<Value> {
+        let entries = validate_palette(palette)?;
+        let (min, max, _) = self.check_region(from, to, Some(MAX_FILL))?;
+        let idx = self.writable_active_idx()?;
+        let seed = seed.unwrap_or(0);
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut writes = Vec::new();
+        for pos in region_positions(min, max) {
+            let block = choose_weighted(&entries, seed, pos);
+            *counts.entry(display_block(&block).to_string()).or_default() += 1;
+            writes.push((pos, Some(block)));
+        }
+        let stats = self.apply_writes(idx, writes);
+        let mut out = self.summary_active("fill_weighted", stats);
+        out["counts"] = json!(counts);
+        Ok(out)
+    }
+
+    /// `replace_weighted(palette, from, to, target, seed)` — texture pass:
+    /// replace only cells matching `target` (active layer) with a weighted
+    /// mix. Zero matches is a zero-count summary, not an error.
+    pub fn replace_weighted(
+        &mut self,
+        palette: &BTreeMap<String, i64>,
+        from: Pos,
+        to: Pos,
+        target: &str,
+        seed: Option<i64>,
+    ) -> Result<Value> {
+        let entries = validate_palette(palette)?;
+        let target = normalize_block(target).map_err(HarnessError)?;
+        let (min, max, _) = self.check_region(from, to, None)?;
+        let idx = self.writable_active_idx()?;
+        let seed = seed.unwrap_or(0);
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut writes = Vec::new();
+        let cells: Vec<Pos> = self.layers[idx]
+            .blocks
+            .iter()
+            .filter(|(p, b)| in_region(**p, min, max) && **b == target)
+            .map(|(p, _)| *p)
+            .collect();
+        for pos in cells {
+            let block = choose_weighted(&entries, seed, pos);
+            *counts.entry(display_block(&block).to_string()).or_default() += 1;
+            writes.push((pos, Some(block)));
+        }
+        let stats = self.apply_writes(idx, writes);
+        let mut out = self.summary_active("replace_weighted", stats);
+        out["counts"] = json!(counts);
+        out["matched_before"] = json!(out["counts"].as_object().map(|m| {
+            m.values()
+                .filter_map(|v| v.as_u64())
+                .sum::<u64>()
+        }));
+        Ok(out)
+    }
+
+    // -- structural primitives ---------------------------------------------
+
+    /// `shell(block, thickness, from, to)` — hollow box (walls, floor and
+    /// ceiling), `thickness` blocks deep. Volume ≤ `MAX_FILL`.
+    pub fn shell(&mut self, block: &str, thickness: i32, from: Pos, to: Pos) -> Result<Value> {
+        self.shape("shell", block, thickness, from, to)
+    }
+
+    /// `hollow_shell(block, thickness, from, to)` — walls only.
+    pub fn hollow_shell(&mut self, block: &str, thickness: i32, from: Pos, to: Pos) -> Result<Value> {
+        self.shape("hollow_shell", block, thickness, from, to)
+    }
+
+    /// `outline(block, from, to)` — only the 12 edges of the box.
+    pub fn outline(&mut self, block: &str, from: Pos, to: Pos) -> Result<Value> {
+        let canonical = normalize_block(block).map_err(HarnessError)?;
+        let (min, max, _) = self.check_region(from, to, Some(MAX_FILL))?;
+        let idx = self.writable_active_idx()?;
+        let writes: Vec<(Pos, Option<String>)> = region_positions(min, max)
+            .into_iter()
+            .filter(|p| {
+                let on_boundary = (0..3)
+                    .map(|a| p[a] == min[a] || p[a] == max[a])
+                    .filter(|&b| b)
+                    .count();
+                on_boundary >= 2
+            })
+            .map(|p| (p, Some(canonical.clone())))
+            .collect();
+        let stats = self.apply_writes(idx, writes);
+        Ok(self.summary_active("outline", stats))
+    }
+
+    fn shape(
+        &mut self,
+        tool: &str,
+        block: &str,
+        thickness: i32,
+        from: Pos,
+        to: Pos,
+    ) -> Result<Value> {
+        let canonical = normalize_block(block).map_err(HarnessError)?;
+        if thickness < 1 {
+            return err(format!("thickness must be at least 1, got {thickness}"));
+        }
+        let t = thickness;
+        let (min, max, _) = self.check_region(from, to, Some(MAX_FILL))?;
+        let idx = self.writable_active_idx()?;
+        let writes: Vec<(Pos, Option<String>)> = region_positions(min, max)
+            .into_iter()
+            .filter(|p| {
+                let in_wall_band = p[0] - min[0] < t
+                    || max[0] - p[0] < t
+                    || p[2] - min[2] < t
+                    || max[2] - p[2] < t;
+                if tool == "shell" {
+                    in_wall_band || p[1] - min[1] < t || max[1] - p[1] < t
+                } else {
+                    // hollow_shell: walls only, every height
+                    in_wall_band
+                }
+            })
+            .map(|p| (p, Some(canonical.clone())))
+            .collect();
+        let stats = self.apply_writes(idx, writes);
+        Ok(self.summary_active(tool, stats))
+    }
+
+    /// `line(block, from, to)` — straight 3D line (DDA with rounding;
+    /// axis-aligned lines are exact 1D runs).
+    pub fn line(&mut self, block: &str, from: Pos, to: Pos) -> Result<Value> {
+        let canonical = normalize_block(block).map_err(HarnessError)?;
+        self.check_pos(from, "from_pos")?;
+        self.check_pos(to, "to_pos")?;
+        let steps = (0..3).map(|a| (to[a] - from[a]).abs()).max().unwrap_or(0);
+        if steps as i64 + 1 > MAX_FILL {
+            return err(format!(
+                "line length {} exceeds MAX_FILL ({MAX_FILL}); split the call",
+                steps + 1
+            ));
+        }
+        let idx = self.writable_active_idx()?;
+        let mut writes = Vec::new();
+        for i in 0..=steps {
+            let pos = if steps == 0 {
+                from
+            } else {
+                [
+                    (from[0] as f64 + (to[0] - from[0]) as f64 * i as f64 / steps as f64).round()
+                        as i32,
+                    (from[1] as f64 + (to[1] - from[1]) as f64 * i as f64 / steps as f64).round()
+                        as i32,
+                    (from[2] as f64 + (to[2] - from[2]) as f64 * i as f64 / steps as f64).round()
+                        as i32,
+                ]
+            };
+            writes.push((pos, Some(canonical.clone())));
+        }
+        let stats = self.apply_writes(idx, writes);
+        Ok(self.summary_active("line", stats))
+    }
+
+    /// `slope(block, from, to, direction)` — wedge/ramp. For `direction`
+    /// `"x"`/`"z"` the top height interpolates (floored) between `from.y`
+    /// at the `from` end of the progression axis and `to.y` at the `to`
+    /// end; each column fills from the region's base `y` up to that top.
+    /// For `"y"` the progression axis falls back to `x` (then `z`), which
+    /// still yields a linearly rising wedge. Volume ≤ `MAX_FILL`.
+    pub fn slope(&mut self, block: &str, from: Pos, to: Pos, direction: Axis) -> Result<Value> {
+        let canonical = normalize_block(block).map_err(HarnessError)?;
+        let (min, max, _) = self.check_region(from, to, Some(MAX_FILL))?;
+        let idx = self.writable_active_idx()?;
+        let prog = match direction {
+            Axis::X | Axis::Z => direction.index(),
+            Axis::Y => {
+                if min[0] != max[0] {
+                    0
+                } else {
+                    2
+                }
+            }
+        };
+        let (d0, d1) = (from[prog] as i64, to[prog] as i64);
+        let (y0, y1) = (from[1] as i64, to[1] as i64);
+        let base_y = min[1];
+        let mut writes = Vec::new();
+        for pos in region_positions(min, max) {
+            let top = if d1 == d0 {
+                y0
+            } else {
+                let num = (pos[prog] as i64 - d0) * (y1 - y0);
+                floor_div(num, d1 - d0) + y0
+            };
+            let top = top.clamp(base_y as i64, max[1] as i64) as i32;
+            if pos[1] <= top {
+                writes.push((pos, Some(canonical.clone())));
+            }
+        }
+        let stats = self.apply_writes(idx, writes);
+        Ok(self.summary_active("slope", stats))
+    }
+
+    /// `copy(source_region, dest_pos)` — duplicate the active layer's
+    /// blocks in `source_region` so the region's min corner lands at
+    /// `dest_pos`.
+    pub fn copy(&mut self, source: (Pos, Pos), dest: Pos) -> Result<Value> {
+        let cells = self.capture_region(source, dest)?;
+        let idx = self.writable_active_idx()?;
+        let writes = cells
+            .into_iter()
+            .map(|(pos, block)| (pos, Some(block)))
+            .collect();
+        let stats = self.apply_writes(idx, writes);
+        Ok(self.summary_active("copy", stats))
+    }
+
+    /// `move(source_region, dest_pos)` — copy then clear, atomically and
+    /// as a single undoable mutation. Overlapping destinations keep the
+    /// copied block (the snapshot is taken before anything is cleared).
+    pub fn move_region(&mut self, source: (Pos, Pos), dest: Pos) -> Result<Value> {
+        let (min, max, _) = self.check_region(source.0, source.1, None)?;
+        self.check_pos(dest, "dest_pos")?;
+        let idx = self.writable_active_idx()?;
+        let offset = [dest[0] - min[0], dest[1] - min[1], dest[2] - min[2]];
+        let captured: Vec<(Pos, String)> = self.layers[idx]
+            .blocks
+            .iter()
+            .filter(|(p, _)| in_region(**p, min, max))
+            .map(|(p, b)| (*p, b.clone()))
+            .collect();
+        for (pos, _) in &captured {
+            let d = [pos[0] + offset[0], pos[1] + offset[1], pos[2] + offset[2]];
+            self.check_in_world(d)?;
+        }
+        let mut writes: Vec<(Pos, Option<String>)> =
+            captured.iter().map(|(p, _)| (*p, None)).collect();
+        for (pos, block) in captured {
+            writes.push((
+                [pos[0] + offset[0], pos[1] + offset[1], pos[2] + offset[2]],
+                Some(block),
+            ));
+        }
+        let stats = self.apply_writes(idx, writes);
+        Ok(self.summary_active("move", stats))
+    }
+
+    /// Capture the active layer's blocks in `source`, translated so the
+    /// source min corner lands at `dest` (all destinations validated).
+    fn capture_region(&self, source: (Pos, Pos), dest: Pos) -> Result<Vec<(Pos, String)>> {
+        let (min, max, _) = self.check_region(source.0, source.1, None)?;
+        self.check_pos(dest, "dest_pos")?;
+        let idx = self.writable_active_idx()?;
+        let offset = [dest[0] - min[0], dest[1] - min[1], dest[2] - min[2]];
+        let mut out = Vec::new();
+        for (pos, block) in &self.layers[idx].blocks {
+            if in_region(*pos, min, max) {
+                let d = [pos[0] + offset[0], pos[1] + offset[1], pos[2] + offset[2]];
+                self.check_in_world(d)?;
+                out.push((d, block.clone()));
+            }
+        }
+        Ok(out)
+    }
+
+    /// `mirror(axis, plane_pos)` — reflect the active layer across the
+    /// axis-aligned plane at `plane_pos` (originals are kept). Any mirrored
+    /// block landing outside the world rejects the whole call.
+    pub fn mirror(&mut self, axis: Axis, plane_pos: i32) -> Result<Value> {
+        if !(COORD_MIN..=COORD_MAX).contains(&plane_pos) {
+            return err(format!(
+                "plane_pos {plane_pos} is outside the valid range [{COORD_MIN}, {COORD_MAX}]"
+            ));
+        }
+        let idx = self.writable_active_idx()?;
+        let a = axis.index();
+        let mut writes = Vec::new();
+        for (pos, block) in &self.layers[idx].blocks {
+            let mut d = *pos;
+            d[a] = 2 * plane_pos - pos[a];
+            self.check_in_world(d).map_err(|_| {
+                HarnessError(format!(
+                    "mirroring block at {} across plane {plane_pos} would leave world bounds at {}",
+                    fmt_pos(*pos),
+                    fmt_pos(d)
+                ))
+            })?;
+            writes.push((d, Some(block.clone())));
+        }
+        let stats = self.apply_writes(idx, writes);
+        Ok(self.summary_active("mirror", stats))
+    }
+
+    /// `rotate(degrees, axis, pivot)` — rotate the whole active layer
+    /// around `axis` through `pivot` (right-hand rule). Original positions
+    /// are vacated unless a rotated block lands there.
+    pub fn rotate(&mut self, degrees: i32, axis: Axis, pivot: Pos) -> Result<Value> {
+        if !matches!(degrees, 90 | 180 | 270) {
+            return err(format!("degrees must be one of 90, 180, 270; got {degrees}"));
+        }
+        self.check_coord_range(pivot, "pivot")?;
+        let idx = self.writable_active_idx()?;
+        let originals: Vec<(Pos, String)> = self.layers[idx]
+            .blocks
+            .iter()
+            .map(|(p, b)| (*p, b.clone()))
+            .collect();
+        let mut writes: Vec<(Pos, Option<String>)> =
+            originals.iter().map(|(p, _)| (*p, None)).collect();
+        for (pos, block) in &originals {
+            let rel = [
+                pos[0] as i64 - pivot[0] as i64,
+                pos[1] as i64 - pivot[1] as i64,
+                pos[2] as i64 - pivot[2] as i64,
+            ];
+            let r = rotate_point(rel, axis, degrees);
+            let d = [
+                (pivot[0] as i64 + r[0]) as i32,
+                (pivot[1] as i64 + r[1]) as i32,
+                (pivot[2] as i64 + r[2]) as i32,
+            ];
+            self.check_in_world(d).map_err(|_| {
+                HarnessError(format!(
+                    "rotating block at {} would leave world bounds at {}",
+                    fmt_pos(*pos),
+                    fmt_pos(d)
+                ))
+            })?;
+            writes.push((d, Some(block.clone())));
+        }
+        let stats = self.apply_writes(idx, writes);
+        Ok(self.summary_active("rotate", stats))
+    }
+
+    /// `clear(from, to)` — remove every block of the active layer in a
+    /// region.
+    pub fn clear(&mut self, from: Pos, to: Pos) -> Result<Value> {
+        let (min, max, _) = self.check_region(from, to, None)?;
+        let idx = self.writable_active_idx()?;
+        let writes: Vec<(Pos, Option<String>)> = self.layers[idx]
+            .blocks
+            .keys()
+            .filter(|p| in_region(**p, min, max))
+            .map(|p| (*p, None))
+            .collect();
+        let stats = self.apply_writes(idx, writes);
+        Ok(self.summary_active("clear", stats))
+    }
+
+    /// `paste(schematic_ref, dest_pos, mirror, rotate, region)` — insert a
+    /// `.litematic` sub-schematic into the active layer. `schematic_ref`
+    /// resolves against the schematics directory unless it names an
+    /// existing path. Transforms apply within the schematic's local box
+    /// first; then its min corner lands at `dest_pos`.
+    pub fn paste(
+        &mut self,
+        schematic_ref: &str,
+        dest: Pos,
+        mirror: Option<Axis>,
+        rotate_degrees: i32,
+        region: Option<RegionSelector>,
+    ) -> Result<Value> {
+        if !matches!(rotate_degrees, 0 | 90 | 180 | 270) {
+            return err(format!("rotate must be one of 0, 90, 180, 270; got {rotate_degrees}"));
+        }
+        self.check_pos(dest, "dest_pos")?;
+        let idx = self.writable_active_idx()?;
+        if schematic_ref.trim().is_empty() {
+            return err("schematic_ref must not be empty");
+        }
+        let path = self.resolve_schematic(schematic_ref);
+        let selector = region.unwrap_or(RegionSelector::All);
+        let blocks = read_blocks(&path, &selector).map_err(HarnessError)?;
+        let blocks = transform_blocks(blocks, mirror, rotate_degrees);
+        let mut writes = Vec::with_capacity(blocks.len());
+        for (local, block) in blocks {
+            let d = [dest[0] + local[0], dest[1] + local[1], dest[2] + local[2]];
+            self.check_in_world(d).map_err(|_| {
+                HarnessError(format!(
+                    "pasting {} from {schematic_ref} would place a block outside world bounds at {}",
+                    display_block(&block),
+                    fmt_pos(d)
+                ))
+            })?;
+            writes.push((d, Some(block)));
+        }
+        let stats = self.apply_writes(idx, writes);
+        Ok(self.summary_active("paste", stats))
+    }
+
+    fn resolve_schematic(&self, schematic_ref: &str) -> PathBuf {
+        let direct = PathBuf::from(schematic_ref);
+        if direct.exists() {
+            return direct;
+        }
+        let in_dir = self.schematics_dir.join(schematic_ref);
+        if in_dir.exists() {
+            return in_dir;
+        }
+        // Neither exists: prefer the schematics-dir candidate when the ref
+        // is a bare file name, else the literal path (read error reports it).
+        if Path::new(schematic_ref).components().count() == 1 {
+            in_dir
+        } else {
+            direct
+        }
+    }
+
+    // -- utility ------------------------------------------------------------
+
+    /// `validate()` — bounds/id checks per layer plus floating-block
+    /// heuristics (6-face neighbours) per layer and for the composite.
+    /// Remaining `barrier` blocks produce a warning, not an error.
+    pub fn validate(&self) -> Value {
+        let mut errors: Vec<String> = Vec::new();
+        let mut total_errors: usize = 0;
+        let add = |errors: &mut Vec<String>, total: &mut usize, msg: String| {
+            *total += 1;
+            if errors.len() < 32 {
+                errors.push(msg);
+            }
+        };
+
+        for layer in &self.layers {
+            let mut positions: Vec<Pos> = layer.blocks.keys().copied().collect();
+            positions.sort();
+            for pos in &positions {
+                let block = &layer.blocks[pos];
+                if !self.in_world(*pos) {
+                    add(
+                        &mut errors,
+                        &mut total_errors,
+                        format!(
+                            "layer '{}': block {} at {} is outside world bounds",
+                            layer.name,
+                            display_block(block),
+                            fmt_pos(*pos)
+                        ),
+                    );
+                }
+                if !is_valid_block(block) {
+                    add(
+                        &mut errors,
+                        &mut total_errors,
+                        format!(
+                            "layer '{}': invalid block id '{}' at {}",
+                            layer.name,
+                            block,
+                            fmt_pos(*pos)
+                        ),
+                    );
+                }
+                if !has_face_neighbor(&layer.blocks, *pos) {
+                    add(
+                        &mut errors,
+                        &mut total_errors,
+                        format!(
+                            "layer '{}': floating {} at {} has no face-adjacent neighbour",
+                            layer.name,
+                            display_block(block),
+                            fmt_pos(*pos)
+                        ),
+                    );
+                }
+            }
+        }
+
+        let composite = self.composite();
+        let mut positions: Vec<Pos> = composite.keys().copied().collect();
+        positions.sort();
+        let mut barriers = 0usize;
+        for pos in &positions {
+            let block = &composite[pos];
+            if block == "minecraft:barrier" {
+                barriers += 1;
+            }
+            if !has_face_neighbor(&composite, *pos) {
+                add(
+                    &mut errors,
+                    &mut total_errors,
+                    format!(
+                        "composite: floating {} at {} has no face-adjacent neighbour",
+                        display_block(block),
+                        fmt_pos(*pos)
+                    ),
+                );
+            }
+        }
+
+        let mut warnings: Vec<String> = Vec::new();
+        if barriers > 0 {
+            warnings.push(format!(
+                "{barriers} barrier block(s) remain; a filler shape was probably never resolved with replace_weighted"
+            ));
+        }
+
+        json!({
+            "tool": "validate",
+            "ok": total_errors == 0,
+            "errors": errors,
+            "error_count": total_errors,
+            "warnings": warnings,
+        })
+    }
+
+    /// `export_litematic(path)` — serialise the composite to a `.litematic`
+    /// file. Sets [`exported_path`](World::exported_path) on success.
+    pub fn export_litematic(&mut self, path: &str) -> Result<Value> {
+        if path.trim().is_empty() {
+            return err("path must not be empty");
+        }
+        let composite = self.composite();
+        if composite.is_empty() {
+            return err("cannot export an empty world; place some blocks first");
+        }
+        let occ = occupied_bounds(&composite).expect("non-empty composite has bounds");
+        let min = [occ[0], occ[1], occ[2]];
+        let size = [occ[3] - occ[0] + 1, occ[4] - occ[1] + 1, occ[5] - occ[2] + 1];
+        let layout = SnapshotLayout::new(min, size, composite);
+        let name = Path::new(path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("build")
+            .to_string();
+        write_litematic(Path::new(path), &name, &layout).map_err(HarnessError)?;
+        self.exported_path = Some(PathBuf::from(path));
+        Ok(json!({
+            "tool": "export_litematic",
+            "path": path,
+            "blocks": self.composite().len(),
+            "bounds": occ,
+        }))
+    }
+
+    /// `undo()` — revert the most recent mutating tool call.
+    pub fn undo(&mut self) -> Result<Value> {
+        let Some(entry) = self.undo.pop_back() else {
+            return err("nothing to undo: history is empty");
+        };
+        let mut restored = 0usize;
+        match entry.kind {
+            UndoKind::Blocks(changes) => {
+                for (layer_name, pos, before) in changes {
+                    if let Some(layer) = self.layers.iter_mut().find(|l| l.name == layer_name) {
+                        match before {
+                            Some(block) => {
+                                layer.blocks.insert(pos, block);
+                            }
+                            None => {
+                                layer.blocks.remove(&pos);
+                            }
+                        }
+                        restored += 1;
+                    }
+                }
+            }
+            UndoKind::Layers(layers) => {
+                restored = layers.iter().map(|l| l.blocks.len()).sum();
+                self.layers = layers;
+            }
+        }
+        if self.layers.iter().any(|l| l.name == entry.active_before) {
+            self.active = entry.active_before;
+        } else {
+            self.active = "default".to_string();
+        }
+        Ok(json!({
+            "tool": "undo",
+            "blocks_restored": restored,
+            "active_layer": self.active,
+        }))
+    }
+
+    /// Number of undo entries currently retained (diagnostics/tests).
+    pub fn undo_depth(&self) -> usize {
+        self.undo.len()
+    }
+}
+
+fn fmt_pos(pos: Pos) -> String {
+    format!("({}, {}, {})", pos[0], pos[1], pos[2])
+}
+
+fn in_region(pos: Pos, min: Pos, max: Pos) -> bool {
+    (0..3).all(|a| pos[a] >= min[a] && pos[a] <= max[a])
+}
+
+fn region_positions(min: Pos, max: Pos) -> Vec<Pos> {
+    let mut out = Vec::new();
+    for y in min[1]..=max[1] {
+        for z in min[2]..=max[2] {
+            for x in min[0]..=max[0] {
+                out.push([x, y, z]);
+            }
+        }
+    }
+    out
+}
+
+fn occupied_bounds(blocks: &HashMap<Pos, String>) -> Option<[i32; 6]> {
+    let mut iter = blocks.keys();
+    let first = iter.next()?;
+    let mut min = *first;
+    let mut max = *first;
+    for p in iter {
+        for a in 0..3 {
+            min[a] = min[a].min(p[a]);
+            max[a] = max[a].max(p[a]);
+        }
+    }
+    Some([min[0], min[1], min[2], max[0], max[1], max[2]])
+}
+
+fn has_face_neighbor(blocks: &HashMap<Pos, String>, pos: Pos) -> bool {
+    const DIRS: [Pos; 6] = [
+        [1, 0, 0],
+        [-1, 0, 0],
+        [0, 1, 0],
+        [0, -1, 0],
+        [0, 0, 1],
+        [0, 0, -1],
+    ];
+    DIRS.iter().any(|d| {
+        blocks.contains_key(&[pos[0] + d[0], pos[1] + d[1], pos[2] + d[2]])
+    })
+}
+
+/// Validate a weighted palette: 1..=8 entries, weights in `[0,100]`, at
+/// least one positive. Returns `(canonical_id, weight)` pairs sorted by id
+/// (the selection order, so results are deterministic).
+fn validate_palette(palette: &BTreeMap<String, i64>) -> Result<Vec<(String, i64)>> {
+    if palette.is_empty() {
+        return err("palette must contain at least one block");
+    }
+    if palette.len() > 8 {
+        return err(format!(
+            "palette has {} entries; at most 8 are allowed",
+            palette.len()
+        ));
+    }
+    let mut by_canonical: BTreeMap<String, i64> = BTreeMap::new();
+    for (id, weight) in palette {
+        if !(0..=100).contains(weight) {
+            return err(format!("palette weight for '{id}' is {weight}; expected 0..=100"));
+        }
+        let canonical = normalize_block(id).map_err(HarnessError)?;
+        if by_canonical.insert(canonical.clone(), *weight).is_some() {
+            return err(format!("palette contains duplicate block '{id}'"));
+        }
+    }
+    if by_canonical.values().all(|w| *w == 0) {
+        return err("palette weights must include at least one positive weight");
+    }
+    Ok(by_canonical.into_iter().collect())
+}
+
+/// Deterministic per-coordinate hash for weighted fills: a SplitMix64-style
+/// mix of `(seed, x, y, z)`. Same seed + palette + coordinate always yields
+/// the same block, independent of call order or region splitting.
+pub fn cell_hash(seed: i64, pos: Pos) -> u64 {
+    fn splitmix(mut v: u64) -> u64 {
+        v = (v ^ (v >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        v = (v ^ (v >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        v ^ (v >> 31)
+    }
+    let mut h = (seed as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
+    for c in pos {
+        let v = (c as i64 as u64)
+            .wrapping_add(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(h.rotate_left(27));
+        h = splitmix(v);
+    }
+    h
+}
+
+fn choose_weighted(entries: &[(String, i64)], seed: i64, pos: Pos) -> String {
+    let total: u64 = entries.iter().map(|(_, w)| *w as u64).sum();
+    let mut r = cell_hash(seed, pos) % total;
+    for (id, w) in entries {
+        let w = *w as u64;
+        if w == 0 {
+            continue;
+        }
+        if r < w {
+            return id.clone();
+        }
+        r -= w;
+    }
+    entries
+        .iter()
+        .rev()
+        .find(|(_, w)| *w > 0)
+        .expect("palette has a positive weight")
+        .0
+        .clone()
+}
+
+fn floor_div(a: i64, b: i64) -> i64 {
+    (a as f64 / b as f64).floor() as i64
+}
+
+/// Rotate `rel` by `degrees` (90/180/270) about `axis`, right-hand rule.
+fn rotate_point(rel: [i64; 3], axis: Axis, degrees: i32) -> [i64; 3] {
+    let (x, y, z) = (rel[0], rel[1], rel[2]);
+    match (axis, degrees) {
+        (Axis::X, 90) => [x, -z, y],
+        (Axis::X, 180) => [x, -y, -z],
+        (Axis::X, 270) => [x, z, -y],
+        (Axis::Y, 90) => [z, y, -x],
+        (Axis::Y, 180) => [-x, y, -z],
+        (Axis::Y, 270) => [-z, y, x],
+        (Axis::Z, 90) => [-y, x, z],
+        (Axis::Z, 180) => [-x, -y, z],
+        (Axis::Z, 270) => [y, -x, z],
+        _ => rel,
+    }
+}
+
+/// Layer names accepted by the grammar (`default`, `l1`..=`l8`).
+pub fn is_layer_name(name: &str) -> bool {
+    World::check_layer_name(name).is_ok()
+}
+
+/// Resolve a `paste` region selector from a JSON value: string name,
+/// integer index, or null/absent for all regions.
+pub fn region_selector_from_json(value: &Value) -> Result<Option<RegionSelector>> {
+    match value {
+        Value::Null => Ok(None),
+        Value::String(s) => Ok(Some(RegionSelector::Name(s.clone()))),
+        Value::Number(n) => match n.as_u64() {
+            Some(i) => Ok(Some(RegionSelector::Index(i as usize))),
+            None => err("paste region index must be a non-negative integer"),
+        },
+        _ => err("paste region must be a string name, an integer index, or omitted"),
+    }
+}
+
+/// Block ids may be referenced with or without the `minecraft:` namespace;
+/// this set is used by `validate` on raw (possibly injected) layers.
+pub fn canonical_block_set() -> &'static HashSet<String> {
+    crate::blocks::block_ids()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_catches_injected_out_of_bounds_block() {
+        let mut w = World::new();
+        w.layers[0].blocks.insert([0, 99, 0], "minecraft:stone".into());
+        w.layers[0].blocks.insert([1, 99, 0], "minecraft:stone".into());
+        let v = w.validate();
+        assert_eq!(v["ok"], false);
+        let errors = v["errors"].as_array().unwrap();
+        assert!(errors.iter().any(|e| e.as_str().unwrap().contains("outside world bounds")));
+    }
+
+    #[test]
+    fn validate_flags_isolated_floating_but_ignores_barrier_as_warning() {
+        let mut w = World::new();
+        w.place("stone", [0, 0, 0]).unwrap();
+        // Isolated block: no face neighbour in its layer or the composite.
+        let v = w.validate();
+        assert_eq!(v["ok"], false);
+        assert!(v["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e.as_str().unwrap().contains("floating")));
+        // A face-adjacent barrier fixes floating and only warns.
+        w.place("barrier", [1, 0, 0]).unwrap();
+        let v = w.validate();
+        assert_eq!(v["ok"], true);
+        assert!(v["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e.as_str().unwrap().contains("barrier")));
+    }
+}

@@ -1,0 +1,518 @@
+//! Rig tool definitions wrapping the [`World`].
+//!
+//! Each harness tool becomes a rig [`DynamicTool`] whose callback:
+//! 1. reports the call through the [`HarnessIo`] seam,
+//! 2. parses/validates JSON arguments (failures return a structured
+//!     `invalid_args` tool error — the model sees the message and can
+//!     correct itself),
+//! 3. locks the shared world and executes the matching deterministic
+//!     [`World`] method,
+//! 4. reports the result summary through the same IO seam and returns it
+//!     to the model as JSON.
+//!
+//! Argument *schemas* use small grammar-friendly shapes (position tuples,
+//! bounded enums in descriptions). Block ids are plain strings here to
+//! keep prompts small; the world validates every id against
+//! `blocks.json` at execution time and rejects unknown ids with a clear
+//! error (the curated list is the machine-readable `BlockID` enum).
+
+use crate::io::HarnessIo;
+use crate::litematic_io::RegionSelector;
+use crate::world::{region_selector_from_json, Axis, HarnessError, Pos, World, MAX_FILL};
+use rig::message::ToolName;
+use rig::tool::{DynamicTool, ToolExecutionError, ToolOutput};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+/// The world state shared between the agent loop and every tool callback.
+pub type SharedWorld = Arc<Mutex<World>>;
+
+/// Wrap a world for sharing with tools and the session loop.
+pub fn shared_world(world: World) -> SharedWorld {
+    Arc::new(Mutex::new(world))
+}
+
+type Handler = Arc<dyn Fn(&mut World, &Value) -> Result<Value, HarnessError> + Send + Sync + 'static>;
+
+fn make_tool(
+    world: &SharedWorld,
+    io: &Arc<dyn HarnessIo>,
+    name: &'static str,
+    description: &str,
+    parameters: Value,
+    handler: impl Fn(&mut World, &Value) -> Result<Value, HarnessError> + Send + Sync + 'static,
+) -> DynamicTool {
+    let world = world.clone();
+    let io = io.clone();
+    let handler: Handler = Arc::new(handler);
+    DynamicTool::new_with_context(
+        ToolName::new(name).expect("static tool names are valid"),
+        description.to_string(),
+        parameters,
+        move |_context, args| {
+            let world = world.clone();
+            let io = io.clone();
+            let handler = handler.clone();
+            Box::pin(async move {
+                io.on_tool_call(name, &args);
+                let result = {
+                    let mut world = world
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    handler(&mut world, &args)
+                };
+                match result {
+                    Ok(value) => {
+                        io.on_tool_result(name, &value);
+                        Ok(ToolOutput::json(value))
+                    }
+                    Err(e) => {
+                        io.on_tool_result(name, &json!({"error": e.0}));
+                        Err(ToolExecutionError::invalid_args(e.0))
+                    }
+                }
+            })
+        },
+    )
+}
+
+// -- argument parsing helpers ----------------------------------------------
+
+fn bad(msg: impl Into<String>) -> HarnessError {
+    HarnessError(msg.into())
+}
+
+fn pos_at(args: &Value, key: &str) -> Result<Pos, HarnessError> {
+    let v = args
+        .get(key)
+        .ok_or_else(|| bad(format!("missing required argument '{key}'")))?;
+    let arr = v
+        .as_array()
+        .ok_or_else(|| bad(format!("argument '{key}' must be a [x, y, z] array")))?;
+    if arr.len() != 3 {
+        return Err(bad(format!(
+            "argument '{key}' must have exactly 3 components, got {}",
+            arr.len()
+        )));
+    }
+    let mut pos = [0i32; 3];
+    for (i, c) in arr.iter().enumerate() {
+        pos[i] = c
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| bad(format!("argument '{key}[{i}]' must be an integer")))?;
+    }
+    Ok(pos)
+}
+
+fn str_at(args: &Value, key: &str) -> Result<String, HarnessError> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| bad(format!("missing required string argument '{key}'")))
+}
+
+fn opt_str_at(args: &Value, key: &str) -> Option<String> {
+    args.get(key).and_then(Value::as_str).map(str::to_string)
+}
+
+fn i64_at(args: &Value, key: &str) -> Result<i64, HarnessError> {
+    args.get(key)
+        .and_then(Value::as_i64)
+        .ok_or_else(|| bad(format!("missing required integer argument '{key}'")))
+}
+
+fn opt_i64_at(args: &Value, key: &str) -> Option<i64> {
+    args.get(key).and_then(Value::as_i64)
+}
+
+fn bool_at(args: &Value, key: &str, default: bool) -> bool {
+    args.get(key).and_then(Value::as_bool).unwrap_or(default)
+}
+
+fn opt_region(args: &Value) -> Result<Option<(Pos, Pos)>, HarnessError> {
+    match (args.get("from_pos"), args.get("to_pos")) {
+        (Some(_), Some(_)) => Ok(Some((pos_at(args, "from_pos")?, pos_at(args, "to_pos")?))),
+        (None, None) => Ok(None),
+        _ => Err(bad("from_pos and to_pos must be provided together")),
+    }
+}
+
+fn palette_at(args: &Value) -> Result<BTreeMap<String, i64>, HarnessError> {
+    let obj = args
+        .get("palette")
+        .and_then(Value::as_object)
+        .ok_or_else(|| bad("missing required object argument 'palette'"))?;
+    let mut out = BTreeMap::new();
+    for (k, v) in obj {
+        let w = v
+            .as_i64()
+            .ok_or_else(|| bad(format!("palette weight for '{k}' must be an integer")))?;
+        out.insert(k.clone(), w);
+    }
+    Ok(out)
+}
+
+fn axis_at(args: &Value, key: &str) -> Result<Axis, HarnessError> {
+    Axis::parse(&str_at(args, key)?).map_err(bad)
+}
+
+fn i32_at(args: &Value, key: &str) -> Result<i32, HarnessError> {
+    let n = i64_at(args, key)?;
+    i32::try_from(n).map_err(|_| bad(format!("argument '{key}' is out of range")))
+}
+
+// -- schema fragments --------------------------------------------------------
+
+fn pos_schema(desc: &str) -> Value {
+    json!({
+        "type": "array",
+        "items": {"type": "integer"},
+        "minItems": 3,
+        "maxItems": 3,
+        "description": desc,
+    })
+}
+
+fn block_schema(desc: &str) -> Value {
+    json!({"type": "string", "description": desc})
+}
+
+fn region_props() -> Value {
+    json!({
+        "from_pos": pos_schema("Region min/max corner [x,y,z] (order does not matter), inclusive"),
+        "to_pos": pos_schema("Region other corner [x,y,z], inclusive"),
+    })
+}
+
+fn obj(props: Value, required: &[&str]) -> Value {
+    json!({
+        "type": "object",
+        "properties": props,
+        "required": required,
+    })
+}
+
+fn palette_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": {"type": "integer", "minimum": 0, "maximum": 100},
+        "description": "Map of block id -> weight (0-100), at most 8 entries, at least one positive",
+    })
+}
+
+/// Build every harness tool bound to `world`, reporting through `io`.
+pub fn all_tools(world: &SharedWorld, io: &Arc<dyn HarnessIo>) -> Vec<DynamicTool> {
+    let mut tools = Vec::new();
+
+    tools.push(make_tool(world, io, "inspect",
+        "Report what is in a region of the composite world: block counts, a few sample blocks, and occupied bounds. Omit the region for the whole world.",
+        obj(region_props(), &[]),
+        |w, a| w.inspect(opt_region(a)?)));
+
+    tools.push(make_tool(world, io, "bounds",
+        "Current occupied extent of the composite world as [x0,y0,z0,x1,y1,z1], or null when empty.",
+        obj(json!({}), &[]),
+        |w, _a| Ok(w.bounds_tool())));
+
+    tools.push(make_tool(world, io, "count",
+        "Number of blocks of a given id currently in the composite world.",
+        obj(json!({"block": block_schema("Block id, e.g. stone")}), &["block"]),
+        |w, a| w.count(&str_at(a, "block")?)));
+
+    tools.push(make_tool(world, io, "find",
+        "List positions (up to 256, plus total and a truncated flag) of every block matching block_id inside a region of the composite.",
+        obj({
+            let mut p = region_props();
+            p.as_object_mut().unwrap().insert("block".into(),
+                block_schema("Block id, e.g. oak_log"));
+            p
+        }, &["block"]),
+        |w, a| w.find(&str_at(a, "block")?, opt_region(a)?)));
+
+    tools.push(make_tool(world, io, "layer_create",
+        "Create an empty enabled layer on top of the stack. Name must be l1..l8 (max 8 layers besides default).",
+        obj(json!({"name": {"type": "string", "enum": ["l1","l2","l3","l4","l5","l6","l7","l8"]}}), &["name"]),
+        |w, a| w.layer_create(&str_at(a, "name")?)));
+
+    tools.push(make_tool(world, io, "layer_delete",
+        "Remove a layer and all its blocks. The default layer cannot be deleted.",
+        obj(json!({"name": {"type": "string", "enum": ["default","l1","l2","l3","l4","l5","l6","l7","l8"]}}), &["name"]),
+        |w, a| w.layer_delete(&str_at(a, "name")?)));
+
+    tools.push(make_tool(world, io, "layer_set_enabled",
+        "Toggle a layer's visibility in the composite. Disabled layers keep their blocks but are hidden; build tools cannot write to a disabled active layer. Default is always enabled.",
+        obj(json!({
+            "name": {"type": "string", "enum": ["default","l1","l2","l3","l4","l5","l6","l7","l8"]},
+            "enabled": {"type": "boolean"},
+        }), &["name", "enabled"]),
+        |w, a| w.layer_set_enabled(&str_at(a, "name")?, bool_at(a, "enabled", true))));
+
+    tools.push(make_tool(world, io, "layer_select",
+        "Select the active layer that build tools write to (default: default).",
+        obj(json!({"name": {"type": "string", "enum": ["default","l1","l2","l3","l4","l5","l6","l7","l8"]}}), &["name"]),
+        |w, a| w.layer_select(&str_at(a, "name")?)));
+
+    tools.push(make_tool(world, io, "layer_list",
+        "List layers in stack order with enabled flags and per-layer block counts.",
+        obj(json!({}), &[]),
+        |w, _a| Ok(w.layer_list())));
+
+    tools.push(make_tool(world, io, "clear_layer",
+        "Remove every block from a layer but keep the layer itself.",
+        obj(json!({"name": {"type": "string", "enum": ["default","l1","l2","l3","l4","l5","l6","l7","l8"]}}), &["name"]),
+        |w, a| w.clear_layer(&str_at(a, "name")?)));
+
+    tools.push(make_tool(world, io, "copy_layer",
+        "Duplicate a layer's blocks into a new layer on top of the stack (a snapshot; later edits to the source do not affect it).",
+        obj(json!({
+            "name": {"type": "string", "enum": ["default","l1","l2","l3","l4","l5","l6","l7","l8"]},
+            "new_name": {"type": "string", "enum": ["l1","l2","l3","l4","l5","l6","l7","l8"]},
+        }), &["name", "new_name"]),
+        |w, a| w.copy_layer(&str_at(a, "name")?, &str_at(a, "new_name")?)));
+
+    tools.push(make_tool(world, io, "place",
+        "Place a single block in the active layer.",
+        obj(json!({
+            "block": block_schema("Block id, e.g. oak_log"),
+            "pos": pos_schema("Position [x,y,z]"),
+        }), &["block", "pos"]),
+        |w, a| w.place(&str_at(a, "block")?, pos_at(a, "pos")?)));
+
+    tools.push(make_tool(world, io, "fill",
+        &format!("Fill an axis-aligned box with one block. Volume must be at most {MAX_FILL}; split larger fills."),
+        obj({
+            let mut p = region_props();
+            p.as_object_mut().unwrap().insert("block".into(), block_schema("Block id, e.g. stone"));
+            p
+        }, &["block", "from_pos", "to_pos"]),
+        |w, a| w.fill(&str_at(a, "block")?, pos_at(a, "from_pos")?, pos_at(a, "to_pos")?)));
+
+    tools.push(make_tool(world, io, "replace",
+        "Overwrite a region with one block. When only_matching is true, only blocks whose id equals target are replaced (target required); otherwise everything in the region is overwritten.",
+        obj({
+            let mut p = region_props();
+            let o = p.as_object_mut().unwrap();
+            o.insert("block".into(), block_schema("Replacement block id"));
+            o.insert("only_matching".into(), json!({"type": "boolean", "description": "Replace only blocks equal to target"}));
+            o.insert("target".into(), block_schema("Block id to match when only_matching is true"));
+            p
+        }, &["block", "from_pos", "to_pos"]),
+        |w, a| w.replace(
+            &str_at(a, "block")?,
+            pos_at(a, "from_pos")?,
+            pos_at(a, "to_pos")?,
+            bool_at(a, "only_matching", false),
+            opt_str_at(a, "target").as_deref(),
+        )));
+
+    tools.push(make_tool(world, io, "fill_weighted",
+        &format!("Fill a box (volume at most {MAX_FILL}) with a deterministic weighted-random mix. Same seed+palette+region always gives the same pattern. Returns per-block counts."),
+        obj({
+            let mut p = region_props();
+            let o = p.as_object_mut().unwrap();
+            o.insert("palette".into(), palette_schema());
+            o.insert("seed".into(), json!({"type": "integer", "description": "Optional seed (default 0)"}));
+            p
+        }, &["palette", "from_pos", "to_pos"]),
+        |w, a| w.fill_weighted(&palette_at(a)?, pos_at(a, "from_pos")?, pos_at(a, "to_pos")?, opt_i64_at(a, "seed"))));
+
+    tools.push(make_tool(world, io, "replace_weighted",
+        "Texture pass: replace only blocks matching target in the region with a deterministic weighted-random mix (same seed rules as fill_weighted). Returns per-block counts; zero matches is a zero summary.",
+        obj({
+            let mut p = region_props();
+            let o = p.as_object_mut().unwrap();
+            o.insert("palette".into(), palette_schema());
+            o.insert("target".into(), block_schema("Block id to replace, e.g. barrier"));
+            o.insert("seed".into(), json!({"type": "integer", "description": "Optional seed (default 0)"}));
+            p
+        }, &["palette", "from_pos", "to_pos", "target"]),
+        |w, a| w.replace_weighted(&palette_at(a)?, pos_at(a, "from_pos")?, pos_at(a, "to_pos")?, &str_at(a, "target")?, opt_i64_at(a, "seed"))));
+
+    for (name, desc) in [
+        ("shell", "Hollow box: walls + floor + ceiling, thickness blocks deep."),
+        ("hollow_shell", "Walls only (no floor or ceiling), thickness blocks deep, all heights in the region."),
+    ] {
+        tools.push(make_tool(world, io, name,
+            &format!("{desc} Volume (whole box) must be at most {MAX_FILL}."),
+            obj({
+                let mut p = region_props();
+                let o = p.as_object_mut().unwrap();
+                o.insert("block".into(), block_schema("Wall block id"));
+                o.insert("thickness".into(), json!({"type": "integer", "minimum": 1, "description": "Shell thickness in blocks"}));
+                p
+            }, &["block", "thickness", "from_pos", "to_pos"]),
+            move |w, a| {
+                let block = str_at(a, "block")?;
+                let t = i32_at(a, "thickness")?;
+                let from = pos_at(a, "from_pos")?;
+                let to = pos_at(a, "to_pos")?;
+                if name == "shell" {
+                    w.shell(&block, t, from, to)
+                } else {
+                    w.hollow_shell(&block, t, from, to)
+                }
+            }));
+    }
+
+    tools.push(make_tool(world, io, "outline",
+        &format!("Only the 12 edges of a box. Volume must be at most {MAX_FILL}."),
+        obj({
+            let mut p = region_props();
+            p.as_object_mut().unwrap().insert("block".into(), block_schema("Edge block id"));
+            p
+        }, &["block", "from_pos", "to_pos"]),
+        |w, a| w.outline(&str_at(a, "block")?, pos_at(a, "from_pos")?, pos_at(a, "to_pos")?)));
+
+    tools.push(make_tool(world, io, "line",
+        "Fill the straight line of blocks between two positions (beams, ridges).",
+        obj({
+            let mut p = region_props();
+            p.as_object_mut().unwrap().insert("block".into(), block_schema("Line block id"));
+            p
+        }, &["block", "from_pos", "to_pos"]),
+        |w, a| w.line(&str_at(a, "block")?, pos_at(a, "from_pos")?, pos_at(a, "to_pos")?)));
+
+    tools.push(make_tool(world, io, "slope",
+        &format!("Fill a ramp/wedge between two positions. direction is the axis along which height progresses (\"x\" or \"z\" for roofs: height interpolates from from.y to to.y). Volume at most {MAX_FILL}."),
+        obj({
+            let mut p = region_props();
+            let o = p.as_object_mut().unwrap();
+            o.insert("block".into(), block_schema("Ramp block id"));
+            o.insert("direction".into(), json!({"type": "string", "enum": ["x","y","z"]}));
+            p
+        }, &["block", "from_pos", "to_pos", "direction"]),
+        |w, a| w.slope(&str_at(a, "block")?, pos_at(a, "from_pos")?, pos_at(a, "to_pos")?, axis_at(a, "direction")?)));
+
+    tools.push(make_tool(world, io, "copy",
+        "Duplicate the active layer's blocks in a region, translating so the region's min corner lands at dest_pos.",
+        obj({
+            let mut p = region_props();
+            p.as_object_mut().unwrap().insert("dest_pos".into(), pos_schema("Destination for the region min corner [x,y,z]"));
+            p
+        }, &["from_pos", "to_pos", "dest_pos"]),
+        |w, a| w.copy((pos_at(a, "from_pos")?, pos_at(a, "to_pos")?), pos_at(a, "dest_pos")?)));
+
+    tools.push(make_tool(world, io, "move",
+        "Copy then clear, atomically: remove the active layer's blocks in a region and place them with the region min corner at dest_pos.",
+        obj({
+            let mut p = region_props();
+            p.as_object_mut().unwrap().insert("dest_pos".into(), pos_schema("Destination for the region min corner [x,y,z]"));
+            p
+        }, &["from_pos", "to_pos", "dest_pos"]),
+        |w, a| w.move_region((pos_at(a, "from_pos")?, pos_at(a, "to_pos")?), pos_at(a, "dest_pos")?)));
+
+    tools.push(make_tool(world, io, "mirror",
+        "Reflect the active layer across an axis-aligned plane at plane_pos (originals kept; other layers untouched).",
+        obj(json!({
+            "axis": {"type": "string", "enum": ["x","y","z"]},
+            "plane_pos": {"type": "integer", "description": "Coordinate of the mirror plane along axis"},
+        }), &["axis", "plane_pos"]),
+        |w, a| w.mirror(axis_at(a, "axis")?, i32_at(a, "plane_pos")?)));
+
+    tools.push(make_tool(world, io, "rotate",
+        "Rotate the whole active layer around an axis through pivot (right-hand rule). degrees is 90, 180, or 270.",
+        obj(json!({
+            "degrees": {"type": "integer", "enum": [90, 180, 270]},
+            "axis": {"type": "string", "enum": ["x","y","z"]},
+            "pivot": pos_schema("Pivot point [x,y,z]"),
+        }), &["degrees", "axis", "pivot"]),
+        |w, a| w.rotate(i32_at(a, "degrees")?, axis_at(a, "axis")?, pos_at(a, "pivot")?)));
+
+    tools.push(make_tool(world, io, "clear",
+        "Remove all blocks of the active layer in a region.",
+        obj(region_props(), &["from_pos", "to_pos"]),
+        |w, a| w.clear(pos_at(a, "from_pos")?, pos_at(a, "to_pos")?)));
+
+    tools.push(make_tool(world, io, "paste",
+        "Insert a .litematic sub-schematic from the schematics directory into the active layer. Optional mirror (x/y/z) and rotate (0/90/180/270 about vertical) apply within the schematic's local box first; then its min corner lands at dest_pos. region selects one region by name (string) or zero-based index (integer); omit for all regions.",
+        obj(json!({
+            "schematic_ref": {"type": "string", "description": "Schematic file name (or path), e.g. tower.litematic"},
+            "dest_pos": pos_schema("Destination for the schematic min corner [x,y,z]"),
+            "mirror": {"type": ["string","null"], "enum": ["x","y","z", null]},
+            "rotate": {"type": "integer", "enum": [0, 90, 180, 270]},
+            "region": {"description": "Region name (string) or zero-based index (integer); omit for all"},
+        }), &["schematic_ref", "dest_pos"]),
+        |w, a| {
+            let mirror = match a.get("mirror") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(Axis::parse(s).map_err(bad)?),
+                Some(_) => return Err(bad("mirror must be \"x\", \"y\", \"z\", or null")),
+            };
+            let region = match a.get("region") {
+                None => None,
+                Some(v) => region_selector_from_json(v)?,
+            };
+            let rotate = a.get("rotate").and_then(Value::as_i64).unwrap_or(0);
+            let rotate = i32::try_from(rotate).map_err(|_| bad("rotate is out of range"))?;
+            w.paste(
+                &str_at(a, "schematic_ref")?,
+                pos_at(a, "dest_pos")?,
+                mirror,
+                rotate,
+                region,
+            )
+        }));
+
+    tools.push(make_tool(world, io, "export_litematic",
+        "Serialize the composite world to a .litematic file. Call this last, once the build is finished and validate() passes.",
+        obj(json!({"path": {"type": "string", "description": "Output file path, e.g. house.litematic"}}), &["path"]),
+        |w, a| w.export_litematic(&str_at(a, "path")?)));
+
+    tools.push(make_tool(world, io, "validate",
+        "Check every layer and the composite: blocks in bounds, ids valid, no floating blocks (no face neighbour). Returns {ok, errors, warnings}; remaining barrier blocks warn.",
+        obj(json!({}), &[]),
+        |w, _a| Ok(w.validate())));
+
+    tools.push(make_tool(world, io, "undo",
+        "Revert the most recent mutating tool call. Errors (does not crash) when history is empty.",
+        obj(json!({}), &[]),
+        |w, _a| w.undo()));
+
+    tools
+}
+
+/// The canonical harness tool names, in registration order.
+pub fn tool_names() -> Vec<&'static str> {
+    vec![
+        "inspect", "bounds", "count", "find",
+        "layer_create", "layer_delete", "layer_set_enabled", "layer_select",
+        "layer_list", "clear_layer", "copy_layer",
+        "place", "fill", "replace", "fill_weighted", "replace_weighted",
+        "shell", "hollow_shell", "outline", "line", "slope",
+        "copy", "move", "mirror", "rotate",
+        "clear", "paste", "export_litematic", "validate", "undo",
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::NullIo;
+
+    #[test]
+    fn every_named_tool_is_registered_once() {
+        let world = shared_world(World::new());
+        let io: Arc<dyn HarnessIo> = Arc::new(NullIo);
+        let tools = all_tools(&world, &io);
+        let names: Vec<String> = tools.iter().map(|t| t.name().as_str().to_string()).collect();
+        assert_eq!(names.len(), tool_names().len());
+        for expected in tool_names() {
+            assert!(names.iter().any(|n| n == expected), "missing tool {expected}");
+        }
+    }
+
+    #[test]
+    fn region_selector_parses_name_and_index() {
+        assert_eq!(
+            region_selector_from_json(&json!("main")).unwrap(),
+            Some(RegionSelector::Name("main".into()))
+        );
+        assert_eq!(
+            region_selector_from_json(&json!(1)).unwrap(),
+            Some(RegionSelector::Index(1))
+        );
+        assert_eq!(region_selector_from_json(&Value::Null).unwrap(), None);
+    }
+}

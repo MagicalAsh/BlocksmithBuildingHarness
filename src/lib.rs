@@ -1,0 +1,19 @@
+//! Minecraft schematic generation harness.
+//!
+//! A deterministic, layered voxel world ([`world::World`]) whose every
+//! mutation is a small, validatable tool call, wrapped for the `rig`
+//! agent runtime in [`tools`], driven from the command line in
+//! [`session`] (the input/output seam a future web UI can reuse), and
+//! serialised to/from `.litematic` files via [`litematic_io`] on top of
+//! the `litematica` crate.
+
+pub mod blocks;
+pub mod io;
+pub mod litematic_io;
+pub mod session;
+pub mod tools;
+pub mod world;
+
+pub use io::{CliIo, HarnessIo, NullIo};
+pub use tools::{all_tools, SharedWorld};
+pub use world::{Axis, HarnessError, Layer, Pos, Region, World};
