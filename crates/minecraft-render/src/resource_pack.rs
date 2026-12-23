@@ -3,10 +3,10 @@
 //! Block IDs may include properties, for example `minecraft:oak_log[axis=x]`.
 //! Without properties, variants use the empty key or the lexicographically
 //! first key; multipart conditions with unspecified properties do not match.
-//! Weighted alternatives always select their first entry. UV locking, animated
-//! textures, tinting, and renderer-specific model features are not supported.
-//! ZIP64 directories and multi-disk ZIPs are not supported. Packs must include
-//! the blockstate, all parent models, and all referenced textures themselves.
+//! Weighted alternatives always select their first entry. Animated textures,
+//! tinting, and renderer-specific model features are not supported. ZIP64
+//! directories and multi-disk ZIPs are not supported. Packs must include the
+//! blockstate, all parent models, and all referenced textures themselves.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Cursor, Read};
@@ -44,10 +44,18 @@ pub struct Face {
     pub uvs: [[f32; 2]; 4],
     /// Namespaced texture resource location, suitable for [`ResourcePack::texture`].
     pub texture: String,
+    /// The model texture definition explicitly requests alpha blending.
+    pub force_translucent: bool,
+}
+
+#[derive(Clone)]
+struct TextureReference {
+    location: String,
+    force_translucent: bool,
 }
 
 struct ResolvedModel {
-    textures: HashMap<String, String>,
+    textures: HashMap<String, TextureReference>,
     elements: Option<Value>,
     elements_namespace: String,
 }
@@ -149,7 +157,7 @@ impl ResourcePack {
             let (width, height) = match reader.into_dimensions() {
                 Ok(dimensions) => dimensions,
                 Err(image::ImageError::Limits(_)) => {
-                    return Err(format!("texture exceeds decoding limits: {path}"))
+                    return Err(format!("texture exceeds decoding limits: {path}"));
                 }
                 Err(_) => continue,
             };
@@ -172,7 +180,7 @@ impl ResourcePack {
                     decoded_bytes += size;
                 }
                 Err(image::ImageError::Limits(_)) => {
-                    return Err(format!("texture exceeds decoding limits: {path}"))
+                    return Err(format!("texture exceeds decoding limits: {path}"));
                 }
                 Err(_) => {}
             }
@@ -197,14 +205,10 @@ impl ResourcePack {
             let model_id = location(action.get("model")?.as_str()?, namespace)?;
             let x = quarter_turn(action.get("x"))?;
             let y = quarter_turn(action.get("y"))?;
-            if action
+            let uvlock = action
                 .get("uvlock")
                 .and_then(Value::as_bool)
-                .unwrap_or(false)
-                && (x != 0 || y != 0)
-            {
-                return None;
-            }
+                .unwrap_or(false);
             if !models.contains_key(&model_id) {
                 models.insert(
                     model_id.clone(),
@@ -228,45 +232,59 @@ impl ResourcePack {
                     let Some(face) = face_map.get(direction) else {
                         continue;
                     };
-                    let texture = resolve_texture(
+                    let (texture, force_translucent) = resolve_texture(
                         face.get("texture")?.as_str()?,
                         &resolved.textures,
                         &resolved.elements_namespace,
                     )?;
                     self.texture(&texture)?;
-                    let uv = match face.get("uv") {
-                        Some(value) => number_array::<4>(value)?,
-                        None => default_uv(direction, from, to).map(|value| value.clamp(0.0, 16.0)),
+                    let custom_uv = match face.get("uv") {
+                        Some(value) => Some(number_array::<4>(value)?),
+                        None => None,
                     };
-                    if uv.iter().any(|v| *v < 0.0 || *v > 16.0) {
+                    if custom_uv.is_some_and(|uv| uv.iter().any(|v| *v < 0.0 || *v > 16.0)) {
                         return None;
                     }
                     let turn = quarter_turn(face.get("rotation"))? as usize / 90;
-                    let mut positions = corners(direction, from, to);
-                    for point in &mut positions {
+                    let mut model_positions = corners(direction, from, to);
+                    for point in &mut model_positions {
                         if let Some((origin, axis, angle, rescale)) = rotation {
                             *point = rotate_about(*point, origin, axis, angle, rescale);
                         }
                         *point = rotate_about(*point, [8.0; 3], 'x', x as f32, false);
                         *point = rotate_about(*point, [8.0; 3], 'y', y as f32, false);
-                        for value in point {
-                            *value = *value / 16.0 - 0.5;
-                        }
                     }
-                    let [u1, v1, u2, v2] = uv.map(|v| v / 16.0);
-                    let base = if direction == "up" || direction == "down" {
-                        [[u1, v1], [u1, v2], [u2, v2], [u2, v1]]
+                    let base = if uvlock {
+                        let locked_direction = rotate_face(direction, x, y)?;
+                        let uv = if let Some(custom_uv) = custom_uv {
+                            locked_uv(locked_direction, model_positions, custom_uv)
+                        } else {
+                            model_positions
+                                .map(|point| uv_at(locked_direction, point).map(normalized_uv))
+                        };
+                        uv
                     } else {
-                        [[u2, v2], [u2, v1], [u1, v1], [u1, v2]]
+                        let uv = custom_uv.unwrap_or_else(|| {
+                            default_uv(direction, from, to).map(|value| value.clamp(0.0, 16.0))
+                        });
+                        let [u1, v1, u2, v2] = uv.map(|v| v / 16.0);
+                        if direction == "up" || direction == "down" {
+                            [[u1, v1], [u1, v2], [u2, v2], [u2, v1]]
+                        } else {
+                            [[u2, v2], [u2, v1], [u1, v1], [u1, v2]]
+                        }
                     };
                     let uvs = std::array::from_fn(|i| base[(i + 4 - turn) % 4]);
                     if faces.len() == MAX_FACES {
                         return None;
                     }
+                    let positions =
+                        model_positions.map(|point| point.map(|value| value / 16.0 - 0.5));
                     faces.push(Face {
                         positions,
                         uvs,
                         texture,
+                        force_translucent,
                     });
                 }
             }
@@ -314,13 +332,30 @@ impl ResourcePack {
         };
         if let Some(textures) = object.get("textures") {
             for (key, value) in textures.as_object()? {
-                let value = value.as_str()?;
-                let value = if value.starts_with('#') {
-                    value.to_owned()
-                } else {
-                    location(value, namespace)?
+                let (sprite, force_translucent) = match value {
+                    Value::String(sprite) => (sprite.as_str(), false),
+                    Value::Object(texture) => {
+                        let sprite = texture.get("sprite")?.as_str()?;
+                        let force_translucent = match texture.get("force_translucent") {
+                            Some(value) => value.as_bool()?,
+                            None => false,
+                        };
+                        (sprite, force_translucent)
+                    }
+                    _ => return None,
                 };
-                model.textures.insert(key.clone(), value);
+                let sprite = if sprite.starts_with('#') {
+                    sprite.to_owned()
+                } else {
+                    location(sprite, namespace)?
+                };
+                model.textures.insert(
+                    key.clone(),
+                    TextureReference {
+                        location: sprite,
+                        force_translucent,
+                    },
+                );
             }
         }
         if let Some(elements) = object.get("elements") {
@@ -517,18 +552,21 @@ fn condition_matches(
 
 fn resolve_texture(
     value: &str,
-    textures: &HashMap<String, String>,
+    textures: &HashMap<String, TextureReference>,
     namespace: &str,
-) -> Option<String> {
-    let mut current = value;
+) -> Option<(String, bool)> {
+    let mut current = value.to_owned();
     let mut seen = HashSet::new();
-    while let Some(key) = current.strip_prefix('#') {
-        if seen.len() >= MAX_DEPTH || !seen.insert(key) {
+    let mut force_translucent = false;
+    while let Some(key) = current.strip_prefix('#').map(str::to_owned) {
+        if seen.len() >= MAX_DEPTH || !seen.insert(key.clone()) {
             return None;
         }
-        current = textures.get(key)?;
+        let texture = textures.get(&key)?;
+        force_translucent |= texture.force_translucent;
+        current.clone_from(&texture.location);
     }
-    location(current, namespace)
+    Some((location(&current, namespace)?, force_translucent))
 }
 
 fn number_array<const N: usize>(value: &Value) -> Option<[f32; N]> {
@@ -622,6 +660,85 @@ fn default_uv(direction: &str, from: [f32; 3], to: [f32; 3]) -> [f32; 4] {
     }
 }
 
+fn rotate_face(direction: &str, x: u16, y: u16) -> Option<&'static str> {
+    let normal = match direction {
+        "down" => [0.0, -1.0, 0.0],
+        "up" => [0.0, 1.0, 0.0],
+        "north" => [0.0, 0.0, -1.0],
+        "south" => [0.0, 0.0, 1.0],
+        "west" => [-1.0, 0.0, 0.0],
+        "east" => [1.0, 0.0, 0.0],
+        _ => return None,
+    };
+    let normal = rotate_about(normal, [0.0; 3], 'x', x as f32, false);
+    let normal = rotate_about(normal, [0.0; 3], 'y', y as f32, false);
+    let normal = normal.map(|component| component.round() as i32);
+    match normal {
+        [0, -1, 0] => Some("down"),
+        [0, 1, 0] => Some("up"),
+        [0, 0, -1] => Some("north"),
+        [0, 0, 1] => Some("south"),
+        [-1, 0, 0] => Some("west"),
+        [1, 0, 0] => Some("east"),
+        _ => None,
+    }
+}
+
+fn uv_at(direction: &str, point: [f32; 3]) -> [f32; 2] {
+    let [x, y, z] = point;
+    match direction {
+        "down" => [x, 16.0 - z],
+        "up" => [x, z],
+        "north" => [16.0 - x, 16.0 - y],
+        "south" => [x, 16.0 - y],
+        "west" => [z, 16.0 - y],
+        _ => [16.0 - z, 16.0 - y],
+    }
+}
+
+fn normalized_uv(value: f32) -> f32 {
+    let value = value.clamp(0.0, 16.0);
+    if value < 0.00001 {
+        0.0
+    } else if 16.0 - value < 0.00001 {
+        1.0
+    } else {
+        value / 16.0
+    }
+}
+
+fn locked_uv(direction: &str, positions: [[f32; 3]; 4], custom_uv: [f32; 4]) -> [[f32; 2]; 4] {
+    let projected = positions.map(|point| uv_at(direction, point));
+    let min = std::array::from_fn::<_, 2, _>(|axis| {
+        projected
+            .iter()
+            .map(|point| point[axis])
+            .fold(f32::INFINITY, f32::min)
+    });
+    let max = std::array::from_fn::<_, 2, _>(|axis| {
+        projected
+            .iter()
+            .map(|point| point[axis])
+            .fold(f32::NEG_INFINITY, f32::max)
+    });
+    projected.map(|point| {
+        std::array::from_fn(|axis| {
+            let extent = max[axis] - min[axis];
+            let fraction = if extent > 0.0 {
+                (point[axis] - min[axis]) / extent
+            } else {
+                0.0
+            };
+            let (start, end) = if axis == 0 {
+                (custom_uv[0], custom_uv[2])
+            } else {
+                (custom_uv[1], custom_uv[3])
+            };
+            normalized_uv(start + (end - start) * fraction)
+        })
+    })
+}
+
 fn corners(direction: &str, from: [f32; 3], to: [f32; 3]) -> [[f32; 3]; 4] {
     let [x1, y1, z1] = from;
     let [x2, y2, z2] = to;
@@ -686,6 +803,39 @@ mod tests {
         assert_eq!(model.faces[1].positions[0][0], 0.0);
         assert_eq!(model.faces[1].uvs[0], [0.0, 1.0]);
         assert!(pack.model("minecraft:custom[axis=x]").is_none());
+    }
+
+    #[test]
+    fn uvlocked_y_rotation_resolves_and_keeps_top_uvs_world_aligned() {
+        let image = png(1, 1);
+        let data = zip(&[
+            ("assets/minecraft/blockstates/locked.json", br#"{"variants":{"":{"model":"block/locked","y":90,"uvlock":true}}}"#),
+            ("assets/minecraft/models/block/locked.json", br##"{"textures":{"all":"block/test"},"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{"up":{"texture":"#all"}}}]}"##),
+            ("assets/minecraft/textures/block/test.png", &image),
+        ]);
+        let pack = ResourcePack::from_zip(&data).unwrap();
+
+        let face = &pack.model("locked").unwrap().faces[0];
+        assert_eq!(face.uvs, [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]);
+    }
+
+    #[test]
+    fn object_form_texture_definitions_resolve_through_parent_models() {
+        let image = png(1, 1);
+        let data = zip(&[
+            ("assets/minecraft/blockstates/glass.json", br#"{"variants":{"":{"model":"block/glass"}}}"#),
+            ("assets/minecraft/blockstates/invalid_texture.json", br#"{"variants":{"":{"model":"block/invalid_texture"}}}"#),
+            ("assets/minecraft/models/block/glass.json", br##"{"parent":"block/cube_all","textures":{"all":{"force_translucent":true,"sprite":"block/glass"}}}"##),
+            ("assets/minecraft/models/block/cube_all.json", br##"{"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{"down":{"texture":"#all"},"up":{"texture":"#all"},"north":{"texture":"#all"},"south":{"texture":"#all"},"west":{"texture":"#all"},"east":{"texture":"#all"}}}]}"##),
+            ("assets/minecraft/models/block/invalid_texture.json", br##"{"textures":{"all":{"force_translucent":"true","sprite":"block/glass"}}}"##),
+            ("assets/minecraft/textures/block/glass.png", &image),
+        ]);
+        let pack = ResourcePack::from_zip(&data).unwrap();
+
+        let glass = pack.model("glass").unwrap();
+        assert_eq!(glass.faces.len(), 6);
+        assert!(glass.faces.iter().all(|face| face.force_translucent));
+        assert!(pack.model("invalid_texture").is_none());
     }
 
     #[test]
@@ -780,11 +930,13 @@ mod tests {
             );
         }
         let image = png(1025, 1);
-        assert!(ResourcePack::from_zip(&zip(&[(
-            "assets/minecraft/textures/block/large.png",
-            &image
-        )]))
-        .is_err());
+        assert!(
+            ResourcePack::from_zip(&zip(&[(
+                "assets/minecraft/textures/block/large.png",
+                &image
+            )]))
+            .is_err()
+        );
         let mut damaged = zip(&[("readme.txt", b"contents")]);
         damaged.truncate(damaged.len() - 10);
         assert!(ResourcePack::from_zip(&damaged).is_err());

@@ -224,17 +224,20 @@ fn model_parts(
     model: &BlockModel,
     materials: &mut HashMap<String, Handle<StandardMaterial>>,
 ) -> Vec<(Handle<Mesh>, Handle<StandardMaterial>)> {
-    let mut grouped: HashMap<&str, Vec<&crate::resource_pack::Face>> = HashMap::new();
+    let mut grouped: HashMap<(&str, bool), Vec<&crate::resource_pack::Face>> = HashMap::new();
     for face in &model.faces {
-        grouped.entry(&face.texture).or_default().push(face);
+        grouped
+            .entry((&face.texture, face.force_translucent))
+            .or_default()
+            .push(face);
     }
     let mut parts = Vec::new();
-    for (texture, faces) in grouped {
+    for ((texture, force_translucent), faces) in grouped {
         let Some(pixels) = pack.texture(texture) else {
             return Vec::new();
         };
         let material = materials
-            .entry(format!("texture:{texture}"))
+            .entry(format!("texture:{texture}:translucent={force_translucent}"))
             .or_insert_with(|| {
                 let mut image = Image::new(
                     Extent3d {
@@ -253,7 +256,11 @@ fn model_parts(
                     .resource_mut::<Assets<StandardMaterial>>()
                     .add(StandardMaterial {
                         base_color_texture: Some(image),
-                        alpha_mode: AlphaMode::Mask(0.1),
+                        alpha_mode: if force_translucent {
+                            AlphaMode::Blend
+                        } else {
+                            AlphaMode::Mask(0.1)
+                        },
                         perceptual_roughness: 1.0,
                         ..default()
                     })
@@ -359,5 +366,48 @@ mod tests {
                 .count_vertices()
                 > 4
         );
+    }
+
+    #[test]
+    fn force_translucent_pack_textures_use_blended_materials() {
+        let mut png = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            1,
+            1,
+            image::Rgba([255, 255, 255, 255]),
+        ))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data) in [
+            ("assets/minecraft/blockstates/glass.json", br#"{"variants":{"":{"model":"block/glass"}}}"#.as_slice()),
+            ("assets/minecraft/models/block/glass.json", br##"{"textures":{"all":{"force_translucent":true,"sprite":"block/glass"}},"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{"north":{"texture":"#all"}}}]}"##.as_slice()),
+            ("assets/minecraft/textures/block/glass.png", png.get_ref().as_slice()),
+        ] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(data).unwrap();
+        }
+        let pack = ResourcePack::from_zip(&zip.finish().unwrap().into_inner()).unwrap();
+        let scene = RenderScene::from_blocks([([0, 0, 0], "glass")]);
+        let mut world = World::new();
+        world.init_resource::<Assets<Mesh>>();
+        world.init_resource::<Assets<Image>>();
+        world.init_resource::<Assets<StandardMaterial>>();
+
+        replace_voxels(&mut world, &scene, Some(&pack));
+
+        let material = world
+            .query_filtered::<&MeshMaterial3d<StandardMaterial>, With<SceneVoxel>>()
+            .iter(&world)
+            .next()
+            .unwrap()
+            .0
+            .clone();
+        let material = world
+            .resource::<Assets<StandardMaterial>>()
+            .get(&material)
+            .unwrap();
+        assert_eq!(material.alpha_mode, AlphaMode::Blend);
     }
 }
