@@ -293,7 +293,7 @@
     const label = document.createElement('span');
     label.className = 'tool-kind';
     label.textContent = callEvent ? 'TOOL CALL' : 'TOOL RESULT';
-    if (callEvent) label.classList.add(...toolTipClasses(name, card.result));
+    label.classList.add(...toolTipClasses(name, card.result));
     const toolName = document.createElement('span');
     toolName.className = 'tool-name';
     toolName.textContent = name;
@@ -413,6 +413,7 @@
   }
 
   function toolTipClasses(name, result) {
+    if (result && isToolError(result.response)) return ['tip-red'];
     if (name === 'validate') return [`tip-${validationTipState(result)}`];
     if (name === 'undo') return ['tip-orange'];
     if (name.startsWith('layer_') || name === 'clear_layer' || name === 'copy_layer') return ['tip-layer'];
