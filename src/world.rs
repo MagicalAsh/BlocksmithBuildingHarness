@@ -1388,14 +1388,9 @@ impl World {
         if composite.is_empty() {
             return err("cannot export an empty world; place some blocks first");
         }
-        let occ = occupied_bounds(&composite).expect("non-empty composite has bounds");
-        let min = [occ[0], occ[1], occ[2]];
-        let size = [
-            occ[3] - occ[0] + 1,
-            occ[4] - occ[1] + 1,
-            occ[5] - occ[2] + 1,
-        ];
-        let layout = SnapshotLayout::new(min, size, composite);
+        let block_count = composite.len();
+        let (layout, occ) =
+            SnapshotLayout::from_blocks(composite).expect("non-empty composite has bounds");
         let name = Path::new(path)
             .file_stem()
             .and_then(|s| s.to_str())
@@ -1406,7 +1401,7 @@ impl World {
         Ok(json!({
             "tool": "export_litematic",
             "path": path,
-            "blocks": self.composite().len(),
+            "blocks": block_count,
             "bounds": occ,
         }))
     }

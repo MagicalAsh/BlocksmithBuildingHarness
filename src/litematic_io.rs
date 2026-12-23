@@ -62,6 +62,26 @@ impl SnapshotLayout {
             blocks,
         }
     }
+
+    pub fn from_blocks(blocks: HashMap<Pos, String>) -> Option<(Self, [i32; 6])> {
+        let mut positions = blocks.keys();
+        let first = *positions.next()?;
+        let mut min = first;
+        let mut max = first;
+        for pos in positions {
+            for axis in 0..3 {
+                min[axis] = min[axis].min(pos[axis]);
+                max[axis] = max[axis].max(pos[axis]);
+            }
+        }
+        let bounds = [min[0], min[1], min[2], max[0], max[1], max[2]];
+        let size = [
+            max[0] - min[0] + 1,
+            max[1] - min[1] + 1,
+            max[2] - min[2] + 1,
+        ];
+        Some((Self::new(min, size, blocks), bounds))
+    }
 }
 
 impl Layout for SnapshotLayout {
@@ -107,6 +127,16 @@ pub fn write_litematic(path: &Path, name: &str, layout: &SnapshotLayout) -> Resu
     options.author = SCHEMATIC_AUTHOR.to_string();
     litematica::task::writer::write(layout, &options, file)
         .map_err(|e| format!("failed to write {}: {e}", path.display()))
+}
+
+/// Serialise `layout` as a `.litematic` document in memory.
+pub fn write_litematic_bytes(name: &str, layout: &SnapshotLayout) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    let mut options = WriteOptions::new(name, MINECRAFT_DATA_VERSION);
+    options.author = SCHEMATIC_AUTHOR.to_string();
+    litematica::task::writer::write(layout, &options, &mut bytes)
+        .map_err(|e| format!("failed to write schematic: {e}"))?;
+    Ok(bytes)
 }
 
 /// The world-space start corner of a parsed region, honouring a declared

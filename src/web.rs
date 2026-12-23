@@ -1,6 +1,7 @@
 //! Loopback-only browser front end for the build harness.
 
 use crate::io::{HarnessIo, IoFuture, SessionCancellation};
+use crate::litematic_io::{write_litematic_bytes, SnapshotLayout};
 use crate::session::{build_agent, fresh_world, run_session, SessionConfig, SessionError};
 use crate::tools::SharedWorld;
 use axum::body::Bytes;
@@ -730,38 +731,22 @@ fn paths_match(exported: &Path, configured: &Path) -> bool {
             && std::fs::canonicalize(exported).ok() == std::fs::canonicalize(configured).ok())
 }
 
-fn download_ready(
-    phase: &str,
-    exported: Option<&Path>,
-    configured: &Path,
-    file_exists: bool,
-) -> bool {
-    phase == "completed"
-        && file_exists
-        && exported.is_some_and(|path| paths_match(path, configured))
+fn download_ready(block_count: usize) -> bool {
+    block_count > 0
 }
 
 async fn state_handler(State(state): State<WebState>) -> Json<StateResponse> {
     let data = state.0.io.snapshot();
     let world = state.0.world.read().await.clone();
-    let (block_count, exported) = {
+    let block_count = {
         let world = world.lock().unwrap_or_else(PoisonError::into_inner);
-        (
-            world.composite().len(),
-            world.exported_path().map(Path::to_path_buf),
-        )
+        world.composite().len()
     };
-    let ready = download_ready(
-        &data.phase,
-        exported.as_deref(),
-        &state.0.output_path,
-        state.0.output_path.is_file(),
-    );
     Json(StateResponse {
         running: matches!(data.phase.as_str(), "running" | "stopping"),
         completed: data.phase == "completed",
         phase: data.phase,
-        download_ready: ready,
+        download_ready: download_ready(block_count),
         error: data.error,
         feedback_question: data.feedback_question,
         block_count,
@@ -950,23 +935,25 @@ async fn render_handler(
 }
 
 async fn download_handler(State(state): State<WebState>) -> Result<Response, ApiError> {
-    let data = state.0.io.snapshot();
     let world = state.0.world.read().await.clone();
-    let exported = exported_path(&world);
-    if !download_ready(
-        &data.phase,
-        exported.as_deref(),
-        &state.0.output_path,
-        state.0.output_path.is_file(),
-    ) {
+    let blocks = world
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .composite();
+    if !download_ready(blocks.len()) {
         return Err(ApiError(
             StatusCode::NOT_FOUND,
-            "no completed schematic is available for download".to_string(),
+            "no blocks are available for download; place some blocks first".to_string(),
         ));
     }
-    let bytes = tokio::fs::read(&state.0.output_path)
-        .await
-        .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    let bytes = tokio::task::spawn_blocking(move || {
+        let (layout, _) = SnapshotLayout::from_blocks(blocks)
+            .ok_or_else(|| "cannot download an empty world".to_string())?;
+        write_litematic_bytes("build", &layout)
+    })
+    .await
+    .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+    .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error))?;
     let mut response = bytes.into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -983,15 +970,42 @@ async fn download_handler(State(state): State<WebState>) -> Result<Response, Api
 mod tests {
     use super::*;
     use crate::world::World;
+    use std::sync::atomic::AtomicU64;
+
+    static NEXT_TEST_FILE: AtomicU64 = AtomicU64::new(0);
+
+    fn test_file_path(prefix: &str) -> PathBuf {
+        loop {
+            let id = NEXT_TEST_FILE.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "minecraft-build-harness-{prefix}-{}-{id}.litematic",
+                std::process::id()
+            ));
+            if !path.exists() {
+                return path;
+            }
+        }
+    }
+
+    fn read_downloaded_blocks(bytes: &[u8]) -> Vec<([i32; 3], String)> {
+        let path = test_file_path("downloaded");
+        std::fs::write(&path, bytes).unwrap();
+        let blocks =
+            crate::litematic_io::read_blocks(&path, &crate::litematic_io::RegionSelector::All)
+                .unwrap();
+        std::fs::remove_file(path).unwrap();
+        blocks
+    }
 
     fn test_state() -> WebState {
+        let output_path = test_file_path("configured-output");
         WebState(Arc::new(WebInner {
             world: RwLock::new(crate::tools::shared_world(World::new())),
             io: Arc::new(WebIo::new()),
             control: AsyncMutex::new(RunControl::default()),
             render_lock: AsyncMutex::new(()),
-            output_path: PathBuf::from("build.litematic"),
-            output_string: "build.litematic".to_string(),
+            output_string: output_path.to_string_lossy().into_owned(),
+            output_path,
             schematics_dir: "schematics".to_string(),
             model_name: "test-model".to_string(),
             max_turns: 1,
@@ -1362,33 +1376,111 @@ mod tests {
         .is_err());
     }
 
-    #[test]
-    fn download_is_available_only_for_completed_configured_export() {
-        let configured = Path::new("build.litematic");
-        assert!(download_ready(
-            "completed",
-            Some(configured),
-            configured,
-            true
-        ));
-        assert!(!download_ready(
-            "running",
-            Some(configured),
-            configured,
-            true
-        ));
-        assert!(!download_ready(
-            "completed",
-            Some(Path::new("other.litematic")),
-            configured,
-            true
-        ));
-        assert!(!download_ready(
-            "completed",
-            Some(configured),
-            configured,
-            false
-        ));
+    #[tokio::test]
+    async fn download_tracks_the_current_world_across_run_phases_and_resets() {
+        let state = test_state();
+        let world = state.0.world.read().await.clone();
+        world
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .place("stone", [-2, 1, 3])
+            .unwrap();
+
+        for phase in ["running", "error", "stopped", "completed"] {
+            state.0.io.set_phase(phase, None);
+            let Json(response) = state_handler(State(state.clone())).await;
+            assert!(response.download_ready, "download unavailable in {phase}");
+            assert_eq!(response.block_count, 1);
+        }
+
+        *state.0.world.write().await = crate::tools::shared_world(World::new());
+        state.0.io.reset();
+        let Json(response) = state_handler(State(state)).await;
+        assert!(!response.download_ready);
+        assert_eq!(response.block_count, 0);
+    }
+
+    #[tokio::test]
+    async fn download_serializes_a_fresh_snapshot_without_exporting_or_changing_output() {
+        let state = test_state();
+        let configured_path = state.0.output_path.clone();
+        let stale_output = b"stale configured schematic";
+        std::fs::write(&configured_path, stale_output).unwrap();
+        let world = state.0.world.read().await.clone();
+        {
+            let mut world = world.lock().unwrap_or_else(PoisonError::into_inner);
+            world.place("stone", [-2, 1, 3]).unwrap();
+            world.place("glass", [1, 2, 5]).unwrap();
+        }
+        state
+            .0
+            .io
+            .set_phase("error", Some("model failed".to_string()));
+
+        let response = download_handler(State(state.clone())).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_DISPOSITION],
+            "attachment; filename=\"build.litematic\""
+        );
+        let first = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let mut first_blocks = read_downloaded_blocks(&first);
+        first_blocks.sort();
+        assert_eq!(
+            first_blocks,
+            vec![
+                ([0, 0, 0], "minecraft:stone".to_string()),
+                ([3, 1, 2], "minecraft:glass".to_string())
+            ]
+        );
+
+        world
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .place("dirt", [2, 1, 3])
+            .unwrap();
+        let response = download_handler(State(state.clone())).await.unwrap();
+        let second = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_ne!(first, second);
+        let mut second_blocks = read_downloaded_blocks(&second);
+        second_blocks.sort();
+        assert_eq!(
+            second_blocks,
+            vec![
+                ([0, 0, 0], "minecraft:stone".to_string()),
+                ([3, 1, 2], "minecraft:glass".to_string()),
+                ([4, 0, 0], "minecraft:dirt".to_string()),
+            ]
+        );
+
+        assert_eq!(std::fs::read(&configured_path).unwrap(), stale_output);
+        assert!(world
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .exported_path()
+            .is_none());
+        assert_eq!(state.0.io.snapshot().phase, "error");
+        std::fs::remove_file(configured_path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn download_rejects_empty_world_even_when_a_stale_output_exists() {
+        let state = test_state();
+        std::fs::write(&state.0.output_path, b"stale output").unwrap();
+        let error = match download_handler(State(state.clone())).await {
+            Err(error) => error,
+            Ok(_) => panic!("empty world must not return a stale schematic"),
+        };
+        assert_eq!(error.0, StatusCode::NOT_FOUND);
+        assert_eq!(
+            std::fs::read(&state.0.output_path).unwrap(),
+            b"stale output"
+        );
+        std::fs::remove_file(&state.0.output_path).unwrap();
     }
 
     #[test]

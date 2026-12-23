@@ -93,10 +93,14 @@ next round; without queued direction it continues automatically. When the
 agent calls `request_feedback`, the question appears above the prompt field
 and the next submitted prompt is delivered as the answer, resuming the active
 agent turn. Select **Stop agent** to cancel the active run; the current world
-remains visible, and a later build starts a fresh world. Once the
-agent successfully exports to the configured output path, use **Download
-schematic**. Drag to orbit, right-drag (or Shift-drag) to pan, and scroll to
-zoom. The preview uses full cubes with flat block colours by default
+remains visible, and a later build starts a fresh world. As soon as the world
+contains blocks, **Download current schematic** creates a snapshot of the
+current composite, including partial builds; it remains available after a
+stop or agent error. This download does not call the agent's export tool,
+write the configured output file, or mark the run complete. The agent must
+still successfully call `export_litematic` to complete its run. Drag to orbit,
+right-drag (or Shift-drag) to pan, and scroll to zoom. The preview uses full
+cubes with flat block colours by default
 and resource-pack models/textures when available. It remains a visual
 approximation rather than a full Minecraft renderer. Camera movement is
 rendered locally at the browser's animation-frame rate; voxel data is
