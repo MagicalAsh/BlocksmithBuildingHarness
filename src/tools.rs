@@ -287,6 +287,14 @@ fn palette_schema() -> Value {
 
 /// Build every harness tool bound to `world`, reporting through `io`.
 pub fn all_tools(world: &SharedWorld, io: &Arc<dyn HarnessIo>) -> Vec<DynamicTool> {
+    tools_for_model(world, io, true)
+}
+
+pub(crate) fn tools_for_model(
+    world: &SharedWorld,
+    io: &Arc<dyn HarnessIo>,
+    render_available: bool,
+) -> Vec<DynamicTool> {
     let mut tools = Vec::new();
 
     tools.push(make_feedback_tool(io));
@@ -663,7 +671,11 @@ pub fn all_tools(world: &SharedWorld, io: &Arc<dyn HarnessIo>) -> Vec<DynamicToo
     ));
 
     #[cfg(feature = "render")]
-    tools.push(make_render_tool(world, io));
+    if render_available {
+        tools.push(make_render_tool(world, io));
+    }
+    #[cfg(not(feature = "render"))]
+    let _ = render_available;
 
     tools
 }

@@ -214,7 +214,9 @@ The offscreen `render` tool is opt-in and is not included in the default
 build. Enable it with `cargo run --features render` (or add
 `--features render` to a Cargo build/test command). It returns a PNG image
 alongside a JSON summary, so the configured model endpoint must accept
-image inputs for the model to inspect the result. Native capture requires a
+image inputs for the model to inspect the result. The harness registers the
+tool only when Rig's model spec says the selected model accepts image input;
+models without a known spec are treated as text-only. Native capture requires a
 working `wgpu` graphics adapter (a hardware or supported software adapter);
 adapter and capture failures are reported as tool errors.
 

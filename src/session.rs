@@ -82,7 +82,15 @@ pub struct SessionConfig {
 
 /// The system prompt describing the world, the rules, and the finish line.
 pub fn system_prompt(export_path: &str, schematics_dir: &str) -> String {
-    let render_line = if cfg!(feature = "render") {
+    system_prompt_with_render(export_path, schematics_dir, false)
+}
+
+fn system_prompt_with_render(
+    export_path: &str,
+    schematics_dir: &str,
+    render_available: bool,
+) -> String {
+    let render_line = if render_available {
         "- If a render tool is available, use render(camera_pos, yaw, pitch) to visually check the build before finishing; yaw 0 faces -Z, positive pitch looks up.\n\
          "
     } else {
@@ -123,6 +131,14 @@ pub fn system_prompt(export_path: &str, schematics_dir: &str) -> String {
         schematics_dir = schematics_dir,
         export_path = export_path,
     )
+}
+
+fn model_supports_image_input(spec: Option<&rig::catalog::ModelSpec>) -> bool {
+    spec.is_some_and(|spec| spec.input.image)
+}
+
+fn render_available(spec: Option<&rig::catalog::ModelSpec>) -> bool {
+    cfg!(feature = "render") && model_supports_image_input(spec)
 }
 
 /// Build the rig agent bound to the shared world and IO seam.
@@ -171,9 +187,16 @@ pub fn build_agent_with_settings(
     thinking_effort: ThinkingEffort,
     temperature: Option<f64>,
 ) -> Agent {
-    let builder = AgentBuilder::new(model)
-        .name("minecraft-builder")
-        .preamble(system_prompt(export_path, schematics_dir));
+    let model = model.into();
+    let render_available = render_available(model.spec());
+    let builder =
+        AgentBuilder::new(model)
+            .name("minecraft-builder")
+            .preamble(system_prompt_with_render(
+                export_path,
+                schematics_dir,
+                render_available,
+            ));
     let builder = match thinking_effort.options() {
         Some(options) => builder.options(options),
         None => builder,
@@ -185,7 +208,7 @@ pub fn build_agent_with_settings(
     };
     builder
         .add_hook(UsageHook(Arc::clone(io)))
-        .dynamic_tools(crate::tools::all_tools(world, io))
+        .dynamic_tools(crate::tools::tools_for_model(world, io, render_available))
         .build()
 }
 
@@ -486,10 +509,35 @@ mod tests {
         assert!(p.contains("out.litematic"));
         assert!(p.contains("request_feedback(question)"));
         assert!(p.contains("-64"));
-        #[cfg(feature = "render")]
-        assert!(p.contains("render(camera_pos, yaw, pitch)"));
-        #[cfg(not(feature = "render"))]
         assert!(!p.contains("render(camera_pos, yaw, pitch)"));
+    }
+
+    #[test]
+    fn model_image_capability_controls_prompt_and_render_tool_registration() {
+        let provider = rig::providers::registry::ProviderId::catalog("openai").unwrap();
+        let text_spec = rig::catalog::ModelSpec::new(provider, "text-model");
+        let mut image_spec = rig::catalog::ModelSpec::new(provider, "image-model");
+        image_spec.input.image = true;
+        let world = crate::tools::shared_world(World::new());
+        let io: Arc<dyn HarnessIo> = Arc::new(crate::io::NullIo::default());
+
+        for (spec, supports_images) in [
+            (Some(&image_spec), true),
+            (Some(&text_spec), false),
+            (None, false),
+        ] {
+            assert_eq!(model_supports_image_input(spec), supports_images);
+            let render_available = render_available(spec);
+            let prompt = system_prompt_with_render("out.litematic", "schematics", render_available);
+            assert_eq!(
+                prompt.contains("render(camera_pos, yaw, pitch)"),
+                render_available
+            );
+
+            let tools = crate::tools::tools_for_model(&world, &io, render_available);
+            let has_render = tools.iter().any(|tool| tool.name().as_str() == "render");
+            assert_eq!(has_render, render_available);
+        }
     }
 
     #[test]
