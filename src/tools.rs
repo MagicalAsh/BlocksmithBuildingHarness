@@ -762,6 +762,11 @@ fn make_render_tool(world: &SharedWorld, io: &Arc<dyn HarnessIo>) -> DynamicTool
                     }
                 };
                 let (scene, blocks) = render_snapshot(&world);
+                if blocks == 0 {
+                    let message = "render scene contains no blocks";
+                    report_render_error(io.as_ref(), message);
+                    return Err(ToolExecutionError::other(message.to_string()));
+                }
                 let camera_pos = camera.position;
                 let yaw = camera.yaw_degrees;
                 let pitch = camera.pitch_degrees;
@@ -1067,6 +1072,80 @@ mod tests {
         assert_eq!(
             io.0.lock().unwrap().as_ref(),
             Some(&json!({"error": "invalid render dimensions"}))
+        );
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test]
+    async fn render_tool_rejects_empty_and_disabled_only_composites() {
+        #[derive(Default)]
+        struct RecordingIo(Mutex<Option<Value>>);
+
+        impl HarnessIo for RecordingIo {
+            fn on_tool_call(&self, _tool: &str, _args: &Value) {}
+            fn on_tool_result(&self, _tool: &str, result: &Value) {
+                *self.0.lock().unwrap() = Some(result.clone());
+            }
+            fn on_assistant_text(&self, _text: &str) {}
+            fn read_line(&self, _prompt: &str) -> Option<String> {
+                None
+            }
+            fn request_feedback(&self, _question: &str) -> IoFuture<'_, Option<String>> {
+                Box::pin(async { None })
+            }
+            fn cancel_session(&self) {}
+            fn session_cancelled(&self) -> IoFuture<'_, ()> {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        let empty_world = World::new();
+        let mut disabled_layer_world = World::new();
+        disabled_layer_world.layer_create("l1").unwrap();
+        disabled_layer_world.layer_select("l1").unwrap();
+        disabled_layer_world.place("stone", [0, 0, 0]).unwrap();
+        disabled_layer_world.layer_set_enabled("l1", false).unwrap();
+
+        for world in [empty_world, disabled_layer_world] {
+            let world = shared_world(world);
+            let io_state = Arc::new(RecordingIo::default());
+            let io: Arc<dyn HarnessIo> = io_state.clone();
+            let tool = make_render_tool(&world, &io);
+            let result = tool
+                .run(json!({"camera_pos": [0, 3, 6], "yaw": 0, "pitch": -20}))
+                .await;
+
+            let error = match result {
+                Err(error) => error,
+                Ok(_) => panic!("expected render to reject an empty composite"),
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains("render scene contains no blocks"),
+                "{error}"
+            );
+            assert_eq!(
+                io_state.0.lock().unwrap().as_ref(),
+                Some(&json!({"error": "render scene contains no blocks"}))
+            );
+        }
+
+        let world = shared_world(World::new());
+        let io_state = Arc::new(RecordingIo::default());
+        let io: Arc<dyn HarnessIo> = io_state.clone();
+        let tool = make_render_tool(&world, &io);
+        let result = tool.run(json!({"camera_pos": [0, 3, 6], "yaw": 0})).await;
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => panic!("expected missing pitch to be rejected"),
+        };
+        assert!(error
+            .to_string()
+            .contains("argument 'pitch' must be a number"));
+        assert_eq!(
+            io_state.0.lock().unwrap().as_ref(),
+            Some(&json!({"error": "argument 'pitch' must be a number"}))
         );
     }
 

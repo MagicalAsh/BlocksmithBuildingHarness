@@ -218,7 +218,9 @@ image inputs for the model to inspect the result. The harness registers the
 tool only when Rig's model spec says the selected model accepts image input;
 models without a known spec are treated as text-only. Native capture requires a
 working `wgpu` graphics adapter (a hardware or supported software adapter);
-adapter and capture failures are reported as tool errors.
+adapter and capture failures are reported as tool errors. The tool also returns
+an error when the enabled-layer composite contains no blocks, including when
+blocks exist only in disabled layers.
 
 Call `render` with `camera_pos: [x,y,z]`, `yaw`, and `pitch`; optional
 `width` and `height` default to 512 and must each be in `16..=2048`.
