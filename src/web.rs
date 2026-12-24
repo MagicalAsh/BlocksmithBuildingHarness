@@ -3,7 +3,7 @@
 use crate::io::{HarnessIo, IoFuture, SessionCancellation, UsageTotals};
 use crate::litematic_io::{write_litematic_bytes, SnapshotLayout};
 use crate::session::{
-    build_agent_with_thinking, fresh_world, run_session, SessionConfig, SessionError,
+    build_agent_with_settings, fresh_world, run_session, SessionConfig, SessionError,
     ThinkingEffort,
 };
 use crate::tools::SharedWorld;
@@ -15,7 +15,9 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use minecraft_render::{block_rgb, render_to_png_with_pack, CameraSpec, RenderScene, ResourcePack};
+use rig::catalog::{Catalog, Sampling};
 use rig::providers::openai::{OpenAI, OpenAIConfig};
+use rig::providers::registry::ProviderId;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{HashSet, VecDeque};
@@ -499,6 +501,8 @@ struct PromptRequest {
     thinking_effort: ThinkingEffort,
     #[serde(default)]
     model: Option<String>,
+    #[serde(default)]
+    temperature: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -519,6 +523,26 @@ struct ModelsResponse {
 struct ModelChoice {
     id: String,
     name: String,
+}
+
+#[derive(Default, Deserialize)]
+struct ModelCapabilitiesQuery {
+    model: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SamplingSupport {
+    Any,
+    ReasoningOff,
+    Never,
+    Unknown,
+}
+
+#[derive(Serialize)]
+struct ModelCapabilitiesResponse {
+    model: String,
+    sampling: SamplingSupport,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -636,6 +660,7 @@ pub async fn serve_with_resource_pack(
         .route("/app.js", get(script))
         .route("/api/state", get(state_handler))
         .route("/api/models", get(models_handler))
+        .route("/api/model-capabilities", get(model_capabilities_handler))
         .route("/api/events/{id}/affected", get(affected_handler))
         .route("/api/scene", get(scene_handler))
         .route(
@@ -887,6 +912,16 @@ fn validate_model_id(model: Option<String>) -> Result<Option<String>, String> {
     Ok(Some(model.to_string()))
 }
 
+fn validate_temperature(temperature: Option<f64>) -> Result<Option<f64>, String> {
+    let Some(temperature) = temperature else {
+        return Ok(None);
+    };
+    if !temperature.is_finite() || !(0.0..=1.5).contains(&temperature) {
+        return Err("temperature must be between 0 and 1.5".to_string());
+    }
+    Ok(Some(temperature))
+}
+
 fn validate_render_query(query: RenderQuery) -> Result<(CameraSpec, u32, u32), String> {
     if !(-2048..=2048).contains(&query.x)
         || !(-2048..=2048).contains(&query.y)
@@ -997,6 +1032,33 @@ async fn models_handler(State(state): State<WebState>) -> Json<ModelsResponse> {
             error: Some(error.to_string()),
         }),
     }
+}
+
+fn sampling_support(model: &str) -> SamplingSupport {
+    let sampling = ProviderId::catalog("openai")
+        .and_then(|provider| Catalog::builtin().get(provider, model))
+        .and_then(|resolved| resolved.spec.sampling);
+    classify_sampling(sampling)
+}
+
+fn classify_sampling(sampling: Option<Sampling>) -> SamplingSupport {
+    match sampling {
+        Some(Sampling::Any) => SamplingSupport::Any,
+        Some(Sampling::ReasoningOff) => SamplingSupport::ReasoningOff,
+        Some(Sampling::Never) => SamplingSupport::Never,
+        _ => SamplingSupport::Unknown,
+    }
+}
+
+async fn model_capabilities_handler(
+    State(state): State<WebState>,
+    Query(query): Query<ModelCapabilitiesQuery>,
+) -> Result<Json<ModelCapabilitiesResponse>, ApiError> {
+    let model = validate_model_id(query.model)
+        .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?
+        .unwrap_or_else(|| state.0.model_name.clone());
+    let sampling = sampling_support(&model);
+    Ok(Json(ModelCapabilitiesResponse { model, sampling }))
 }
 
 async fn list_model_choices(provider: OpenAI) -> Result<Vec<ModelChoice>, &'static str> {
@@ -1112,6 +1174,8 @@ async fn prompt_handler(
         };
     }
 
+    let temperature = validate_temperature(request.temperature)
+        .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
     let model_name = validate_model_id(request.model)
         .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?
         .unwrap_or_else(|| state.0.model_name.clone());
@@ -1120,13 +1184,14 @@ async fn prompt_handler(
         .client();
     let world = fresh_world(&state.0.schematics_dir);
     let io: Arc<dyn HarnessIo> = state.0.io.clone();
-    let agent = build_agent_with_thinking(
+    let agent = build_agent_with_settings(
         provider.chat(&model_name),
         &world,
         &io,
         &state.0.output_string,
         &state.0.schematics_dir,
         request.thinking_effort,
+        temperature,
     );
     let config = SessionConfig {
         initial_prompt: prompt.clone(),
@@ -1338,12 +1403,14 @@ mod tests {
     struct MockCompletionConfig {
         reject_streaming: bool,
         usage: serde_json::Value,
+        requests: Arc<Mutex<Vec<serde_json::Value>>>,
     }
 
     async fn mock_chat_completion(
         State(config): State<Arc<MockCompletionConfig>>,
         Json(request): Json<serde_json::Value>,
     ) -> Response {
+        config.requests.lock().unwrap().push(request.clone());
         if request["stream"].as_bool().unwrap_or(false) {
             if config.reject_streaming {
                 return StatusCode::BAD_REQUEST.into_response();
@@ -1415,10 +1482,16 @@ mod tests {
     async fn start_mock_completion_server(
         reject_streaming: bool,
         usage: serde_json::Value,
-    ) -> (String, tokio::task::JoinHandle<()>) {
+    ) -> (
+        String,
+        tokio::task::JoinHandle<()>,
+        Arc<Mutex<Vec<serde_json::Value>>>,
+    ) {
+        let requests = Arc::new(Mutex::new(Vec::new()));
         let config = Arc::new(MockCompletionConfig {
             reject_streaming,
             usage,
+            requests: Arc::clone(&requests),
         });
         let app = Router::new()
             .route("/v1/chat/completions", post(mock_chat_completion))
@@ -1428,7 +1501,7 @@ mod tests {
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        (format!("http://{address}/v1/"), server)
+        (format!("http://{address}/v1/"), server, requests)
     }
 
     async fn start_agent_until_feedback(
@@ -1436,18 +1509,36 @@ mod tests {
         base_url: &str,
         model_name: &str,
     ) -> tokio::task::JoinHandle<Result<PathBuf, SessionError>> {
+        start_agent_with_settings_until_feedback(
+            state,
+            base_url,
+            model_name,
+            ThinkingEffort::Default,
+            None,
+        )
+        .await
+    }
+
+    async fn start_agent_with_settings_until_feedback(
+        state: &WebState,
+        base_url: &str,
+        model_name: &str,
+        thinking_effort: ThinkingEffort,
+        temperature: Option<f64>,
+    ) -> tokio::task::JoinHandle<Result<PathBuf, SessionError>> {
         let world = state.0.world.read().await.clone();
         let io: Arc<dyn HarnessIo> = state.0.io.clone();
         let provider = OpenAIConfig::new("test-key")
             .with_base_url(base_url.to_string())
             .client();
-        let agent = build_agent_with_thinking(
+        let agent = build_agent_with_settings(
             provider.chat(model_name),
             &world,
             &io,
             &state.0.output_string,
             &state.0.schematics_dir,
-            ThinkingEffort::Default,
+            thinking_effort,
+            temperature,
         );
         let config = SessionConfig {
             initial_prompt: "Build a small house.".to_string(),
@@ -1681,6 +1772,7 @@ mod tests {
             serde_json::from_str::<PromptRequest>(r#"{"prompt":"build a tower"}"#).unwrap();
         assert_eq!(default.thinking_effort, ThinkingEffort::Default);
         assert!(default.model.is_none());
+        assert!(default.temperature.is_none());
 
         let selected = serde_json::from_str::<PromptRequest>(
             r#"{"prompt":"build a tower","model":"vendor/model:latest"}"#,
@@ -1705,6 +1797,96 @@ mod tests {
             r#"{"prompt":"build a tower","thinking_effort":"maximum"}"#
         )
         .is_err());
+    }
+
+    #[test]
+    fn sampling_capabilities_map_catalog_facts_without_guessing() {
+        assert_eq!(classify_sampling(Some(Sampling::Any)), SamplingSupport::Any);
+        assert_eq!(
+            classify_sampling(Some(Sampling::ReasoningOff)),
+            SamplingSupport::ReasoningOff
+        );
+        assert_eq!(
+            classify_sampling(Some(Sampling::Never)),
+            SamplingSupport::Never
+        );
+        assert_eq!(classify_sampling(None), SamplingSupport::Unknown);
+        assert_eq!(
+            sampling_support("unlisted-test-model"),
+            SamplingSupport::Unknown
+        );
+        let provider = ProviderId::catalog("openai").unwrap();
+        let expected = Catalog::builtin()
+            .get(provider, "gpt-4o-mini")
+            .unwrap()
+            .spec
+            .sampling;
+        assert_eq!(sampling_support("gpt-4o-mini"), classify_sampling(expected));
+        assert_eq!(sampling_support("gpt-4o-mini"), SamplingSupport::Any);
+    }
+
+    #[tokio::test]
+    async fn model_capabilities_use_default_or_selected_model() {
+        let state = test_state();
+        let Json(default) = model_capabilities_handler(
+            State(state.clone()),
+            Query(ModelCapabilitiesQuery::default()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(default.model, "test-model");
+        assert_eq!(default.sampling, SamplingSupport::Unknown);
+        let Json(selected) = model_capabilities_handler(
+            State(state),
+            Query(ModelCapabilitiesQuery {
+                model: Some("gpt-4o-mini".into()),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(selected.model, "gpt-4o-mini");
+        assert_eq!(selected.sampling, sampling_support("gpt-4o-mini"));
+        let json = serde_json::to_value(selected).unwrap();
+        assert!(json["sampling"].is_string());
+    }
+
+    #[test]
+    fn temperature_validation_accepts_range_and_rejects_invalid_values() {
+        assert_eq!(validate_temperature(None).unwrap(), None);
+        assert_eq!(validate_temperature(Some(0.0)).unwrap(), Some(0.0));
+        assert_eq!(validate_temperature(Some(1.5)).unwrap(), Some(1.5));
+        assert_eq!(validate_temperature(Some(0.7)).unwrap(), Some(0.7));
+        assert!(validate_temperature(Some(-0.1)).is_err());
+        assert!(validate_temperature(Some(1.6)).is_err());
+        assert!(validate_temperature(Some(f64::NAN)).is_err());
+        assert!(validate_temperature(Some(f64::INFINITY)).is_err());
+
+        let selected = serde_json::from_str::<PromptRequest>(
+            r#"{"prompt":"build a tower","temperature":1.2}"#,
+        )
+        .unwrap();
+        assert_eq!(selected.temperature, Some(1.2));
+    }
+
+    #[tokio::test]
+    async fn invalid_temperature_is_rejected_before_starting_a_build() {
+        let state = test_state();
+        let error = match prompt_handler(
+            State(state.clone()),
+            Json(PromptRequest {
+                prompt: "build a tower".to_string(),
+                thinking_effort: ThinkingEffort::Default,
+                model: None,
+                temperature: Some(1.6),
+            }),
+        )
+        .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("out-of-range temperature should be rejected"),
+        };
+        assert_eq!(error.0, StatusCode::BAD_REQUEST);
+        assert_eq!(state.0.io.snapshot().phase, "idle");
     }
 
     #[test]
@@ -1897,6 +2079,7 @@ mod tests {
                 prompt: "add a doorway".to_string(),
                 thinking_effort: ThinkingEffort::High,
                 model: Some("ignored-model".to_string()),
+                temperature: Some(1.3),
             }),
         )
         .await
@@ -1909,7 +2092,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn thinking_effort_on_active_prompt_remains_a_direction() {
+    async fn model_settings_on_active_prompt_remain_a_direction() {
         let state = test_state();
         mark_run_active(&state).await;
 
@@ -1919,6 +2102,7 @@ mod tests {
                 prompt: "add a porch".to_string(),
                 thinking_effort: ThinkingEffort::High,
                 model: Some("ignored-model".to_string()),
+                temperature: Some(1.6),
             }),
         )
         .await
@@ -2327,8 +2511,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn selected_temperature_reaches_the_model_request() {
+        let (base_url, server, requests) = start_mock_completion_server(
+            false,
+            json!({"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14}),
+        )
+        .await;
+        let state = test_state();
+        let mut run = start_agent_with_settings_until_feedback(
+            &state,
+            &base_url,
+            "gpt-4o-mini",
+            ThinkingEffort::Default,
+            Some(0.9),
+        )
+        .await;
+        wait_for_feedback(&mut run, &state).await;
+
+        let request = requests.lock().unwrap()[0].clone();
+        assert_eq!(request["temperature"], 0.9);
+
+        run.abort();
+        let _ = run.await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn selected_thinking_effort_reaches_a_reasoning_model_request() {
+        let (base_url, server, requests) = start_mock_completion_server(
+            false,
+            json!({"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14}),
+        )
+        .await;
+        let state = test_state();
+        let mut run = start_agent_with_settings_until_feedback(
+            &state,
+            &base_url,
+            "o3-mini",
+            ThinkingEffort::High,
+            None,
+        )
+        .await;
+        wait_for_feedback(&mut run, &state).await;
+
+        let request = requests.lock().unwrap()[0].clone();
+        assert_eq!(request["reasoning_effort"], "high");
+        assert!(request.get("temperature").is_none());
+
+        run.abort();
+        let _ = run.await;
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn streamed_completion_updates_web_cost_while_feedback_tool_is_waiting() {
-        let (base_url, server) = start_mock_completion_server(
+        let (base_url, server, requests) = start_mock_completion_server(
             false,
             json!({"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14}),
         )
@@ -2336,6 +2573,8 @@ mod tests {
         let state = test_state();
         let mut run = start_agent_until_feedback(&state, &base_url, "gpt-4o-mini").await;
         wait_for_feedback(&mut run, &state).await;
+
+        assert!(requests.lock().unwrap()[0].get("temperature").is_none());
 
         let Json(response) = state_handler(State(state.clone())).await;
         assert!(response.running);
@@ -2357,7 +2596,7 @@ mod tests {
 
     #[tokio::test]
     async fn unary_fallback_updates_web_tokens_and_keeps_missing_cost_unavailable() {
-        let (base_url, server) = start_mock_completion_server(
+        let (base_url, server, requests) = start_mock_completion_server(
             true,
             json!({"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14}),
         )
@@ -2365,6 +2604,12 @@ mod tests {
         let state = test_state();
         let mut run = start_agent_until_feedback(&state, &base_url, "unlisted-test-model").await;
         wait_for_feedback(&mut run, &state).await;
+
+        assert!(requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|request| request.get("temperature").is_none()));
 
         let Json(response) = state_handler(State(state.clone())).await;
         assert!(response.running);

@@ -102,6 +102,14 @@ button, textarea, select { font: inherit; }
 .thinking-control label { flex: none; margin: 0; }
 .thinking-control select { min-width: 0; min-height: 36px; flex: 1; padding: 7px 9px; border: 1px solid rgba(215,229,202,.13); border-radius: 6px; outline: none; background: #101510; color: var(--ink); font: var(--form-control-size) 'DM Sans', sans-serif; }
 .thinking-control select:focus { border-color: rgba(196,240,111,.65); box-shadow: 0 0 0 3px rgba(196,240,111,.07); }
+.temperature-control { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 8px 9px; margin-top: 11px; }
+.temperature-control[hidden] { display: none; }
+.temperature-control label { margin: 0; }
+.temperature-control > div { display: flex; min-width: 0; align-items: center; gap: 10px; }
+.temperature-control input { min-width: 0; flex: 1; accent-color: var(--green); cursor: pointer; }
+.temperature-control output { min-width: 3.2em; color: var(--ink); font: 12px var(--mono); text-align: right; }
+.temperature-status { margin: 11px 0 0; color: var(--muted); font-size: 12px; }
+.temperature-status[hidden] { display: none; }
 .model-control { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 7px 9px; margin-top: 11px; }
 .model-control label { margin: 0; }
 .model-control input { min-width: 0; min-height: 36px; padding: 7px 9px; border: 1px solid rgba(215,229,202,.13); border-radius: 6px; outline: none; background: #101510; color: var(--ink); font: var(--form-control-size) 'DM Sans', sans-serif; }

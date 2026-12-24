@@ -52,6 +52,14 @@
               <option value="high">High</option>
             </select>
           </div>
+          <div class="temperature-control" hidden>
+            <label for="temperature">TEMPERATURE</label>
+            <div>
+              <input id="temperature" name="temperature" type="range" min="0" max="1.5" step="0.1" value="0.2">
+              <output id="temperature-value" for="temperature">0.2</output>
+            </div>
+          </div>
+          <p id="temperature-status" class="temperature-status" role="status">Temperature support is being checked.</p>
           <div class="model-control">
             <label for="model-id">MODEL</label>
             <input id="model-id" name="model" type="text" list="provider-models" maxlength="256" placeholder="default (loading…)" aria-describedby="model-status" autocomplete="off">

@@ -106,13 +106,22 @@ listed by the configured provider and also accepts a manually entered model ID;
 leave it blank to use `MODEL`. Listing is provider-dependent, and if it is
 unavailable, manual model IDs remain available. Model credentials stay on the
 server. A selected model applies only to a new build, not queued directions or
-an active run. Thinking effort's default leaves the model endpoint in control,
-while **Off**, **Low**, **Medium**, and **High** request the
+an active run. The **Temperature** slider ranges from `0` to `1.5` in `0.1`
+increments and defaults to `0.2`. It appears when Rig's OpenAI model catalog
+indicates sampling is supported, including models that support it only when
+thinking is explicitly **Off**. If support is unknown or unavailable, the
+slider is hidden and no temperature is sent, so the provider default applies.
+Selected settings apply only to a new build.
+Thinking effort's default leaves the model endpoint in control, while **Off**,
+**Low**, **Medium**, and **High** request the
 corresponding OpenAI-compatible reasoning effort (`Off` is sent as `none`).
 Thinking-effort support depends on the configured model endpoint; unsupported
-settings are reported as build errors. The build log shows only reasoning text the
-configured provider explicitly returns: streamed reasoning updates as it
-arrives, while a provider-supplied summary appears when the response completes.
+settings are reported as build errors. Catalog facts may be incomplete or stale,
+and OpenAI-compatible local servers or gateways can differ from OpenAI's models;
+supported temperature values may also vary, and provider errors are reported.
+The build log shows only reasoning text the
+configured provider explicitly returns: streamed reasoning updates as it arrives,
+while a provider-supplied summary appears when the response completes.
 Some providers and models expose no reasoning content. Focus the world view
 and hold W/A/S/D to fly through it in noclip; W/S follow the view direction,
 including its vertical angle, while A/D strafe. Drag to orbit, right-drag (or

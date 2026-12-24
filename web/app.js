@@ -3,6 +3,10 @@
   const promptBox = document.querySelector('#prompt');
   const inputTabs = [...document.querySelectorAll('.prompt-tab')];
   const thinkingEffort = document.querySelector('#thinking-effort');
+  const temperatureControl = document.querySelector('.temperature-control');
+  const temperatureStatus = document.querySelector('#temperature-status');
+  const temperature = document.querySelector('#temperature');
+  const temperatureValue = document.querySelector('#temperature-value');
   const modelInput = document.querySelector('#model-id');
   const modelOptions = document.querySelector('#provider-models');
   const modelStatus = document.querySelector('#model-status');
@@ -51,6 +55,9 @@
   let runStopping = false;
   let highlightedEvent = null;
   let highlightSequence = 0;
+  let samplingSupport = 'unknown';
+  let capabilitySequence = 0;
+  let capabilityTimer = 0;
 
   function errorText(error, fallback) {
     return (error && error.message) || (typeof error === 'string' && error) || fallback;
@@ -64,6 +71,45 @@
       document.getElementById(inputTab.getAttribute('aria-controls')).hidden = !selected;
     }
     if (focus) tab.focus();
+  }
+
+  function updateTemperatureVisibility() {
+    const supported = samplingSupport === 'any'
+      || (samplingSupport === 'reasoning_off' && thinkingEffort.value === 'off');
+    temperatureControl.hidden = !supported;
+    temperature.disabled = !supported;
+    temperatureStatus.hidden = supported;
+    if (samplingSupport === 'reasoning_off') {
+      temperatureStatus.textContent = 'Temperature is available when model thinking is off.';
+    } else if (samplingSupport === 'never') {
+      temperatureStatus.textContent = 'This model does not support temperature.';
+    } else {
+      temperatureStatus.textContent = 'Temperature support is unknown; using provider default.';
+    }
+  }
+
+  function requestModelCapabilities() {
+    const sequence = ++capabilitySequence;
+    clearTimeout(capabilityTimer);
+    samplingSupport = 'unknown';
+    updateTemperatureVisibility();
+    const model = modelInput.value.trim();
+    capabilityTimer = setTimeout(async () => {
+      try {
+        const query = model ? `?${new URLSearchParams({ model })}` : '';
+        const response = await fetch(`/api/model-capabilities${query}`, { cache: 'no-store' });
+        await checkResponse(response, 'Could not check model capabilities');
+        const body = await response.json();
+        if (sequence !== capabilitySequence) return;
+        samplingSupport = body.sampling;
+        updateTemperatureVisibility();
+      } catch (_) {
+        if (sequence === capabilitySequence) {
+          samplingSupport = 'unknown';
+          updateTemperatureVisibility();
+        }
+      }
+    }, 150);
   }
 
   async function loadModels() {
@@ -665,6 +711,12 @@
     });
   }
 
+  temperature.addEventListener('input', () => {
+    temperatureValue.value = Number(temperature.value).toFixed(1);
+  });
+  thinkingEffort.addEventListener('change', updateTemperatureVisibility);
+  modelInput.addEventListener('input', requestModelCapabilities);
+
   form.addEventListener('submit', async event => {
     event.preventDefault();
     if (runStopping) return;
@@ -684,6 +736,7 @@
         body: JSON.stringify({
           prompt,
           thinking_effort: thinkingEffort.value,
+          temperature: temperatureControl.hidden ? null : Number(temperature.value),
           model: modelInput.value.trim() || null,
         }),
       });
@@ -781,6 +834,7 @@
     requestDraw();
   }, { passive: false });
 
+  requestModelCapabilities();
   loadModels();
   pollState();
   window.setInterval(pollState, 1100);

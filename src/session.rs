@@ -151,12 +151,37 @@ pub fn build_agent_with_thinking(
     schematics_dir: &str,
     thinking_effort: ThinkingEffort,
 ) -> Agent {
+    build_agent_with_settings(
+        model,
+        world,
+        io,
+        export_path,
+        schematics_dir,
+        thinking_effort,
+        (thinking_effort == ThinkingEffort::Default).then_some(0.2),
+    )
+}
+
+pub fn build_agent_with_settings(
+    model: impl Into<rig::DynModel<rig::operation::Completion>>,
+    world: &SharedWorld,
+    io: &Arc<dyn HarnessIo>,
+    export_path: &str,
+    schematics_dir: &str,
+    thinking_effort: ThinkingEffort,
+    temperature: Option<f64>,
+) -> Agent {
     let builder = AgentBuilder::new(model)
         .name("minecraft-builder")
         .preamble(system_prompt(export_path, schematics_dir));
     let builder = match thinking_effort.options() {
         Some(options) => builder.options(options),
-        None => builder.temperature(0.2),
+        None => builder,
+    };
+    let builder = if let Some(temperature) = temperature {
+        builder.temperature(temperature)
+    } else {
+        builder
     };
     builder
         .add_hook(UsageHook(Arc::clone(io)))
