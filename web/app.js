@@ -5,7 +5,7 @@
   const thinkingEffort = document.querySelector('#thinking-effort');
   const modelInput = document.querySelector('#model-id');
   const modelOptions = document.querySelector('#provider-models');
-  const modelHint = document.querySelector('#model-hint');
+  const modelStatus = document.querySelector('#model-status');
   const promptLabel = document.querySelector('#prompt-label');
   const feedbackQuestion = document.querySelector('#feedback-question');
   const stopButton = document.querySelector('#stop');
@@ -19,9 +19,7 @@
   const download = document.querySelector('#download');
   const renderMessage = document.querySelector('#render-message');
   const renderError = document.querySelector('#render-error');
-  const renderStatus = document.querySelector('#render-status');
   const usageStatus = document.querySelector('#usage-status');
-  const renderIndicator = document.querySelector('.render-indicator');
   const viewport = document.querySelector('#viewport');
   const resourcePackInput = document.querySelector('#resource-pack-file');
   const resourcePackStatus = document.querySelector('#resource-pack-status');
@@ -73,7 +71,10 @@
       const response = await fetch('/api/models');
       await checkResponse(response, 'Could not load models');
       const body = await response.json();
-      const defaultModel = typeof body.configured_model === 'string' ? body.configured_model : 'configured model';
+      const defaultModel = typeof body.configured_model === 'string' && body.configured_model
+        ? body.configured_model
+        : 'configured model';
+      modelInput.placeholder = `default (${defaultModel})`;
       const options = document.createDocumentFragment();
       for (const model of Array.isArray(body.models) ? body.models : []) {
         if (typeof model.id !== 'string' || !model.id) continue;
@@ -83,33 +84,30 @@
         options.append(option);
       }
       modelOptions.replaceChildren(options);
-      modelHint.textContent = body.error
-        ? `${body.error} Applies to the next build; blank uses ${defaultModel}.`
-        : `Choose a listed model or enter an ID. Applies to the next build; blank uses ${defaultModel}.`;
-      modelHint.classList.toggle('error', Boolean(body.error));
+      if (typeof body.error === 'string' && body.error) {
+        modelStatus.textContent = body.error;
+        modelStatus.hidden = false;
+        modelStatus.classList.add('error');
+      } else {
+        modelStatus.textContent = '';
+        modelStatus.hidden = true;
+        modelStatus.classList.remove('error');
+      }
     } catch (error) {
-      modelHint.textContent = `${errorText(error, 'Model listing unavailable; enter an ID manually.')} Applies to the next build; blank uses the configured model.`;
-      modelHint.classList.add('error');
+      modelInput.placeholder = 'default (configured model)';
+      modelStatus.textContent = errorText(error, 'Model listing unavailable');
+      modelStatus.hidden = false;
+      modelStatus.classList.add('error');
     }
   }
 
   function setRenderError(message) {
     renderError.textContent = message;
     renderError.classList.add('visible');
-    renderStatus.textContent = 'Renderer unavailable';
-    renderIndicator.classList.remove('busy');
-    renderIndicator.classList.add('error');
   }
 
   function clearRenderError() {
     renderError.classList.remove('visible');
-    renderIndicator.classList.remove('error');
-  }
-
-  function updateRenderStatus() {
-    renderStatus.textContent = currentPack
-      ? `${voxelCount.toLocaleString()} blocks · ${packName}`
-      : `${voxelCount.toLocaleString()} blocks · flat preview`;
   }
 
   function requestDraw() {
@@ -177,7 +175,6 @@
     packName = name;
     clearResourcePack.hidden = !currentPack;
     if (sequence === packSequence) setResourcePackStatus(name || 'No resource pack');
-    updateRenderStatus();
   }
 
   async function checkResponse(response, fallback) {
@@ -268,9 +265,6 @@
     if (sceneBusy || !renderer) return;
     sceneBusy = true;
     scenePending = false;
-    renderIndicator.classList.add('busy');
-    renderIndicator.classList.remove('error');
-    renderStatus.textContent = 'Updating world snapshot…';
     try {
       const response = await fetch('/api/scene', { cache: 'no-store' });
       await checkResponse(response, 'Scene request failed');
@@ -287,8 +281,6 @@
         renderMessage.classList.toggle('hidden', voxelCount > 0);
       }
       clearRenderError();
-      renderIndicator.classList.remove('busy');
-      updateRenderStatus();
     } catch (error) {
       setRenderError(errorText(error, 'The world snapshot could not be loaded.'));
       sceneRetryTimer = window.setTimeout(fetchScene, 1400);

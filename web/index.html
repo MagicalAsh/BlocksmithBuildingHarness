@@ -44,20 +44,19 @@
         <section id="model-settings-panel" class="prompt-tab-panel" role="tabpanel" aria-labelledby="model-settings-tab" tabindex="0" hidden>
           <div class="thinking-control">
             <label for="thinking-effort">MODEL THINKING</label>
-            <select id="thinking-effort" name="thinking_effort" aria-describedby="thinking-hint">
+            <select id="thinking-effort" name="thinking_effort">
               <option value="default">Provider default</option>
               <option value="off">Off</option>
               <option value="low">Low</option>
               <option value="medium">Medium</option>
               <option value="high">High</option>
             </select>
-            <span id="thinking-hint">Applies to the next build</span>
           </div>
           <div class="model-control">
             <label for="model-id">MODEL</label>
-            <input id="model-id" name="model" type="text" list="provider-models" maxlength="256" placeholder="Provider default" aria-describedby="model-hint" autocomplete="off">
+            <input id="model-id" name="model" type="text" list="provider-models" maxlength="256" placeholder="default (loading…)" aria-describedby="model-status" autocomplete="off">
             <datalist id="provider-models"></datalist>
-            <span id="model-hint" role="status">Loading provider models…</span>
+            <span id="model-status" role="status" hidden></span>
           </div>
         </section>
         <div class="form-footer">
@@ -70,7 +69,6 @@
       </form>
 
       <footer class="panel-footer">
-        <span><i class="local-dot"></i> Private · running on your machine</span>
         <a id="download" class="download-button disabled" href="/api/download" aria-disabled="true">
           <span class="download-icon" aria-hidden="true">↓</span><span>Download current schematic</span>
         </a>
@@ -100,12 +98,8 @@
         <div class="axis-hint"><span>X</span><i></i><span>Z</span></div>
       </div>
       <div class="world-footer">
-        <span class="world-footer-status">
-          <span class="stat"><b id="block-count">0</b> blocks</span>
-          <span class="world-render-status"><i class="render-indicator"></i><span id="render-status">Renderer standing by</span></span>
-        </span>
+        <span class="stat"><b id="block-count">0</b> blocks</span>
         <div id="usage-status" class="usage-summary" role="status" aria-live="polite">No model usage yet</div>
-        <span>Voxel preview <b>·</b> pack models when available</span>
       </div>
     </section>
   </main>

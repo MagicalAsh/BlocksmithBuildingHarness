@@ -123,9 +123,9 @@ approximation rather than a full Minecraft renderer. Camera movement is
 rendered locally at the browser's animation-frame rate; voxel data is
 refreshed only when the world changes.
 
-At the bottom center of the world view, between the block count and voxel
-preview annotation, the interface reports completed model-call token usage
-and the running total estimated cost as soon as Rig returns pricing for a call.
+The world-view footer shows the block count and a centered summary of completed
+model-call token usage and the running estimated cost, updated as soon as Rig
+returns pricing for a call.
 Rig uses provider-reported costs when available and otherwise its model
 catalog pricing; catalog estimates use
 standard-tier token prices and may exclude long-context tiers or hosted-tool
