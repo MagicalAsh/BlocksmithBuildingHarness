@@ -26,7 +26,6 @@
           <span class="section-label">BUILD LOG</span>
           <span id="connection" class="connection"><i></i> Connecting</span>
         </div>
-        <div id="usage-status" class="usage-summary" role="status" aria-live="polite">No model usage yet</div>
         <div id="events" class="events" aria-live="polite">
           <div class="empty-log"><span class="empty-icon">✳</span><p>Your build story<br>will unfold here.</p></div>
         </div>
@@ -62,7 +61,6 @@
           </div>
         </section>
         <div class="form-footer">
-          <span id="prompt-hint">Be as specific as you like</span>
           <div class="form-actions">
             <button id="stop" class="stop-button" type="button" hidden>Stop agent</button>
             <button id="send" class="send-button" type="submit"><span>Start building</span><b aria-hidden="true">↗</b></button>
@@ -88,7 +86,7 @@
           <button id="clear-resource-pack" class="pack-clear" type="button" hidden>Clear</button>
           <span id="resource-pack-status" role="status">No resource pack</span>
         </div>
-        <div class="world-stats"><span id="phase" class="phase-pill"><i></i> Waiting</span><span class="stat"><b id="block-count">0</b> blocks</span></div>
+        <div class="world-stats"><span id="phase" class="phase-pill"><i></i> Waiting</span></div>
       </div>
       <div id="viewport" class="viewport" tabindex="0" aria-label="World view. Focus here and hold W, A, S, or D to move in noclip.">
         <div class="sky-glow"></div>
@@ -101,7 +99,14 @@
         <div class="view-controls"><span class="mouse-icon" aria-hidden="true">⌖</span><span>W/A/S/D move <b>·</b> drag to orbit <b>·</b> right-drag to pan <b>·</b> scroll to zoom</span></div>
         <div class="axis-hint"><span>X</span><i></i><span>Z</span></div>
       </div>
-      <div class="world-footer"><span><i class="render-indicator"></i><span id="render-status">Renderer standing by</span></span><span>Voxel preview <b>·</b> pack models when available</span></div>
+      <div class="world-footer">
+        <span class="world-footer-status">
+          <span class="stat"><b id="block-count">0</b> blocks</span>
+          <span class="world-render-status"><i class="render-indicator"></i><span id="render-status">Renderer standing by</span></span>
+        </span>
+        <div id="usage-status" class="usage-summary" role="status" aria-live="polite">No model usage yet</div>
+        <span>Voxel preview <b>·</b> pack models when available</span>
+      </div>
     </section>
   </main>
   <script src="/app.js" defer></script>

@@ -11,7 +11,6 @@
   const stopButton = document.querySelector('#stop');
   const sendButton = document.querySelector('#send');
   const sendLabel = sendButton.querySelector('span');
-  const promptHint = document.querySelector('#prompt-hint');
   const formError = document.querySelector('#form-error');
   const eventsBox = document.querySelector('#events');
   const connection = document.querySelector('#connection');
@@ -620,9 +619,6 @@
     phasePill.innerHTML = `<i></i> ${labels[state.phase] || state.phase}`;
     promptLabel.textContent = question ? 'YOUR FEEDBACK' : 'DESCRIBE YOUR BUILD';
     sendLabel.textContent = question ? 'Send feedback' : state.running ? 'Send direction' : 'Start building';
-    promptHint.textContent = question
-      ? 'Reply to resume the agent'
-      : state.running ? 'Send a direction for the next agent round' : 'Be as specific as you like';
     download.classList.toggle('disabled', !state.download_ready);
     download.setAttribute('aria-disabled', String(!state.download_ready));
     if (state.completed) document.querySelector('#world-name').textContent = 'Build complete';

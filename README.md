@@ -123,9 +123,11 @@ approximation rather than a full Minecraft renderer. Camera movement is
 rendered locally at the browser's animation-frame rate; voxel data is
 refreshed only when the world changes.
 
-The build log reports completed model-call token usage and the running total
-estimated cost as soon as Rig returns pricing for a call. Rig uses provider-reported costs
-when available and otherwise its model catalog pricing; catalog estimates use
+At the bottom center of the world view, between the block count and voxel
+preview annotation, the interface reports completed model-call token usage
+and the running total estimated cost as soon as Rig returns pricing for a call.
+Rig uses provider-reported costs when available and otherwise its model
+catalog pricing; catalog estimates use
 standard-tier token prices and may exclude long-context tiers or hosted-tool
 fees, so they can be lower than the provider bill. Missing usage or pricing is
 shown as a known-cost subtotal or unavailable rather than treated as zero.
