@@ -133,12 +133,18 @@ fn system_prompt_with_render(
     )
 }
 
-fn model_supports_image_input(spec: Option<&rig::catalog::ModelSpec>) -> bool {
-    spec.is_some_and(|spec| spec.input.image)
+fn model_supports_image_input(
+    spec: Option<&rig::catalog::ModelSpec>,
+    image_input_override: Option<bool>,
+) -> bool {
+    image_input_override.unwrap_or_else(|| spec.is_some_and(|spec| spec.input.image))
 }
 
-fn render_available(spec: Option<&rig::catalog::ModelSpec>) -> bool {
-    cfg!(feature = "render") && model_supports_image_input(spec)
+fn render_available(
+    spec: Option<&rig::catalog::ModelSpec>,
+    image_input_override: Option<bool>,
+) -> bool {
+    cfg!(feature = "render") && model_supports_image_input(spec, image_input_override)
 }
 
 /// Build the rig agent bound to the shared world and IO seam.
@@ -187,8 +193,30 @@ pub fn build_agent_with_settings(
     thinking_effort: ThinkingEffort,
     temperature: Option<f64>,
 ) -> Agent {
+    build_agent_with_settings_and_image_input(
+        model,
+        world,
+        io,
+        export_path,
+        schematics_dir,
+        thinking_effort,
+        temperature,
+        None,
+    )
+}
+
+pub fn build_agent_with_settings_and_image_input(
+    model: impl Into<rig::DynModel<rig::operation::Completion>>,
+    world: &SharedWorld,
+    io: &Arc<dyn HarnessIo>,
+    export_path: &str,
+    schematics_dir: &str,
+    thinking_effort: ThinkingEffort,
+    temperature: Option<f64>,
+    image_input_override: Option<bool>,
+) -> Agent {
     let model = model.into();
-    let render_available = render_available(model.spec());
+    let render_available = render_available(model.spec(), image_input_override);
     let builder =
         AgentBuilder::new(model)
             .name("minecraft-builder")
@@ -521,13 +549,22 @@ mod tests {
         let world = crate::tools::shared_world(World::new());
         let io: Arc<dyn HarnessIo> = Arc::new(crate::io::NullIo::default());
 
-        for (spec, supports_images) in [
-            (Some(&image_spec), true),
-            (Some(&text_spec), false),
-            (None, false),
+        for (spec, image_input_fallback, supports_images) in [
+            (Some(&image_spec), None, true),
+            (Some(&text_spec), None, false),
+            (None, None, false),
+            (None, Some(true), true),
+            (Some(&text_spec), Some(true), true),
+            (Some(&image_spec), Some(false), false),
+            (None, Some(false), false),
         ] {
-            assert_eq!(model_supports_image_input(spec), supports_images);
-            let render_available = render_available(spec);
+            assert_eq!(
+                model_supports_image_input(spec, image_input_fallback),
+                supports_images
+            );
+            let render_available = render_available(spec, image_input_fallback);
+            let should_register_render = cfg!(feature = "render") && supports_images;
+            assert_eq!(render_available, should_register_render);
             let prompt = system_prompt_with_render("out.litematic", "schematics", render_available);
             assert_eq!(
                 prompt.contains("render(camera_pos, yaw, pitch)"),
@@ -537,6 +574,53 @@ mod tests {
             let tools = crate::tools::tools_for_model(&world, &io, render_available);
             let has_render = tools.iter().any(|tool| tool.name().as_str() == "render");
             assert_eq!(has_render, render_available);
+        }
+    }
+
+    #[tokio::test]
+    async fn openrouter_modalities_control_built_agent_registration() {
+        let catalog = crate::openrouter::OpenRouterCatalog::from_json(
+            r#"{"data":[
+                {"id":"vendor/vision","architecture":{"input_modalities":["text","image"]}},
+                {"id":"vendor/text","architecture":{"input_modalities":["text"]}},
+                {"id":"vendor/unknown"}
+            ]}"#,
+        )
+        .unwrap();
+        let provider = rig::providers::openai::OpenAIConfig::new("test-key").client();
+        let world = crate::tools::shared_world(World::new());
+        let io: Arc<dyn HarnessIo> = Arc::new(crate::io::NullIo::default());
+
+        for (model_id, supports_images) in [
+            ("vendor/vision", true),
+            ("vendor/text", false),
+            ("vendor/unknown", false),
+            ("vendor/missing", false),
+        ] {
+            let image_input = catalog
+                .model(model_id)
+                .and_then(|model| model.supports_image_input());
+            let agent = build_agent_with_settings_and_image_input(
+                provider.chat(model_id),
+                &world,
+                &io,
+                "out.litematic",
+                "schematics",
+                ThinkingEffort::Default,
+                None,
+                image_input,
+            );
+            let tools = agent.tool_server_handle().tool_defs(None).await.unwrap();
+            let expected = cfg!(feature = "render") && supports_images;
+            assert_eq!(tools.iter().any(|tool| tool.name == "render"), expected);
+            assert_eq!(
+                agent
+                    .run_spec()
+                    .preamble
+                    .unwrap()
+                    .contains("render(camera_pos, yaw, pitch)"),
+                expected
+            );
         }
     }
 

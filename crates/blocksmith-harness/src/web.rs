@@ -2,9 +2,12 @@
 
 use crate::io::{HarnessIo, IoFuture, SessionCancellation, UsageTotals};
 use crate::litematic_io::{write_litematic_bytes, SnapshotLayout};
+use crate::openrouter::OpenRouterCatalog;
+#[cfg(test)]
+use crate::session::build_agent_with_settings;
 use crate::session::{
-    build_agent_with_settings, fresh_world, run_session, SessionConfig, SessionError,
-    ThinkingEffort,
+    build_agent_with_settings_and_image_input, fresh_world, run_session, SessionConfig,
+    SessionError, ThinkingEffort,
 };
 use crate::tools::SharedWorld;
 use crate::world::{AffectedPosition, AffectedPositions};
@@ -14,7 +17,9 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use blocksmith_render::{block_rgb, render_to_png_with_pack, CameraSpec, RenderScene, ResourcePack};
+use blocksmith_render::{
+    block_rgb, render_to_png_with_pack, CameraSpec, RenderScene, ResourcePack,
+};
 use rig::catalog::{Catalog, Sampling};
 use rig::providers::openai::{OpenAI, OpenAIConfig};
 use rig::providers::registry::ProviderId;
@@ -54,6 +59,7 @@ struct WebInner {
     output_string: String,
     schematics_dir: String,
     model_name: String,
+    openrouter_catalog: Option<OpenRouterCatalog>,
     max_turns: usize,
     max_rounds: usize,
 }
@@ -543,6 +549,8 @@ enum SamplingSupport {
 struct ModelCapabilitiesResponse {
     model: String,
     sampling: SamplingSupport,
+    default_temperature: Option<f64>,
+    image_input: Option<bool>,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -625,6 +633,10 @@ pub async fn serve_with_resource_pack(
     OpenAIConfig::from_env().map_err(|error| {
         format!("OpenAI configuration error ({error}); set OPENAI_BASE_URL and OPENAI_API_KEY")
     })?;
+    let base_url = std::env::var("OPENAI_BASE_URL").unwrap_or_default();
+    let api_key = std::env::var("OPENAI_API_KEY").ok();
+    let openrouter_catalog =
+        OpenRouterCatalog::load_if_openrouter(&base_url, api_key.as_deref()).await;
 
     let port = match std::env::var("WEB_PORT") {
         Ok(value) => value
@@ -650,6 +662,7 @@ pub async fn serve_with_resource_pack(
         output_string: output_path,
         schematics_dir,
         model_name,
+        openrouter_catalog,
         max_turns,
         max_rounds,
     }));
@@ -916,8 +929,8 @@ fn validate_temperature(temperature: Option<f64>) -> Result<Option<f64>, String>
     let Some(temperature) = temperature else {
         return Ok(None);
     };
-    if !temperature.is_finite() || !(0.0..=1.5).contains(&temperature) {
-        return Err("temperature must be between 0 and 1.5".to_string());
+    if !temperature.is_finite() || !(0.0..=2.0).contains(&temperature) {
+        return Err("temperature must be between 0 and 2".to_string());
     }
     Ok(Some(temperature))
 }
@@ -1034,11 +1047,37 @@ async fn models_handler(State(state): State<WebState>) -> Json<ModelsResponse> {
     }
 }
 
-fn sampling_support(model: &str) -> SamplingSupport {
+fn sampling_support(
+    model: &str,
+    openrouter_catalog: Option<&OpenRouterCatalog>,
+) -> SamplingSupport {
+    let openrouter_temperature = openrouter_catalog
+        .and_then(|catalog| catalog.model(model))
+        .and_then(|model| model.supports_temperature());
+    match openrouter_temperature {
+        Some(true) => return SamplingSupport::Any,
+        Some(false) => return SamplingSupport::Never,
+        None => {}
+    }
     let sampling = ProviderId::catalog("openai")
         .and_then(|provider| Catalog::builtin().get(provider, model))
         .and_then(|resolved| resolved.spec.sampling);
     classify_sampling(sampling)
+}
+
+fn image_input_support(
+    model: &str,
+    openrouter_catalog: Option<&OpenRouterCatalog>,
+) -> Option<bool> {
+    let openrouter_image_input = openrouter_catalog
+        .and_then(|catalog| catalog.model(model))
+        .and_then(|model| model.supports_image_input());
+    match openrouter_image_input {
+        Some(support) => Some(support),
+        None => ProviderId::catalog("openai")
+            .and_then(|provider| Catalog::builtin().get(provider, model))
+            .map(|resolved| resolved.spec.input.image),
+    }
 }
 
 fn classify_sampling(sampling: Option<Sampling>) -> SamplingSupport {
@@ -1057,8 +1096,20 @@ async fn model_capabilities_handler(
     let model = validate_model_id(query.model)
         .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?
         .unwrap_or_else(|| state.0.model_name.clone());
-    let sampling = sampling_support(&model);
-    Ok(Json(ModelCapabilitiesResponse { model, sampling }))
+    let sampling = sampling_support(&model, state.0.openrouter_catalog.as_ref());
+    let default_temperature = state
+        .0
+        .openrouter_catalog
+        .as_ref()
+        .and_then(|catalog| catalog.model(&model))
+        .and_then(|model| model.default_temperature());
+    let image_input = image_input_support(&model, state.0.openrouter_catalog.as_ref());
+    Ok(Json(ModelCapabilitiesResponse {
+        model,
+        sampling,
+        default_temperature,
+        image_input,
+    }))
 }
 
 async fn list_model_choices(provider: OpenAI) -> Result<Vec<ModelChoice>, &'static str> {
@@ -1184,7 +1235,13 @@ async fn prompt_handler(
         .client();
     let world = fresh_world(&state.0.schematics_dir);
     let io: Arc<dyn HarnessIo> = state.0.io.clone();
-    let agent = build_agent_with_settings(
+    let image_input_override = state
+        .0
+        .openrouter_catalog
+        .as_ref()
+        .and_then(|catalog| catalog.model(&model_name))
+        .and_then(|model| model.supports_image_input());
+    let agent = build_agent_with_settings_and_image_input(
         provider.chat(&model_name),
         &world,
         &io,
@@ -1192,6 +1249,7 @@ async fn prompt_handler(
         &state.0.schematics_dir,
         request.thinking_effort,
         temperature,
+        image_input_override,
     );
     let config = SessionConfig {
         initial_prompt: prompt.clone(),
@@ -1384,6 +1442,12 @@ mod tests {
     }
 
     fn test_state() -> WebState {
+        test_state_with_openrouter_catalog(None)
+    }
+
+    fn test_state_with_openrouter_catalog(
+        openrouter_catalog: Option<OpenRouterCatalog>,
+    ) -> WebState {
         let output_path = test_file_path("configured-output");
         WebState(Arc::new(WebInner {
             world: RwLock::new(crate::tools::shared_world(World::new())),
@@ -1394,6 +1458,7 @@ mod tests {
             output_path,
             schematics_dir: "schematics".to_string(),
             model_name: "test-model".to_string(),
+            openrouter_catalog,
             max_turns: 1,
             max_rounds: 1,
         }))
@@ -1812,7 +1877,7 @@ mod tests {
         );
         assert_eq!(classify_sampling(None), SamplingSupport::Unknown);
         assert_eq!(
-            sampling_support("unlisted-test-model"),
+            sampling_support("unlisted-test-model", None),
             SamplingSupport::Unknown
         );
         let provider = ProviderId::catalog("openai").unwrap();
@@ -1821,8 +1886,41 @@ mod tests {
             .unwrap()
             .spec
             .sampling;
-        assert_eq!(sampling_support("gpt-4o-mini"), classify_sampling(expected));
-        assert_eq!(sampling_support("gpt-4o-mini"), SamplingSupport::Any);
+        assert_eq!(
+            sampling_support("gpt-4o-mini", None),
+            classify_sampling(expected)
+        );
+        assert_eq!(sampling_support("gpt-4o-mini", None), SamplingSupport::Any);
+    }
+
+    #[test]
+    fn openrouter_temperature_support_prefers_reported_endpoint_facts() {
+        let openrouter = OpenRouterCatalog::from_json(
+            r#"{"data":[
+                {"id":"vendor/temperature","supported_parameters":["temperature"]},
+                {"id":"vendor/no-temperature","supported_parameters":[]},
+                {"id":"vendor/unknown"},
+                {"id":"gpt-4o-mini","supported_parameters":[]}
+            ]}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            sampling_support("vendor/temperature", Some(&openrouter)),
+            SamplingSupport::Any
+        );
+        assert_eq!(
+            sampling_support("vendor/no-temperature", Some(&openrouter)),
+            SamplingSupport::Never
+        );
+        assert_eq!(
+            sampling_support("vendor/unknown", Some(&openrouter)),
+            SamplingSupport::Unknown
+        );
+        assert_eq!(
+            sampling_support("gpt-4o-mini", Some(&openrouter)),
+            SamplingSupport::Never
+        );
     }
 
     #[tokio::test]
@@ -1836,6 +1934,8 @@ mod tests {
         .unwrap();
         assert_eq!(default.model, "test-model");
         assert_eq!(default.sampling, SamplingSupport::Unknown);
+        assert_eq!(default.default_temperature, None);
+        assert_eq!(default.image_input, None);
         let Json(selected) = model_capabilities_handler(
             State(state),
             Query(ModelCapabilitiesQuery {
@@ -1845,19 +1945,146 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(selected.model, "gpt-4o-mini");
-        assert_eq!(selected.sampling, sampling_support("gpt-4o-mini"));
+        assert_eq!(selected.sampling, sampling_support("gpt-4o-mini", None));
+        assert_eq!(selected.default_temperature, None);
+        assert_eq!(selected.image_input, Some(true));
         let json = serde_json::to_value(selected).unwrap();
         assert!(json["sampling"].is_string());
+        assert_eq!(json["image_input"], true);
+    }
+
+    #[test]
+    fn image_input_support_uses_rig_fallback_and_openrouter_overrides() {
+        assert_eq!(image_input_support("gpt-4o-mini", None), Some(true));
+        assert_eq!(image_input_support("gpt-3.5-turbo", None), Some(false));
+        assert_eq!(image_input_support("unlisted-test-model", None), None);
+
+        let openrouter = OpenRouterCatalog::from_json(
+            r#"{"data":[
+                {"id":"gpt-4o-mini","architecture":{"input_modalities":["text"]}},
+                {"id":"gpt-3.5-turbo"},
+                {"id":"vendor/vision","architecture":{"input_modalities":["text","image"]}},
+                {"id":"vendor/unknown"}
+            ]}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            image_input_support("gpt-4o-mini", Some(&openrouter)),
+            Some(false)
+        );
+        assert_eq!(
+            image_input_support("gpt-3.5-turbo", Some(&openrouter)),
+            Some(false)
+        );
+        assert_eq!(
+            image_input_support("vendor/vision", Some(&openrouter)),
+            Some(true)
+        );
+        assert_eq!(
+            image_input_support("vendor/unknown", Some(&openrouter)),
+            None
+        );
+        assert_eq!(image_input_support("unknown", Some(&openrouter)), None);
+    }
+
+    #[tokio::test]
+    async fn model_capabilities_report_image_input_with_openrouter_precedence_and_fallback() {
+        let catalog = OpenRouterCatalog::from_json(
+            r#"{"data":[
+                {"id":"gpt-4o-mini","architecture":{"input_modalities":["text"]}},
+                {"id":"gpt-3.5-turbo"},
+                {"id":"vendor/vision","architecture":{"input_modalities":["text","image"]}},
+                {"id":"vendor/unknown"}
+            ]}"#,
+        )
+        .unwrap();
+        let state = test_state_with_openrouter_catalog(Some(catalog));
+
+        for (model, expected) in [
+            ("gpt-4o-mini", Some(false)),
+            ("gpt-3.5-turbo", Some(false)),
+            ("vendor/vision", Some(true)),
+            ("vendor/unknown", None),
+            ("unlisted-test-model", None),
+        ] {
+            let Json(capabilities) = model_capabilities_handler(
+                State(state.clone()),
+                Query(ModelCapabilitiesQuery {
+                    model: Some(model.to_string()),
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(capabilities.image_input, expected, "{model}");
+        }
+    }
+
+    #[tokio::test]
+    async fn model_capabilities_handler_uses_openrouter_temperature_fallback() {
+        let catalog = OpenRouterCatalog::from_json(
+            r#"{"data":[
+                {"id":"vendor/temperature","supported_parameters":["temperature"],"default_parameters":{"temperature":0.73}},
+                {"id":"vendor/zero","supported_parameters":["temperature"],"default_parameters":{"temperature":0}},
+                {"id":"vendor/null","supported_parameters":["temperature"],"default_parameters":{"temperature":null}},
+                {"id":"vendor/no-temperature","supported_parameters":[]}
+            ]}"#,
+        )
+        .unwrap();
+        let state = test_state_with_openrouter_catalog(Some(catalog));
+
+        let Json(supports_temperature) = model_capabilities_handler(
+            State(state.clone()),
+            Query(ModelCapabilitiesQuery {
+                model: Some("vendor/temperature".to_string()),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(supports_temperature.sampling, SamplingSupport::Any);
+        assert_eq!(supports_temperature.default_temperature, Some(0.73));
+
+        let Json(zero_default) = model_capabilities_handler(
+            State(state.clone()),
+            Query(ModelCapabilitiesQuery {
+                model: Some("vendor/zero".to_string()),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(zero_default.default_temperature, Some(0.0));
+
+        let Json(null_default) = model_capabilities_handler(
+            State(state.clone()),
+            Query(ModelCapabilitiesQuery {
+                model: Some("vendor/null".to_string()),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(null_default.default_temperature, None);
+
+        let Json(no_temperature) = model_capabilities_handler(
+            State(state),
+            Query(ModelCapabilitiesQuery {
+                model: Some("vendor/no-temperature".to_string()),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(no_temperature.sampling, SamplingSupport::Never);
+        assert_eq!(no_temperature.default_temperature, None);
     }
 
     #[test]
     fn temperature_validation_accepts_range_and_rejects_invalid_values() {
         assert_eq!(validate_temperature(None).unwrap(), None);
         assert_eq!(validate_temperature(Some(0.0)).unwrap(), Some(0.0));
-        assert_eq!(validate_temperature(Some(1.5)).unwrap(), Some(1.5));
+        assert_eq!(validate_temperature(Some(1.6)).unwrap(), Some(1.6));
+        assert_eq!(validate_temperature(Some(2.0)).unwrap(), Some(2.0));
         assert_eq!(validate_temperature(Some(0.7)).unwrap(), Some(0.7));
         assert!(validate_temperature(Some(-0.1)).is_err());
-        assert!(validate_temperature(Some(1.6)).is_err());
+        assert!(validate_temperature(Some(2.1)).is_err());
         assert!(validate_temperature(Some(f64::NAN)).is_err());
         assert!(validate_temperature(Some(f64::INFINITY)).is_err());
 
@@ -1877,7 +2104,7 @@ mod tests {
                 prompt: "build a tower".to_string(),
                 thinking_effort: ThinkingEffort::Default,
                 model: None,
-                temperature: Some(1.6),
+                temperature: Some(2.1),
             }),
         )
         .await
@@ -2324,6 +2551,7 @@ mod tests {
             output_string: "build.litematic".to_string(),
             schematics_dir: "schematics".to_string(),
             model_name: "test".to_string(),
+            openrouter_catalog: None,
             max_turns: 1,
             max_rounds: 1,
         }));

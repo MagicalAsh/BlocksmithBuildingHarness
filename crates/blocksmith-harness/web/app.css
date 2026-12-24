@@ -98,24 +98,30 @@ button, textarea, select { font: inherit; }
 .prompt-form textarea { width: 100%; min-height: 96px; flex: 1; resize: none; padding: 13px 14px; border: 1px solid rgba(215,229,202,.13); border-radius: 8px; outline: none; background: #101510; color: var(--ink); font: var(--form-control-size)/1.55 'DM Sans', sans-serif; transition: border-color .2s, box-shadow .2s; }
 .prompt-form textarea:focus { border-color: rgba(196,240,111,.65); box-shadow: 0 0 0 3px rgba(196,240,111,.07); }
 .prompt-form textarea::placeholder { color: #687267; }
-.thinking-control { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 8px 9px; }
+.thinking-control { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 8px 9px; margin-top: 11px; }
 .thinking-control label { flex: none; margin: 0; }
 .thinking-control select { min-width: 0; min-height: 36px; flex: 1; padding: 7px 9px; border: 1px solid rgba(215,229,202,.13); border-radius: 6px; outline: none; background: #101510; color: var(--ink); font: var(--form-control-size) 'DM Sans', sans-serif; }
 .thinking-control select:focus { border-color: rgba(196,240,111,.65); box-shadow: 0 0 0 3px rgba(196,240,111,.07); }
 .temperature-control { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 8px 9px; margin-top: 11px; }
-.temperature-control[hidden] { display: none; }
 .temperature-control label { margin: 0; }
-.temperature-control > div { display: flex; min-width: 0; align-items: center; gap: 10px; }
-.temperature-control input { min-width: 0; flex: 1; accent-color: var(--green); cursor: pointer; }
-.temperature-control output { min-width: 3.2em; color: var(--ink); font: 12px var(--mono); text-align: right; }
-.temperature-status { margin: 11px 0 0; color: var(--muted); font-size: 12px; }
+.temperature-control-value { display: flex; min-width: 0; align-items: center; }
+.temperature-slider { display: flex; min-width: 0; flex: 1; align-items: center; gap: 10px; }
+.temperature-slider[hidden] { display: none; }
+.temperature-slider input { min-width: 0; flex: 1; accent-color: var(--green); cursor: pointer; }
+.temperature-slider output { min-width: 3.2em; color: var(--ink); font: 12px var(--mono); text-align: right; }
+.temperature-status { color: var(--muted); font-size: 12px; }
 .temperature-status[hidden] { display: none; }
-.model-control { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 7px 9px; margin-top: 11px; }
+.model-control { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 7px 9px; }
 .model-control label { margin: 0; }
 .model-control input { min-width: 0; min-height: 36px; padding: 7px 9px; border: 1px solid rgba(215,229,202,.13); border-radius: 6px; outline: none; background: #101510; color: var(--ink); font: var(--form-control-size) 'DM Sans', sans-serif; }
 .model-control input:focus { border-color: rgba(196,240,111,.65); box-shadow: 0 0 0 3px rgba(196,240,111,.07); }
 .model-control input::placeholder { color: #687267; }
 .model-control span.error { grid-column: 1 / -1; color: #ed9b84; }
+.image-input-control { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 7px 9px; margin-top: 11px; }
+.image-input-control label { margin: 0; }
+.image-input-control > div { display: flex; min-width: 0; align-items: center; gap: 9px; color: var(--muted); font-size: 12px; }
+.image-input-control input { margin: 0; accent-color: var(--green); }
+.image-input-control input:disabled { cursor: default; }
 .form-footer { display: flex; flex: none; align-items: center; justify-content: flex-end; gap: 10px; margin-top: var(--prompt-spacing); }
 .form-actions { display: flex; align-items: center; gap: 8px; }
 .send-button { display: inline-flex; align-items: center; gap: 17px; padding: 11px 13px 11px 16px; border: 0; border-radius: 6px; background: var(--green); color: #1a2313; font: 700 14px 'DM Sans', sans-serif; cursor: pointer; transition: transform .18s, filter .18s; }

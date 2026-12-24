@@ -10,6 +10,7 @@
 pub mod blocks;
 pub mod io;
 pub mod litematic_io;
+pub mod openrouter;
 pub mod session;
 pub mod tools;
 #[cfg(feature = "web")]

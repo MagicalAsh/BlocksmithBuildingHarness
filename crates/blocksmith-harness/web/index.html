@@ -42,8 +42,14 @@
           <textarea id="prompt" name="prompt" maxlength="4000" placeholder="A cozy hillside cabin with a stone chimney..." aria-required="true"></textarea>
         </section>
         <section id="model-settings-panel" class="prompt-tab-panel" role="tabpanel" aria-labelledby="model-settings-tab" tabindex="0" hidden>
+          <div class="model-control">
+            <label for="model-id">MODEL</label>
+            <input id="model-id" name="model" type="text" list="provider-models" maxlength="256" placeholder="default (loading…)" aria-describedby="model-status" autocomplete="off">
+            <datalist id="provider-models"></datalist>
+            <span id="model-status" role="status" hidden></span>
+          </div>
           <div class="thinking-control">
-            <label for="thinking-effort">MODEL THINKING</label>
+            <label for="thinking-effort">THINKING</label>
             <select id="thinking-effort" name="thinking_effort">
               <option value="default">Provider default</option>
               <option value="off">Off</option>
@@ -52,19 +58,22 @@
               <option value="high">High</option>
             </select>
           </div>
-          <div class="temperature-control" hidden>
+          <div class="temperature-control">
             <label for="temperature">TEMPERATURE</label>
-            <div>
-              <input id="temperature" name="temperature" type="range" min="0" max="1.5" step="0.1" value="0.2">
-              <output id="temperature-value" for="temperature">0.2</output>
+            <div class="temperature-control-value">
+              <div id="temperature-slider" class="temperature-slider">
+                <input id="temperature" name="temperature" type="range" min="0" max="2" step="0.1" value="0.2">
+                <output id="temperature-value" for="temperature">0.2</output>
+              </div>
+              <span id="temperature-status" class="temperature-status" role="status" hidden>Not supported by model</span>
             </div>
           </div>
-          <p id="temperature-status" class="temperature-status" role="status">Temperature support is being checked.</p>
-          <div class="model-control">
-            <label for="model-id">MODEL</label>
-            <input id="model-id" name="model" type="text" list="provider-models" maxlength="256" placeholder="default (loading…)" aria-describedby="model-status" autocomplete="off">
-            <datalist id="provider-models"></datalist>
-            <span id="model-status" role="status" hidden></span>
+          <div class="image-input-control">
+            <label for="image-input-supported">RENDER SUPPORTED</label>
+            <div>
+              <input id="image-input-supported" type="checkbox" disabled aria-describedby="image-input-status">
+              <span id="image-input-status" role="status">Checking model support…</span>
+            </div>
           </div>
         </section>
         <div class="form-footer">

@@ -106,12 +106,25 @@ listed by the configured provider and also accepts a manually entered model ID;
 leave it blank to use `MODEL`. Listing is provider-dependent, and if it is
 unavailable, manual model IDs remain available. Model credentials stay on the
 server. A selected model applies only to a new build, not queued directions or
-an active run. The **Temperature** slider ranges from `0` to `1.5` in `0.1`
-increments and defaults to `0.2`. It appears when Rig's OpenAI model catalog
+an active run. Model settings are ordered **Model**, **Thinking**,
+**Temperature**, and **Render Supported**. The **Temperature** slider ranges
+from `0` to `2` in increments of `0.1` and defaults to `0.2`. For OpenRouter
+models, a `default_parameters.temperature` value within that range sets the
+initial slider value, rounded to the nearest slider increment; missing, null, or
+out-of-range defaults use `0.2`. It appears when Rig's OpenAI model catalog
 indicates sampling is supported, including models that support it only when
-thinking is explicitly **Off**. If support is unknown or unavailable, the
-slider is hidden and no temperature is sent, so the provider default applies.
-Selected settings apply only to a new build.
+thinking is explicitly **Off**. When `OPENAI_BASE_URL` contains `openrouter`,
+the harness also reads OpenRouter's `/models` metadata and uses its
+`supported_parameters` list when available, falling back to Rig otherwise. If
+support is still unknown or unavailable, the slider is replaced by **Not
+supported by model** and no temperature is sent, so the provider default
+applies. Selected settings apply only to a new build. The CLI omits its default
+temperature when OpenRouter explicitly reports that the model does not support
+it. The disabled **Render Supported** checkbox reports whether the selected
+model accepts image input, using OpenRouter metadata when available and
+otherwise Rig's model specification. An indeterminate checkbox means support
+is unknown; the harness still treats unknown image support conservatively and
+does not register `render`.
 Thinking effort's default leaves the model endpoint in control, while **Off**,
 **Low**, **Medium**, and **High** request the
 corresponding OpenAI-compatible reasoning effort (`Off` is sent as `none`).
@@ -215,12 +228,18 @@ build. Enable it with `cargo run --features render` (or add
 `--features render` to a Cargo build/test command). It returns a PNG image
 alongside a JSON summary, so the configured model endpoint must accept
 image inputs for the model to inspect the result. The harness registers the
-tool only when Rig's model spec says the selected model accepts image input;
-models without a known spec are treated as text-only. Native capture requires a
+tool only when the selected model accepts image input. For OpenRouter endpoints,
+the harness uses `/models` `architecture.input_modalities` when available,
+falling back to Rig's model spec otherwise. Models without known image support
+are treated as text-only. Native capture requires a
 working `wgpu` graphics adapter (a hardware or supported software adapter);
 adapter and capture failures are reported as tool errors. The tool also returns
 an error when the enabled-layer composite contains no blocks, including when
 blocks exist only in disabled layers.
+
+OpenRouter metadata is fetched once at CLI session or web server startup, with
+an eight-second timeout. If the request fails or a field is missing, existing
+Rig capability checks apply; restart the web server to refresh the metadata.
 
 Call `render` with `camera_pos: [x,y,z]`, `yaw`, and `pitch`; optional
 `width` and `height` default to 512 and must each be in `16..=2048`.

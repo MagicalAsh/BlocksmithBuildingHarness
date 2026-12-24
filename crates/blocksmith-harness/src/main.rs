@@ -14,7 +14,11 @@
 //! `OPENAI_BASE_URL`, `OPENAI_API_KEY`, and `MODEL`.
 
 use blocksmith_harness::io::{CliIo, HarnessIo};
-use blocksmith_harness::session::{build_agent, fresh_world, run_session, SessionConfig};
+use blocksmith_harness::openrouter::OpenRouterCatalog;
+use blocksmith_harness::session::{
+    build_agent_with_settings_and_image_input, fresh_world, run_session, SessionConfig,
+    ThinkingEffort,
+};
 use rig::providers::openai::OpenAIConfig;
 use std::ffi::OsString;
 #[cfg(feature = "render")]
@@ -262,8 +266,29 @@ async fn run() -> Result<(), String> {
             ));
         }
     };
+    let base_url = std::env::var("OPENAI_BASE_URL").unwrap_or_default();
+    let api_key = std::env::var("OPENAI_API_KEY").ok();
+    let openrouter_catalog =
+        OpenRouterCatalog::load_if_openrouter(&base_url, api_key.as_deref()).await;
+    let image_input_override = openrouter_catalog
+        .as_ref()
+        .and_then(|catalog| catalog.model(&model_name))
+        .and_then(|model| model.supports_image_input());
+    let supports_temperature = openrouter_catalog
+        .as_ref()
+        .and_then(|catalog| catalog.model(&model_name))
+        .and_then(|model| model.supports_temperature());
     let model = provider.chat(&model_name);
-    let agent = build_agent(model, &world, &io, &cli.output, &cli.schematics);
+    let agent = build_agent_with_settings_and_image_input(
+        model,
+        &world,
+        &io,
+        &cli.output,
+        &cli.schematics,
+        ThinkingEffort::Default,
+        default_temperature(supports_temperature),
+        image_input_override,
+    );
 
     let config = SessionConfig {
         initial_prompt,
@@ -281,9 +306,20 @@ async fn run() -> Result<(), String> {
     }
 }
 
+fn default_temperature(supports_temperature: Option<bool>) -> Option<f64> {
+    (supports_temperature != Some(false)).then_some(0.2)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_temperature_respects_explicit_openrouter_support() {
+        assert_eq!(default_temperature(Some(true)), Some(0.2));
+        assert_eq!(default_temperature(Some(false)), None);
+        assert_eq!(default_temperature(None), Some(0.2));
+    }
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_string()).collect()

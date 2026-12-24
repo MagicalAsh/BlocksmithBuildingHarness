@@ -3,13 +3,15 @@
   const promptBox = document.querySelector('#prompt');
   const inputTabs = [...document.querySelectorAll('.prompt-tab')];
   const thinkingEffort = document.querySelector('#thinking-effort');
-  const temperatureControl = document.querySelector('.temperature-control');
+  const temperatureSlider = document.querySelector('#temperature-slider');
   const temperatureStatus = document.querySelector('#temperature-status');
   const temperature = document.querySelector('#temperature');
   const temperatureValue = document.querySelector('#temperature-value');
   const modelInput = document.querySelector('#model-id');
   const modelOptions = document.querySelector('#provider-models');
   const modelStatus = document.querySelector('#model-status');
+  const imageInputSupported = document.querySelector('#image-input-supported');
+  const imageInputStatus = document.querySelector('#image-input-status');
   const promptLabel = document.querySelector('#prompt-label');
   const feedbackQuestion = document.querySelector('#feedback-question');
   const stopButton = document.querySelector('#stop');
@@ -29,6 +31,7 @@
   const resourcePackStatus = document.querySelector('#resource-pack-status');
   const clearResourcePack = document.querySelector('#clear-resource-pack');
 
+  const defaultTemperature = 0.2;
   const view = { target: [0, 5, 0], yaw: 44, pitch: -32, distance: 34 };
   let latestRevision = -1;
   let latestEventsSignature = '';
@@ -76,21 +79,37 @@
   function updateTemperatureVisibility() {
     const supported = samplingSupport === 'any'
       || (samplingSupport === 'reasoning_off' && thinkingEffort.value === 'off');
-    temperatureControl.hidden = !supported;
+    temperatureSlider.hidden = !supported;
     temperature.disabled = !supported;
     temperatureStatus.hidden = supported;
-    if (samplingSupport === 'reasoning_off') {
-      temperatureStatus.textContent = 'Temperature is available when model thinking is off.';
-    } else if (samplingSupport === 'never') {
-      temperatureStatus.textContent = 'This model does not support temperature.';
-    } else {
-      temperatureStatus.textContent = 'Temperature support is unknown; using provider default.';
-    }
+    temperatureStatus.textContent = 'Not supported by model';
+  }
+
+  function setTemperature(value) {
+    const min = Number(temperature.min);
+    const max = Number(temperature.max);
+    const validDefault = typeof value === 'number'
+      && Number.isFinite(value)
+      && value >= min
+      && value <= max;
+    temperature.value = String(validDefault ? value : defaultTemperature);
+    temperatureValue.value = String(Number(temperature.value));
+  }
+
+  function setImageInputSupport(support, status = null) {
+    const known = typeof support === 'boolean';
+    imageInputSupported.checked = support === true;
+    imageInputSupported.indeterminate = !known;
+    imageInputStatus.textContent = status || (support === true
+      ? 'Supported'
+      : support === false ? 'Not supported' : 'Unknown');
   }
 
   function requestModelCapabilities() {
     const sequence = ++capabilitySequence;
     clearTimeout(capabilityTimer);
+    setTemperature(defaultTemperature);
+    setImageInputSupport(null, 'Checking model support…');
     samplingSupport = 'unknown';
     updateTemperatureVisibility();
     const model = modelInput.value.trim();
@@ -102,10 +121,13 @@
         const body = await response.json();
         if (sequence !== capabilitySequence) return;
         samplingSupport = body.sampling;
+        setTemperature(body.default_temperature);
+        setImageInputSupport(body.image_input);
         updateTemperatureVisibility();
       } catch (_) {
         if (sequence === capabilitySequence) {
           samplingSupport = 'unknown';
+          setImageInputSupport(null);
           updateTemperatureVisibility();
         }
       }
@@ -714,7 +736,7 @@
   }
 
   temperature.addEventListener('input', () => {
-    temperatureValue.value = Number(temperature.value).toFixed(1);
+    temperatureValue.value = String(Number(temperature.value));
   });
   thinkingEffort.addEventListener('change', updateTemperatureVisibility);
   modelInput.addEventListener('input', requestModelCapabilities);
@@ -738,7 +760,7 @@
         body: JSON.stringify({
           prompt,
           thinking_effort: thinkingEffort.value,
-          temperature: temperatureControl.hidden ? null : Number(temperature.value),
+          temperature: temperature.disabled ? null : Number(temperature.value),
           model: modelInput.value.trim() || null,
         }),
       });
