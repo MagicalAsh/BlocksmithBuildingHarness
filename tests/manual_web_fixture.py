@@ -2,6 +2,14 @@
 
 Run with ``python3 tests/manual_web_fixture.py`` after building web/renderer.
 This is a manual browser fixture, not a substitute for the Rust API tests.
+
+For movement regression checks, focus the renderer and hold each W/A/S/D key,
+Shift, and Space; the camera should move in the expected direction and stop
+when each key is released. Verify Shift moves down, Space moves up, and
+opposite vertical keys cancel; test combined horizontal/vertical movement and
+both Shift keys if available. Move focus between the viewport and its canvas
+while moving to confirm it continues, then move focus outside the viewport to
+confirm it stops; typing in the prompt should remain unaffected.
 """
 
 import json

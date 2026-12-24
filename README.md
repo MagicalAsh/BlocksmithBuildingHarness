@@ -124,8 +124,10 @@ configured provider explicitly returns: streamed reasoning updates as it arrives
 while a provider-supplied summary appears when the response completes.
 Some providers and models expose no reasoning content. Focus the world view
 and hold W/A/S/D to fly through it in noclip; W/S follow the view direction,
-including its vertical angle, while A/D strafe. Drag to orbit, right-drag (or
-Shift-drag) to pan, and scroll to zoom. The preview uses full
+including its vertical angle, while A/D strafe. Hold Shift to move straight
+down or Space to move straight up; these vertical controls can be combined
+with W/A/S/D. Drag to orbit, right-drag (or Shift-drag) to pan, and scroll to
+zoom. The preview uses full
 cubes with flat block colours by default
 and resource-pack models/textures when available. It remains a visual
 approximation rather than a full Minecraft renderer. Camera movement is

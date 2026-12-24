@@ -162,7 +162,7 @@
 
   function moveView(timestamp) {
     movementFrame = 0;
-    if (!movementKeys.size || document.hidden || document.activeElement !== viewport) {
+    if (!movementKeys.size || document.hidden || !viewport.contains(document.activeElement)) {
       lastMovementTime = null;
       return;
     }
@@ -179,6 +179,8 @@
       if (movementKeys.has('s')) for (let axis = 0; axis < 3; axis++) direction[axis] -= forward[axis];
       if (movementKeys.has('d')) for (let axis = 0; axis < 3; axis++) direction[axis] += right[axis];
       if (movementKeys.has('a')) for (let axis = 0; axis < 3; axis++) direction[axis] -= right[axis];
+      if (movementKeys.has('space')) direction[1] += 1;
+      if (movementKeys.has('shiftleft') || movementKeys.has('shiftright')) direction[1] -= 1;
       const magnitude = Math.hypot(...direction);
       if (magnitude > 0) {
         const distance = 10 * elapsed / magnitude;
@@ -788,21 +790,31 @@
     drag = { x: event.clientX, y: event.clientY, pan: event.button !== 0 || event.shiftKey };
   });
   viewport.addEventListener('keydown', event => {
-    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
     const key = event.key.toLowerCase();
-    if (!['w', 'a', 's', 'd'].includes(key)) return;
+    const movementKey = event.code === 'ShiftLeft' || event.code === 'ShiftRight'
+      ? event.code.toLowerCase()
+      : event.code === 'Space' ? 'space'
+        : ['w', 'a', 's', 'd'].includes(key) ? key : null;
+    if (!movementKey) return;
     event.preventDefault();
-    movementKeys.add(key);
+    movementKeys.add(movementKey);
     startMoving();
   });
   viewport.addEventListener('keyup', event => {
     const key = event.key.toLowerCase();
-    if (!['w', 'a', 's', 'd'].includes(key)) return;
+    const movementKey = event.code === 'ShiftLeft' || event.code === 'ShiftRight'
+      ? event.code.toLowerCase()
+      : event.code === 'Space' ? 'space'
+        : ['w', 'a', 's', 'd'].includes(key) ? key : null;
+    if (!movementKey || !movementKeys.has(movementKey)) return;
     event.preventDefault();
-    movementKeys.delete(key);
+    movementKeys.delete(movementKey);
     if (!movementKeys.size) stopMoving();
   });
-  viewport.addEventListener('blur', stopMoving);
+  viewport.addEventListener('focusout', event => {
+    if (!viewport.contains(event.relatedTarget)) stopMoving();
+  });
   window.addEventListener('blur', stopMoving);
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) stopMoving();
