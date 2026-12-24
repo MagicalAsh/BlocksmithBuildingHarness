@@ -101,12 +101,16 @@ current composite, including partial builds; it remains available after a
 stop or agent error. This download does not call the agent's export tool,
 write the configured output file, or mark the run complete. The agent must
 still successfully call `export_litematic` to complete its run. Choose model
-thinking effort before starting a build: the default leaves the model endpoint
-in control, while **Off**, **Low**, **Medium**, and **High** request the
+and thinking effort before starting a build. The model field suggests models
+listed by the configured provider and also accepts a manually entered model ID;
+leave it blank to use `MODEL`. Listing is provider-dependent, and if it is
+unavailable, manual model IDs remain available. Model credentials stay on the
+server. A selected model applies only to a new build, not queued directions or
+an active run. Thinking effort's default leaves the model endpoint in control,
+while **Off**, **Low**, **Medium**, and **High** request the
 corresponding OpenAI-compatible reasoning effort (`Off` is sent as `none`).
-The selection applies only to a new build, not queued directions or an active
-run. Support depends on the configured model endpoint; unsupported settings
-are reported as build errors. The build log shows only reasoning text the
+Thinking-effort support depends on the configured model endpoint; unsupported
+settings are reported as build errors. The build log shows only reasoning text the
 configured provider explicitly returns: streamed reasoning updates as it
 arrives, while a provider-supplied summary appears when the response completes.
 Some providers and models expose no reasoning content. Focus the world view

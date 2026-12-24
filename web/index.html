@@ -46,6 +46,12 @@
           </select>
           <span id="thinking-hint">Applies to the next build</span>
         </div>
+        <div class="model-control">
+          <label for="model-id">MODEL</label>
+          <input id="model-id" name="model" type="text" list="provider-models" maxlength="256" placeholder="Provider default" aria-describedby="model-hint" autocomplete="off">
+          <datalist id="provider-models"></datalist>
+          <span id="model-hint" role="status">Loading provider models…</span>
+        </div>
         <div class="form-footer">
           <span id="prompt-hint">Be as specific as you like</span>
           <div class="form-actions">

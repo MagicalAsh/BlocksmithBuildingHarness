@@ -15,14 +15,15 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use minecraft_render::{block_rgb, render_to_png_with_pack, CameraSpec, RenderScene, ResourcePack};
-use rig::providers::openai::OpenAIConfig;
+use rig::providers::openai::{OpenAI, OpenAIConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, Mutex as AsyncMutex, Notify, RwLock};
 
@@ -34,6 +35,10 @@ const MAX_AFFECTED_PER_EVENT: usize = 16_384;
 const MAX_AFFECTED_TOTAL: usize = 131_072;
 const MAX_RENDER_PIXELS: u64 = 786_432;
 const MAX_RESOURCE_PACK_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_MODEL_ID_CHARS: usize = 256;
+const MAX_MODEL_ENTRIES_TO_SCAN: usize = 10_000;
+const MAX_MODEL_CHOICES: usize = 500;
+const MODEL_LIST_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Clone)]
 struct WebState(Arc<WebInner>);
@@ -482,6 +487,8 @@ struct PromptRequest {
     prompt: String,
     #[serde(default)]
     thinking_effort: ThinkingEffort,
+    #[serde(default)]
+    model: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -489,6 +496,19 @@ struct PromptResponse {
     started: bool,
     queued: bool,
     message: &'static str,
+}
+
+#[derive(Serialize)]
+struct ModelsResponse {
+    configured_model: String,
+    models: Vec<ModelChoice>,
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ModelChoice {
+    id: String,
+    name: String,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -604,6 +624,7 @@ pub async fn serve_with_resource_pack(
         .route("/app.css", get(stylesheet))
         .route("/app.js", get(script))
         .route("/api/state", get(state_handler))
+        .route("/api/models", get(models_handler))
         .route("/api/events/{id}/affected", get(affected_handler))
         .route("/api/scene", get(scene_handler))
         .route(
@@ -836,6 +857,25 @@ fn validate_prompt(prompt: &str) -> Result<String, String> {
     Ok(prompt.to_string())
 }
 
+fn validate_model_id(model: Option<String>) -> Result<Option<String>, String> {
+    let Some(model) = model else {
+        return Ok(None);
+    };
+    let model = model.trim();
+    if model.is_empty() {
+        return Ok(None);
+    }
+    if model.chars().count() > MAX_MODEL_ID_CHARS {
+        return Err(format!(
+            "model ID must be at most {MAX_MODEL_ID_CHARS} characters"
+        ));
+    }
+    if model.chars().any(char::is_control) {
+        return Err("model ID must not contain control characters".to_string());
+    }
+    Ok(Some(model.to_string()))
+}
+
 fn validate_render_query(query: RenderQuery) -> Result<(CameraSpec, u32, u32), String> {
     if !(-2048..=2048).contains(&query.x)
         || !(-2048..=2048).contains(&query.y)
@@ -920,6 +960,83 @@ async fn state_handler(State(state): State<WebState>) -> Json<StateResponse> {
     })
 }
 
+async fn models_handler(State(state): State<WebState>) -> Json<ModelsResponse> {
+    let configured_model = state.0.model_name.clone();
+    let provider = match OpenAIConfig::from_env() {
+        Ok(config) => config.client(),
+        Err(_) => {
+            return Json(ModelsResponse {
+                configured_model,
+                models: Vec::new(),
+                error: Some("Model listing is unavailable; enter a model ID manually.".to_string()),
+            });
+        }
+    };
+
+    match list_model_choices(provider).await {
+        Ok(models) => Json(ModelsResponse {
+            configured_model,
+            models,
+            error: None,
+        }),
+        Err(error) => Json(ModelsResponse {
+            configured_model,
+            models: Vec::new(),
+            error: Some(error.to_string()),
+        }),
+    }
+}
+
+async fn list_model_choices(provider: OpenAI) -> Result<Vec<ModelChoice>, &'static str> {
+    let models = tokio::time::timeout(MODEL_LIST_TIMEOUT, provider.list_models())
+        .await
+        .map_err(|_| "Model listing timed out; enter a model ID manually.")?
+        .map_err(|_| "Model listing failed; enter a model ID manually.")?;
+    Ok(model_choices(models.data))
+}
+
+fn model_choices(models: Vec<rig::model::ModelInfo>) -> Vec<ModelChoice> {
+    let mut ids = HashSet::new();
+    models
+        .into_iter()
+        .take(MAX_MODEL_ENTRIES_TO_SCAN)
+        .filter(|model| {
+            !model.id.trim().is_empty()
+                && model.id.chars().count() <= MAX_MODEL_ID_CHARS
+                && !model.id.chars().any(char::is_control)
+                && model.supports_tool_calls != Some(false)
+                && !model.r#type.as_deref().is_some_and(|model_type| {
+                    [
+                        "completion",
+                        "embedding",
+                        "image",
+                        "audio",
+                        "rerank",
+                        "transcription",
+                        "speech",
+                        "video",
+                        "moderation",
+                    ]
+                    .iter()
+                    .any(|kind| model_type.eq_ignore_ascii_case(kind))
+                })
+                && ids.insert(model.id.clone())
+        })
+        .take(MAX_MODEL_CHOICES)
+        .map(|model| ModelChoice {
+            name: model
+                .name
+                .filter(|name| {
+                    !name.trim().is_empty()
+                        && name.chars().count() <= MAX_MODEL_ID_CHARS
+                        && !name.chars().any(char::is_control)
+                })
+                .unwrap_or_else(|| model.id.clone()),
+            id: model.id,
+        })
+        .collect()
+}
+
 async fn affected_handler(
     State(state): State<WebState>,
     AxumPath(id): AxumPath<u64>,
@@ -983,13 +1100,16 @@ async fn prompt_handler(
         };
     }
 
+    let model_name = validate_model_id(request.model)
+        .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?
+        .unwrap_or_else(|| state.0.model_name.clone());
     let provider = OpenAIConfig::from_env()
         .map_err(|error| ApiError(StatusCode::SERVICE_UNAVAILABLE, error.to_string()))?
         .client();
     let world = fresh_world(&state.0.schematics_dir);
     let io: Arc<dyn HarnessIo> = state.0.io.clone();
     let agent = build_agent_with_thinking(
-        provider.chat(&state.0.model_name),
+        provider.chat(&model_name),
         &world,
         &io,
         &state.0.output_string,
@@ -1402,6 +1522,13 @@ mod tests {
         let default =
             serde_json::from_str::<PromptRequest>(r#"{"prompt":"build a tower"}"#).unwrap();
         assert_eq!(default.thinking_effort, ThinkingEffort::Default);
+        assert!(default.model.is_none());
+
+        let selected = serde_json::from_str::<PromptRequest>(
+            r#"{"prompt":"build a tower","model":"vendor/model:latest"}"#,
+        )
+        .unwrap();
+        assert_eq!(selected.model.as_deref(), Some("vendor/model:latest"));
 
         for (level, expected) in [
             ("off", ThinkingEffort::Off),
@@ -1420,6 +1547,79 @@ mod tests {
             r#"{"prompt":"build a tower","thinking_effort":"maximum"}"#
         )
         .is_err());
+    }
+
+    #[test]
+    fn model_id_validation_allows_provider_ids_and_rejects_invalid_values() {
+        assert_eq!(validate_model_id(None).unwrap(), None);
+        assert_eq!(validate_model_id(Some("  \t ".to_string())).unwrap(), None);
+        assert_eq!(
+            validate_model_id(Some(" vendor/model:latest ".to_string())).unwrap(),
+            Some("vendor/model:latest".to_string())
+        );
+        assert!(validate_model_id(Some("x".repeat(MAX_MODEL_ID_CHARS + 1))).is_err());
+        assert!(validate_model_id(Some("bad\nmodel".to_string())).is_err());
+    }
+
+    #[test]
+    fn model_choices_filter_reported_non_chat_and_non_tool_models() {
+        let chat = rig::model::ModelInfo {
+            name: Some("Chat Model".to_string()),
+            r#type: Some("chat".to_string()),
+            supports_tool_calls: Some(true),
+            ..rig::model::ModelInfo::from_id("chat-model")
+        };
+        let embedding = rig::model::ModelInfo {
+            r#type: Some("embedding".to_string()),
+            ..rig::model::ModelInfo::from_id("embedding-model")
+        };
+        let no_tools = rig::model::ModelInfo {
+            r#type: Some("chat".to_string()),
+            supports_tool_calls: Some(false),
+            ..rig::model::ModelInfo::from_id("no-tools-model")
+        };
+        let completion = rig::model::ModelInfo {
+            r#type: Some("completion".to_string()),
+            ..rig::model::ModelInfo::from_id("completion-model")
+        };
+        let provider_default_metadata = rig::model::ModelInfo::from_id("provider-model");
+
+        let choices = model_choices(vec![
+            chat,
+            embedding,
+            no_tools,
+            completion,
+            provider_default_metadata,
+        ]);
+        assert_eq!(choices.len(), 2);
+        assert_eq!(choices[0].id, "chat-model");
+        assert_eq!(choices[0].name, "Chat Model");
+        assert_eq!(choices[1].id, "provider-model");
+    }
+
+    #[tokio::test]
+    async fn model_discovery_uses_provider_listing() {
+        let app = Router::new().fallback(axum::routing::any(|| async {
+            Json(json!({
+                "data": [
+                    {"id":"chat-model", "name":"Chat Model"}
+                ]
+            }))
+        }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let provider = OpenAIConfig::new("test-key")
+            .with_base_url(format!("http://{address}/v1/"))
+            .client();
+
+        let models = list_model_choices(provider).await.unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "chat-model");
+        assert_eq!(models[0].name, "Chat Model");
+        server.abort();
     }
 
     #[test]
@@ -1538,6 +1738,7 @@ mod tests {
             Json(PromptRequest {
                 prompt: "add a doorway".to_string(),
                 thinking_effort: ThinkingEffort::High,
+                model: Some("ignored-model".to_string()),
             }),
         )
         .await
@@ -1559,6 +1760,7 @@ mod tests {
             Json(PromptRequest {
                 prompt: "add a porch".to_string(),
                 thinking_effort: ThinkingEffort::High,
+                model: Some("ignored-model".to_string()),
             }),
         )
         .await

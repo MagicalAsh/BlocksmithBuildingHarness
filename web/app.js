@@ -2,6 +2,9 @@
   const form = document.querySelector('#prompt-form');
   const promptBox = document.querySelector('#prompt');
   const thinkingEffort = document.querySelector('#thinking-effort');
+  const modelInput = document.querySelector('#model-id');
+  const modelOptions = document.querySelector('#provider-models');
+  const modelHint = document.querySelector('#model-hint');
   const promptLabel = document.querySelector('#prompt-label');
   const feedbackQuestion = document.querySelector('#feedback-question');
   const stopButton = document.querySelector('#stop');
@@ -51,6 +54,31 @@
 
   function errorText(error, fallback) {
     return (error && error.message) || (typeof error === 'string' && error) || fallback;
+  }
+
+  async function loadModels() {
+    try {
+      const response = await fetch('/api/models');
+      await checkResponse(response, 'Could not load models');
+      const body = await response.json();
+      const defaultModel = typeof body.configured_model === 'string' ? body.configured_model : 'configured model';
+      const options = document.createDocumentFragment();
+      for (const model of Array.isArray(body.models) ? body.models : []) {
+        if (typeof model.id !== 'string' || !model.id) continue;
+        const option = document.createElement('option');
+        option.value = model.id;
+        if (typeof model.name === 'string' && model.name !== model.id) option.label = model.name;
+        options.append(option);
+      }
+      modelOptions.replaceChildren(options);
+      modelHint.textContent = body.error
+        ? `${body.error} Applies to the next build; blank uses ${defaultModel}.`
+        : `Choose a listed model or enter an ID. Applies to the next build; blank uses ${defaultModel}.`;
+      modelHint.classList.toggle('error', Boolean(body.error));
+    } catch (error) {
+      modelHint.textContent = `${errorText(error, 'Model listing unavailable; enter an ID manually.')} Applies to the next build; blank uses the configured model.`;
+      modelHint.classList.add('error');
+    }
   }
 
   function setRenderError(message) {
@@ -612,7 +640,11 @@
     try {
       const response = await fetch('/api/prompt', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ prompt, thinking_effort: thinkingEffort.value }),
+        body: JSON.stringify({
+          prompt,
+          thinking_effort: thinkingEffort.value,
+          model: modelInput.value.trim() || null,
+        }),
       });
       await checkResponse(response, 'Could not send prompt');
       const body = await response.json().catch(() => ({}));
@@ -708,6 +740,7 @@
     requestDraw();
   }, { passive: false });
 
+  loadModels();
   pollState();
   window.setInterval(pollState, 1100);
 })();
