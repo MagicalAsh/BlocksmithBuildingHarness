@@ -2075,6 +2075,23 @@ mod tests {
     }
 
     #[test]
+    fn world_snapshot_preserves_block_state_properties() {
+        let mut world = World::new();
+        world
+            .place("oak_stairs[facing=north,half=bottom]", [3, 4, 5])
+            .unwrap();
+        let world = crate::tools::shared_world(world);
+
+        let response = snapshot_voxels(&world, 9);
+
+        assert_eq!(response.voxels.len(), 1);
+        assert_eq!(
+            response.voxels[0].block,
+            "minecraft:oak_stairs[facing=north,half=bottom]"
+        );
+    }
+
+    #[test]
     fn configured_server_resource_pack_is_served_as_a_zip() {
         let pack = default_resource_pack_from_bytes(
             "test-pack.zip".to_string(),

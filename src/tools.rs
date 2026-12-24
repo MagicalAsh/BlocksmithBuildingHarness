@@ -11,10 +11,9 @@
 //!     to the model as JSON.
 //!
 //! Argument *schemas* use small grammar-friendly shapes (position tuples,
-//! bounded enums in descriptions). Block ids are plain strings here to
-//! keep prompts small; the world validates every id against
-//! `blocks.json` at execution time and rejects unknown ids with a clear
-//! error (the curated list is the machine-readable `BlockID` enum).
+//! bounded enums in descriptions). Block ids and optional state properties
+//! use a compact string form; the world canonicalizes it and validates every
+//! base id against `blocks.json` at execution time.
 
 use crate::io::HarnessIo;
 use crate::world::{
@@ -255,7 +254,12 @@ fn pos_schema(desc: &str) -> Value {
 }
 
 fn block_schema(desc: &str) -> Value {
-    json!({"type": "string", "description": desc})
+    json!({
+        "type": "string",
+        "description": format!(
+            "{desc}; optionally add state properties as id[key=value,...], e.g. oak_stairs[facing=north,half=bottom]"
+        )
+    })
 }
 
 fn region_props() -> Value {
@@ -277,7 +281,7 @@ fn palette_schema() -> Value {
     json!({
         "type": "object",
         "additionalProperties": {"type": "integer", "minimum": 0, "maximum": 100},
-        "description": "Map of block id -> weight (0-100), at most 8 entries, at least one positive",
+        "description": "Map of block id or id[key=value,...] -> weight (0-100), at most 8 entries, at least one positive",
     })
 }
 
@@ -301,7 +305,7 @@ pub fn all_tools(world: &SharedWorld, io: &Arc<dyn HarnessIo>) -> Vec<DynamicToo
         world,
         io,
         "count",
-        "Number of blocks of a given id currently in the composite world.",
+        "Count blocks matching an id and any supplied state properties in the composite world. Omitting properties matches all states of that id.",
         obj(
             json!({"block": block_schema("Block id, e.g. stone")}),
             &["block"],
@@ -310,7 +314,7 @@ pub fn all_tools(world: &SharedWorld, io: &Arc<dyn HarnessIo>) -> Vec<DynamicToo
     ));
 
     tools.push(make_tool(world, io, "find",
-        "List positions (up to 256, plus total and a truncated flag) of every block matching block_id inside a region of the composite.",
+        "List positions (up to 256, plus total and a truncated flag) of every block matching the block id and any supplied state properties inside a region of the composite.",
         obj({
             let mut p = region_props();
             p.as_object_mut().unwrap().insert("block".into(),

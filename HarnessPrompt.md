@@ -6,7 +6,7 @@ You are building a **tool harness** that an LLM will drive to construct Minecraf
 
 - The end goal (elsewhere in the project) is training/fine-tuning a model to produce Minecraft builds from plain-English descriptions. This harness is the **action space** the model will learn to call.
 - Every tool call must be **deterministic, side-effect-checkable, and individually validatable**. The harness should report state changes so the model can inspect and correct itself.
-- Argument values must be **small and grammar-enforceable**: enums, bounded integers, and small tuples. No free-form strings except block IDs (which come from a fixed enum).
+- Argument values must be **small and grammar-enforceable**: enums, bounded integers, and small tuples. Block states use a bounded `id[key=value,...]` string form; other free-form strings should be avoided.
 - Coverage comes primarily from **composition** of primitives, but the primitive set may grow with derived shape tools (see "Optional tools") when composing boxes alone would be error-prone for the model.
 
 ## World state
@@ -18,7 +18,8 @@ The harness holds one mutable world composed of an ordered stack of layers:
   apply to every layer.
 - `layers`: an ordered stack of layers, bottom to top. Each layer has a name,
   an enabled flag, and a sparse map from `(x, y, z)` coordinates to a block
-  ID. Use a hash map / dictionary structure, not a dense 3D array.
+  block state (block ID plus optional properties). Use a hash map / dictionary
+  structure, not a dense 3D array.
 - The harness starts with exactly one layer named `default`, which is always
   enabled and undeletable. Simple builds never need to interact with layers.
 
@@ -46,9 +47,12 @@ not any individual layer.
   counts, a few sample blocks, and the region's occupied bounds.
 - **`bounds()`** — Current occupied extent of the world as
   `(x0, y0, z0, x1, y1, z1)`, or null/none if empty.
-- **`count(block_id)`** — Number of blocks of a given ID currently placed.
+- **`count(block_id)`** — Number of blocks matching the ID and any supplied
+  state properties currently placed; an ID without properties matches all
+  states of that block.
 - **`find(block_id, region)`** — List the coordinates of every block matching
-  `block_id` inside `region` (composite view). Returns up to 256 positions
+  the ID and any supplied state properties inside `region` (composite view).
+  Returns up to 256 positions
   plus a total count; if the result is truncated, report `truncated: true`
   so the caller knows to narrow the region.
 
@@ -336,7 +340,10 @@ Render the current world state as an image from a specified viewpoint.
 
 ## Argument constraints (enforce in code, and document for grammar generation)
 
-- `BlockID`: an enum of valid Minecraft block IDs. Ship a curated list of at
+- `BlockState`: a curated Minecraft block ID, optionally followed by
+  `[key=value,...]` (for example `oak_stairs[facing=north,half=bottom]`).
+  Validate the ID and property syntax; block-specific property/value
+  combinations are not exhaustively curated. Ship a curated list of at
   least the common building blocks (stone, cobblestone, oak_planks, oak_log,
   glass, wool colors, slabs, stairs, doors, etc. — a few hundred entries is
   fine). Store it in a machine-readable data file (e.g.
@@ -346,9 +353,9 @@ Render the current world state as an image from a specified viewpoint.
 - `Region`: `(Pos, Pos)`; the harness must normalize so min/max corners are
   ordered regardless of argument order.
 - `LayerName`: one of `{"default", "l1", ..., "l8"}`.
-- `Palette` (for `fill_weighted` / `replace_weighted`): a map of block ID →
+- `Palette` (for `fill_weighted` / `replace_weighted`): a map of block state →
   integer weight in `[0, 100]`, at most 8 entries, at least one non-zero
-  weight. Keys must come from the `BlockID` enum. Weights are normalized at
+  weight. Keys must use valid `BlockState` syntax. Weights are normalized at
   selection time, so any positive weights are valid.
 - Every tool must **reject** out-of-bounds or invalid-ID arguments with a
   clear error message (never raise an unhandled exception). All tool
@@ -390,9 +397,8 @@ have two options — pick whichever fits your implementation language:
      as strings, plus one `PALETTE_INDEX`-style int array tag per axis
      dimension holding palette indices in row-major order) and `Data` (a 2D
      int array of palette indices, `[y][z][x]` ordering within the region).
-   - Block states beyond the plain ID (e.g. `minecraft:facing`,
-     `minecraft:variant`) appear as extra tags inside the `Blocks` compound.
-     The reader must not choke on them; the writer may emit plain IDs only.
+   - Block-state properties are part of each palette state and must be
+     preserved when reading, writing, and pasting schematics.
    - Coordinates in a region are relative to the region's own origin; store
      the region position in the region compound (`Location` in newer
      versions, or infer from `Size`/`TotalBlocks` — handle both if feasible,

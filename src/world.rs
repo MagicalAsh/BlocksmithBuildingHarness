@@ -21,7 +21,9 @@
 //!   operations instead snapshot the stack, which is exactly the state
 //!   they touch.
 
-use crate::blocks::{display_block, is_valid_block, normalize_block};
+use crate::blocks::{
+    block_matches_query, display_block, is_valid_block, normalize_block, transform_block_state,
+};
 use crate::litematic_io::{
     read_blocks, transform_blocks, write_litematic, RegionSelector, SnapshotLayout,
 };
@@ -128,7 +130,8 @@ fn err<T>(msg: impl Into<String>) -> Result<T> {
 pub struct Layer {
     pub name: String,
     pub enabled: bool,
-    /// Sparse map from position to canonical block id (`minecraft:<id>`).
+    /// Sparse map from position to canonical block state, such as
+    /// `minecraft:oak_stairs[facing=north,half=bottom]`.
     pub blocks: HashMap<Pos, String>,
 }
 
@@ -482,13 +485,14 @@ impl World {
         })
     }
 
-    /// `count(block_id)` — composite count of one block id.
+    /// `count(block_id)` — composite count matching a block id and optional
+    /// state properties.
     pub fn count(&self, block: &str) -> Result<Value> {
         let canonical = normalize_block(block).map_err(HarnessError)?;
         let n = self
             .composite()
             .values()
-            .filter(|b| *b == &canonical)
+            .filter(|b| block_matches_query(b, &canonical))
             .count();
         Ok(json!({
             "tool": "count",
@@ -552,7 +556,7 @@ impl World {
         let composite = self.composite();
         let mut hits: Vec<Pos> = composite
             .iter()
-            .filter(|(p, b)| **b == canonical && in_region(**p, min, max))
+            .filter(|(p, b)| block_matches_query(b, &canonical) && in_region(**p, min, max))
             .map(|(p, _)| *p)
             .collect();
         hits.sort();
@@ -766,7 +770,7 @@ impl World {
             Some(target) => self.layers[idx]
                 .blocks
                 .iter()
-                .filter(|(p, b)| in_region(**p, min, max) && **b == *target)
+                .filter(|(p, b)| in_region(**p, min, max) && block_matches_query(b, target))
                 .map(|(p, _)| (*p, Some(canonical.clone())))
                 .collect(),
             None => region_positions(min, max)
@@ -827,7 +831,7 @@ impl World {
         let cells: Vec<Pos> = self.layers[idx]
             .blocks
             .iter()
-            .filter(|(p, b)| in_region(**p, min, max) && **b == target)
+            .filter(|(p, b)| in_region(**p, min, max) && block_matches_query(b, &target))
             .map(|(p, _)| *p)
             .collect();
         for pos in cells {
@@ -1227,7 +1231,14 @@ impl World {
                     fmt_pos(d)
                 ))
             })?;
-            writes.push((d, Some(block.clone())));
+            let transformed = transform_block_state(block, Some(a), None, 0).map_err(|error| {
+                HarnessError(format!(
+                    "cannot mirror block state '{}' at {}: {error}",
+                    display_block(block),
+                    fmt_pos(*pos)
+                ))
+            })?;
+            writes.push((d, Some(transformed)));
         }
         let stats = self.apply_writes(idx, writes);
         Ok(self.summary_active("mirror", stats))
@@ -1270,7 +1281,15 @@ impl World {
                     fmt_pos(d)
                 ))
             })?;
-            writes.push((d, Some(block.clone())));
+            let transformed = transform_block_state(block, None, Some(axis.index()), degrees)
+                .map_err(|error| {
+                    HarnessError(format!(
+                        "cannot rotate block state '{}' at {}: {error}",
+                        display_block(block),
+                        fmt_pos(*pos)
+                    ))
+                })?;
+            writes.push((d, Some(transformed)));
         }
         let stats = self.apply_writes(idx, writes);
         Ok(self.summary_active("rotate", stats))
@@ -1317,7 +1336,7 @@ impl World {
         let path = self.resolve_schematic(schematic_ref);
         let selector = region.unwrap_or(RegionSelector::All);
         let blocks = read_blocks(&path, &selector).map_err(HarnessError)?;
-        let blocks = transform_blocks(blocks, mirror, rotate_degrees);
+        let blocks = transform_blocks(blocks, mirror, rotate_degrees).map_err(HarnessError)?;
         let mut writes = Vec::with_capacity(blocks.len());
         for (local, block) in blocks {
             let d = [dest[0] + local[0], dest[1] + local[1], dest[2] + local[2]];
@@ -1401,7 +1420,7 @@ impl World {
         let composite = self.composite();
         let barriers = composite
             .values()
-            .filter(|block| block.as_str() == "minecraft:barrier")
+            .filter(|block| block_matches_query(block, "minecraft:barrier"))
             .count();
 
         let mut warnings: Vec<String> = Vec::new();
@@ -1831,6 +1850,81 @@ mod tests {
         let affected = world.finish_position_capture().unwrap();
         assert_eq!(affected.total, 4);
         assert_eq!(affected.positions.len(), 2);
+    }
+
+    #[test]
+    fn stateful_blocks_are_placed_counted_found_and_replaced_by_partial_state() {
+        let mut world = World::new();
+        world
+            .place(
+                "oak_stairs[half=bottom,facing=north,shape=straight]",
+                [0, 0, 0],
+            )
+            .unwrap();
+        world
+            .place(
+                "oak_stairs[facing=east,half=bottom,shape=straight]",
+                [1, 0, 0],
+            )
+            .unwrap();
+
+        assert_eq!(world.count("oak_stairs").unwrap()["count"], 2);
+        assert_eq!(world.count("oak_stairs[facing=north]").unwrap()["count"], 1);
+        assert_eq!(
+            world.find("oak_stairs[half=bottom]", None).unwrap()["total"],
+            2
+        );
+        let result = world
+            .replace(
+                "stone",
+                [0, 0, 0],
+                [1, 0, 0],
+                true,
+                Some("oak_stairs[facing=north]"),
+            )
+            .unwrap();
+        assert_eq!(result["blocks_replaced"], 1);
+        assert_eq!(world.layers[0].blocks[&[0, 0, 0]], "minecraft:stone");
+        assert_eq!(
+            world.layers[0].blocks[&[1, 0, 0]],
+            "minecraft:oak_stairs[facing=east,half=bottom,shape=straight]"
+        );
+        assert_eq!(world.validate()["ok"], true);
+    }
+
+    #[test]
+    fn rotate_and_mirror_update_directional_state_properties_atomically() {
+        let mut world = World::new();
+        world
+            .place("oak_stairs[facing=north,half=bottom]", [1, 0, 0])
+            .unwrap();
+        world.rotate(90, Axis::Y, [0, 0, 0]).unwrap();
+        assert_eq!(
+            world.layers[0].blocks[&[0, 0, -1]],
+            "minecraft:oak_stairs[facing=west,half=bottom]"
+        );
+
+        let mut mirrored = World::new();
+        mirrored
+            .place("oak_door[facing=east,hinge=left,half=lower]", [0, 0, 0])
+            .unwrap();
+        mirrored.mirror(Axis::X, 0).unwrap();
+        assert_eq!(
+            mirrored.layers[0].blocks[&[0, 0, 0]],
+            "minecraft:oak_door[facing=west,half=lower,hinge=right]"
+        );
+
+        let mut invalid = World::new();
+        invalid
+            .place("oak_stairs[facing=sideways]", [0, 0, 0])
+            .unwrap();
+        assert!(invalid.rotate(90, Axis::Y, [0, 0, 0]).is_err());
+        assert_eq!(
+            invalid.layers[0].blocks[&[0, 0, 0]],
+            "minecraft:oak_stairs[facing=sideways]"
+        );
+        assert!(invalid.undo().is_ok());
+        assert!(invalid.layers[0].blocks.is_empty());
     }
 
     #[test]

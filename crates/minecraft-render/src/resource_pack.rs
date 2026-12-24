@@ -806,6 +806,23 @@ mod tests {
     }
 
     #[test]
+    fn partial_properties_select_the_most_specific_matching_variant() {
+        let image = png(1, 1);
+        let data = zip(&[
+            ("assets/minecraft/blockstates/custom.json", br#"{"variants":{"":{"model":"block/full"},"facing=north":{"model":"block/half"}}}"#),
+            ("assets/minecraft/models/block/full.json", br##"{"textures":{"all":"block/test"},"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{"north":{"texture":"#all"}}}]}"##),
+            ("assets/minecraft/models/block/half.json", br##"{"textures":{"all":"block/test"},"elements":[{"from":[0,0,0],"to":[8,16,16],"faces":{"north":{"texture":"#all"}}}]}"##),
+            ("assets/minecraft/textures/block/test.png", &image),
+        ]);
+        let pack = ResourcePack::from_zip(&data).unwrap();
+
+        let north = pack.model("custom[facing=north,half=bottom]").unwrap();
+        let east = pack.model("custom[facing=east,half=bottom]").unwrap();
+        assert_eq!(north.faces[0].positions[2][0], 0.0);
+        assert_eq!(east.faces[0].positions[2][0], 0.5);
+    }
+
+    #[test]
     fn uvlocked_y_rotation_resolves_and_keeps_top_uvs_world_aligned() {
         let image = png(1, 1);
         let data = zip(&[
@@ -930,13 +947,11 @@ mod tests {
             );
         }
         let image = png(1025, 1);
-        assert!(
-            ResourcePack::from_zip(&zip(&[(
-                "assets/minecraft/textures/block/large.png",
-                &image
-            )]))
-            .is_err()
-        );
+        assert!(ResourcePack::from_zip(&zip(&[(
+            "assets/minecraft/textures/block/large.png",
+            &image
+        )]))
+        .is_err());
         let mut damaged = zip(&[("readme.txt", b"contents")]);
         damaged.truncate(damaged.len() - 10);
         assert!(ResourcePack::from_zip(&damaged).is_err());

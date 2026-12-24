@@ -1,19 +1,13 @@
-//! One static RGB colour per block id.
+//! One static RGB colour per block id for fallback geometry.
 //!
-//! Every block renders as a full 1×1×1 cube in a single flat colour —
-//! no textures, and (for now) no partial/custom block models: slabs,
-//! stairs, doors, fences, etc. all render as full cubes in their base
-//! material's colour. Common blocks get a curated colour; anything else
-//! falls back to a deterministic hash-derived colour so every id in
-//! `blocks.json` renders distinctly and stably.
+//! Common blocks get a curated colour; anything else falls back to a
+//! deterministic hash-derived colour so every id in `blocks.json` renders
+//! distinctly and stably when no resource-pack model is available.
 
 /// Bare id of a possibly namespaced block id (`minecraft:stone` → `stone`).
 fn bare(id: &str) -> &str {
-    let lower = id;
-    lower
-        .strip_prefix("minecraft:")
-        .unwrap_or(lower)
-        .trim()
+    let id = id.split_once('[').map_or(id, |(id, _)| id);
+    id.strip_prefix("minecraft:").unwrap_or(id).trim()
 }
 
 /// The sixteen dye colours, by prefix.
@@ -244,6 +238,10 @@ mod tests {
     fn curated_colours_are_stable_and_namespaced_ids_match() {
         assert_eq!(block_rgb("stone"), block_rgb("minecraft:stone"));
         assert_eq!(block_rgb("STONE"), block_rgb("stone"));
+        assert_eq!(
+            block_rgb("oak_stairs[facing=north]"),
+            block_rgb("minecraft:oak_stairs[facing=east,half=bottom]")
+        );
         assert_eq!(block_rgb("oak_planks"), [168, 136, 82]);
         assert_eq!(block_rgb("oak_leaves"), [70, 150, 60]);
         assert_eq!(block_rgb("white_wool"), [240, 240, 240]);

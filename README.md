@@ -155,11 +155,21 @@ face UVs, model rotations, and partial element geometry where the referenced
 assets are present. Missing models or textures continue to render as flat
 colour cubes.
 
-The harness stores block IDs but not block-state properties. For blockstates
-with variants, the renderer chooses the empty/default variant when present,
-otherwise the lexicographically first variant; conditional multipart parts
-whose properties are absent do not match.
-Consequently directional and neighbor-dependent shapes may look different
+Block arguments may include state properties in `id[key=value,...]` form,
+such as `oak_stairs[facing=north,half=bottom,shape=straight]` or
+`oak_log[axis=y]`. Namespaced and bare IDs are both accepted. Property syntax
+is validated, but the harness does not have a complete schema of every
+block's legal properties and values. Queries without properties match every
+state of that block; queries with properties match states containing all
+specified key/value pairs. Rotation and mirror operations update supported
+directional properties and reject known state combinations they cannot
+represent safely.
+
+For resource-pack variants, an ID without properties chooses the empty/default
+variant when present, otherwise the lexicographically first variant. With
+partial properties, the renderer selects the most-specific matching variant;
+multipart conditions requiring unspecified properties do not match. The
+renderer remains a visual approximation: neighbor-dependent shapes can differ
 from Minecraft. Resource packs that only override a few vanilla assets may
 not include the base Minecraft models/textures those overrides depend on;
 UV-locked quarter-turn block variants and forced-translucency model textures

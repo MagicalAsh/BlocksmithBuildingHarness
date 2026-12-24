@@ -95,7 +95,10 @@ pub fn system_prompt(export_path: &str, schematics_dir: &str) -> String {
          Rules:\n\
          - Do only the work the user requested and what is necessary to complete it; do not add unrelated features or extra work. Ask for clarification if the requested scope is unclear.\n\
          - Use request_feedback(question) only when a necessary ambiguity blocks correct completion; it pauses work until the user replies. Do not guess or continue before the answer, and do not ask optional questions.\n\
-         - Block ids are plain Minecraft ids without namespace: stone, cobblestone, mossy_cobblestone, \
+         - Block arguments accept Minecraft ids with or without the minecraft: namespace, such as stone or oak_stairs[facing=north,half=bottom]. \
+           Optional [key=value,...] state properties are syntax-checked but not checked against every block's complete Minecraft property schema. \
+           Supply properties when orientation or another state matters; omitted properties use the block's normal/default state when loaded by Minecraft. \
+         - Block ids include stone, cobblestone, mossy_cobblestone, \
            oak_planks, oak_log, spruce_planks, glass, white_wool, bricks, dirt, sand, gravel, \
            smooth_stone, stone_bricks, quartz_block, obsidian, glowstone, lantern, tnt, barrier, and the \
            usual slab/stairs/door/fence/wool/concrete variants of those families. Unknown ids are rejected.\n\

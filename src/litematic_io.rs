@@ -9,16 +9,16 @@
 //! [`gzip_with_limit`](litematica::task::decompress::gzip_with_limit) and
 //! parsed with [`Document::parse`](litematica::model::document::Document::parse);
 //! every non-air voxel of the selected regions becomes a
-//! `(local_pos, canonical_block_id)` pair with the schematic's minimum corner
-//! normalised to the origin. Block-state properties (facing, etc.) are
-//! dropped: the harness world stores plain block ids only.
+//! `(local_pos, canonical_block_state)` pair with the schematic's minimum
+//! corner normalised to the origin. Block-state properties are preserved.
 
-use crate::blocks::normalize_block;
+use crate::blocks::{normalize_block, parse_block_state, transform_block_state};
 use crate::world::{Axis, Pos};
 use litematica::knowledge::mc::{BlockPos, BlockSize, BlockState};
 use litematica::model::document::Document;
 use litematica::task::decompress::gzip_with_limit;
 use litematica::task::writer::{Layout, WriteOptions};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -101,14 +101,26 @@ impl Layout for SnapshotLayout {
         ];
         self.blocks
             .get(&world)
-            .map(|id| BlockState::from(id.clone()))
+            .map(|state| block_state_for_litematic(state))
     }
 
     fn block_palette(&self) -> HashSet<BlockState> {
         self.blocks
             .values()
-            .map(|id| BlockState::from(id.clone()))
+            .map(|state| block_state_for_litematic(state))
             .collect()
+    }
+}
+
+fn block_state_for_litematic(state: &str) -> BlockState {
+    let (name, properties) =
+        parse_block_state(state).expect("world block states are normalized before export");
+    BlockState {
+        name: Cow::Owned(name),
+        properties: properties
+            .into_iter()
+            .map(|(key, value)| (Cow::Owned(key), Cow::Owned(value)))
+            .collect(),
     }
 }
 
@@ -152,13 +164,21 @@ fn region_start(position: BlockPos, declared: BlockPos) -> Pos {
 
 /// Read every non-air block of the selected regions of a `.litematic` file.
 ///
-/// Returns `(local_pos, canonical_id)` pairs normalised so the selected
-/// regions' minimum corner is `(0,0,0)`. Air variants are skipped. An
-/// unknown block id anywhere in the selected regions is an error (the whole
-/// paste is rejected before any mutation).
+/// Returns `(local_pos, canonical_block_state)` pairs normalised so the
+/// selected regions' minimum corner is `(0,0,0)`. Air variants are skipped.
+/// An unknown block id or malformed state anywhere in the selected regions
+/// is an error (the whole paste is rejected before any mutation).
 pub fn read_blocks(path: &Path, selector: &RegionSelector) -> Result<Vec<(Pos, String)>, String> {
     let raw = std::fs::read(path)
         .map_err(|e| format!("cannot read schematic {}: {e}", path.display()))?;
+    read_blocks_bytes(&raw, path, selector)
+}
+
+fn read_blocks_bytes(
+    raw: &[u8],
+    path: &Path,
+    selector: &RegionSelector,
+) -> Result<Vec<(Pos, String)>, String> {
     let nbt = gzip_with_limit(&raw, MAX_DECOMPRESSED)
         .map_err(|e| format!("{} is not a valid gzip litematic: {e}", path.display()))?;
     let doc =
@@ -232,7 +252,18 @@ pub fn read_blocks(path: &Path, selector: &RegionSelector) -> Result<Vec<(Pos, S
                     if state.is_air_variant() {
                         continue;
                     }
-                    let canonical = normalize_block(&state.name).map_err(|e| {
+                    let state_text = if state.properties.is_empty() {
+                        state.name.to_string()
+                    } else {
+                        let properties = state
+                            .properties
+                            .iter()
+                            .map(|(key, value)| format!("{key}={value}"))
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        format!("{}[{properties}]", state.name)
+                    };
+                    let canonical = normalize_block(&state_text).map_err(|e| {
                         format!("schematic {} region '{}': {e}", path.display(), region.name)
                     })?;
                     out.push((
@@ -259,9 +290,9 @@ pub fn transform_blocks(
     blocks: Vec<(Pos, String)>,
     mirror: Option<Axis>,
     rotate_degrees: i32,
-) -> Vec<(Pos, String)> {
+) -> Result<Vec<(Pos, String)>, String> {
     if blocks.is_empty() {
-        return blocks;
+        return Ok(blocks);
     }
     let mut max: Pos = [0, 0, 0];
     for (p, _) in &blocks {
@@ -269,30 +300,24 @@ pub fn transform_blocks(
             max[a] = max[a].max(p[a]);
         }
     }
-    let mut out: Vec<(Pos, String)> = blocks
-        .into_iter()
-        .map(|(mut p, id)| {
-            if let Some(axis) = mirror {
-                let a = axis.index();
-                p[a] = max[a] - p[a];
-            }
-            (p, id)
-        })
-        .collect();
+    let mut out: Vec<(Pos, String)> = Vec::with_capacity(blocks.len());
+    for (mut p, id) in blocks {
+        if let Some(axis) = mirror {
+            let a = axis.index();
+            p[a] = max[a] - p[a];
+        }
+        out.push((p, id));
+    }
     if rotate_degrees != 0 {
         let (sx, sz) = (max[0] + 1, max[2] + 1);
-        out = out
-            .into_iter()
-            .map(|(p, id)| {
-                let np = match rotate_degrees {
-                    90 => [sz - 1 - p[2], p[1], p[0]],
-                    180 => [sx - 1 - p[0], p[1], sz - 1 - p[2]],
-                    270 => [p[2], p[1], sx - 1 - p[0]],
-                    _ => p,
-                };
-                (np, id)
-            })
-            .collect();
+        for (pos, _) in &mut out {
+            *pos = match rotate_degrees {
+                90 => [sz - 1 - pos[2], pos[1], pos[0]],
+                180 => [sx - 1 - pos[0], pos[1], sz - 1 - pos[2]],
+                270 => [pos[2], pos[1], sx - 1 - pos[0]],
+                _ => *pos,
+            };
+        }
     }
     let mut min: Pos = [i32::MAX; 3];
     for (p, _) in &out {
@@ -301,7 +326,15 @@ pub fn transform_blocks(
         }
     }
     out.into_iter()
-        .map(|(p, id)| ([p[0] - min[0], p[1] - min[1], p[2] - min[2]], id))
+        .map(|(p, id)| {
+            let state = transform_block_state(
+                &id,
+                mirror.map(Axis::index),
+                Some(Axis::Y.index()),
+                -rotate_degrees,
+            )?;
+            Ok(([p[0] - min[0], p[1] - min[1], p[2] - min[2]], state))
+        })
         .collect()
 }
 
@@ -319,7 +352,7 @@ mod tests {
 
     #[test]
     fn paste_rotate_90_swaps_xz_extents() {
-        let rotated = transform_blocks(sample(), None, 90);
+        let rotated = transform_blocks(sample(), None, 90).unwrap();
         let mut positions: Vec<Pos> = rotated.iter().map(|(p, _)| *p).collect();
         positions.sort();
         // sx=3, sz=2: (0,0,0)->(1,0,0); (2,0,0)->(1,0,2); (0,0,1)->(0,0,0)
@@ -328,9 +361,39 @@ mod tests {
 
     #[test]
     fn paste_mirror_x_flips_within_bbox() {
-        let mirrored = transform_blocks(sample(), Some(Axis::X), 0);
+        let mirrored = transform_blocks(sample(), Some(Axis::X), 0).unwrap();
         let mut positions: Vec<Pos> = mirrored.iter().map(|(p, _)| *p).collect();
         positions.sort();
         assert_eq!(positions, vec![[0, 0, 0], [2, 0, 0], [2, 0, 1]]);
+    }
+
+    #[test]
+    fn schematic_round_trip_preserves_palette_properties() {
+        let state = normalize_block("oak_stairs[half=top,facing=east,shape=inner_left]").unwrap();
+        let layout = SnapshotLayout::new(
+            [12, 4, -7],
+            [1, 1, 1],
+            HashMap::from([([12, 4, -7], state.clone())]),
+        );
+        let bytes = write_litematic_bytes("state-round-trip", &layout).unwrap();
+        let blocks =
+            read_blocks_bytes(&bytes, Path::new("memory.litematic"), &RegionSelector::All).unwrap();
+        assert_eq!(blocks, vec![([0, 0, 0], state)]);
+    }
+
+    #[test]
+    fn paste_transforms_directional_properties_with_coordinates() {
+        let state = normalize_block("oak_stairs[facing=north,half=bottom]").unwrap();
+        let transformed = transform_blocks(vec![([0, 0, 0], state)], None, 90).unwrap();
+        assert_eq!(
+            transformed[0].1,
+            "minecraft:oak_stairs[facing=east,half=bottom]"
+        );
+    }
+
+    #[test]
+    fn paste_rejects_unsupported_directional_values() {
+        let state = normalize_block("oak_stairs[facing=sideways]").unwrap();
+        assert!(transform_blocks(vec![([0, 0, 0], state)], Some(Axis::X), 0).is_err());
     }
 }
