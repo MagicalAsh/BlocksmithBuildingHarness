@@ -1,13 +1,21 @@
 //! The curated Minecraft block-id list and block-state validation.
 //!
 //! [`blocks.json`](../blocks.json) at the crate root is the machine-readable
-//! source of truth (bare ids, no namespace, sorted). It is embedded at
-//! compile time so the harness binary is self-contained, and it can later be
-//! lifted directly into a decoding grammar for fine-tuning. At runtime the
-//! list is parsed once into a set of canonical `minecraft:<id>` strings.
+//! source of truth (sorted block objects with bare ids and state variants). It
+//! is embedded at compile time so the harness binary is self-contained. At
+//! runtime its ids are parsed once into a set of canonical `minecraft:<id>`
+//! strings.
 
+use serde::Deserialize;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::OnceLock;
+
+#[derive(Deserialize)]
+struct BlockCatalogEntry {
+    id: String,
+    #[serde(rename = "variants")]
+    _variants: BTreeMap<String, Vec<String>>,
+}
 
 /// Every bare block id shipped with the harness (embedded `blocks.json`).
 pub static BLOCKS_JSON: &str = include_str!("../blocks.json");
@@ -15,11 +23,11 @@ pub static BLOCKS_JSON: &str = include_str!("../blocks.json");
 fn canonical_set() -> &'static HashSet<String> {
     static SET: OnceLock<HashSet<String>> = OnceLock::new();
     SET.get_or_init(|| {
-        let parsed: Vec<String> =
-            serde_json::from_str(BLOCKS_JSON).expect("blocks.json must be a JSON array of ids");
+        let parsed: Vec<BlockCatalogEntry> = serde_json::from_str(BLOCKS_JSON)
+            .expect("blocks.json must be a JSON array of block objects");
         parsed
             .into_iter()
-            .map(|id| format!("minecraft:{id}"))
+            .map(|BlockCatalogEntry { id, _variants: _ }| format!("minecraft:{id}"))
             .collect()
     })
 }
@@ -536,6 +544,37 @@ mod tests {
             assert!(normalize_block(&format!("minecraft:{id}")).is_ok());
         }
         assert!(block_count() >= 100);
+    }
+
+    #[test]
+    fn shipped_catalog_has_sorted_ids_and_block_state_variants() {
+        let catalog: Vec<BlockCatalogEntry> =
+            serde_json::from_str(BLOCKS_JSON).expect("blocks.json must have valid catalog entries");
+        let ids: Vec<_> = catalog.iter().map(|block| block.id.as_str()).collect();
+        assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+
+        let stairs = catalog
+            .iter()
+            .find(|block| block.id == "oak_stairs")
+            .expect("oak_stairs should be in the catalog");
+        assert!(stairs._variants["facing"]
+            .iter()
+            .any(|value| value == "north"));
+        assert!(stairs._variants["facing"]
+            .iter()
+            .any(|value| value == "east"));
+        assert!(stairs._variants["half"]
+            .iter()
+            .any(|value| value == "bottom"));
+        assert!(stairs._variants["half"].iter().any(|value| value == "top"));
+
+        let stone = catalog
+            .iter()
+            .find(|block| block.id == "stone")
+            .expect("stone should be in the catalog");
+        assert!(stone._variants.is_empty());
+        assert_eq!(catalog.len(), block_count());
+        assert!(normalize_block("oak_stairs[facing=north,half=bottom]").is_ok());
     }
 
     #[test]

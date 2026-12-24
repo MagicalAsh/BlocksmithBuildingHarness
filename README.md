@@ -275,12 +275,50 @@ the `example_house_session_and_litematic_round_trip` test.
 | File | Role |
 | --- | --- |
 | `crates/blocksmith-harness/src/world.rs` | The world: layered sparse state, compositing, undo, and every deterministic tool implementation. All argument validation happens before any mutation. |
-| `crates/blocksmith-harness/src/blocks.rs` + `crates/blocksmith-harness/blocks.json` | Curated block-id list (machine-readable `BlockID` enum, embedded at compile time). Ids are validated on every call. |
+| `crates/blocksmith-harness/src/blocks.rs` + `crates/blocksmith-harness/blocks.json` | Curated block catalog (IDs and Minecraft state-property values, embedded at compile time). Ids are validated on every call. |
 | `crates/blocksmith-harness/src/litematic_io.rs` | `.litematic` reading/writing on top of the `litematica` crate (single-region writer layout; multi-region reader for `paste`). |
 | `crates/blocksmith-harness/src/tools.rs` | Rig `DynamicTool` definitions binding tool names/schemas to `World` methods over a shared `Arc<Mutex<World>>`. |
 | `crates/blocksmith-harness/src/io.rs` | `HarnessIo` trait — the front-end seam. `CliIo` prints to the terminal; `WebIo` backs the local browser UI. |
 | `crates/blocksmith-harness/src/session.rs` | The agentic loop (rig `Agent`): prompt rounds with chat history until `export_litematic` succeeds, asking the user for extra input between rounds in interactive mode. |
 | `crates/blocksmith-harness/src/main.rs` | CLI parsing, env loading, model construction (OpenAI chat wire via rig). |
+
+The block catalog is a sorted JSON array of objects with an `id` and a
+`variants` map. Each property maps to its possible values as strings (for
+example, `true`/`false` and numeric values remain strings); blocks without
+properties use an empty map. Runtime validation continues to validate block
+IDs and property syntax, not block-specific property semantics. The curated ID
+scope comes from the `id` fields in `crates/blocksmith-harness/blocks.json`;
+the generator uses those IDs as input and replaces variants from source
+metadata when available. To add a curated block, add an object with its `id`
+before running the generator; its `variants` field may be omitted only if the
+ID exists in a pinned source.
+
+The pinned 1.21.4 summary is the primary metadata source; a pinned 1.21.11
+summary supplies IDs added later. For legacy/non-vanilla curated IDs absent
+from both sources, the generator retains their existing catalog variants,
+including empty maps where no block-state metadata is available. These
+fallback variants must be maintained directly in the catalog.
+
+Regenerate `blocks.json` using the pinned Minecraft Java 1.21.4 block-state
+summary in `misode/mcmeta` (commit
+`1b221f1ccc1c12b6f995496eab448ba56d397f0d`), plus the later-version fallback
+for added blocks (1.21.11 commit
+`c976eb3b2cfcb9f205171527dec46b266afa3ac9`):
+
+```powershell
+python crates\blocksmith-harness\tools\generate_blocks.py
+python crates\blocksmith-harness\tools\generate_blocks.py --check
+```
+
+The generator reads and writes `blocks.json` by default, downloads both pinned
+summaries, and fails if a catalog ID is absent from them and has no catalog
+variants, or if the input format is unexpected. Pass `--catalog <FILE>` to
+read IDs from a different catalog when generating to another output file. Its
+tests can be run with:
+
+```powershell
+python -m unittest discover -s crates\blocksmith-harness\tools -p "test_*.py"
+```
 
 World semantics in brief (see `HarnessPrompt.md`):
 
