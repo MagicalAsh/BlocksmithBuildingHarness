@@ -49,7 +49,7 @@ Options:
   --output <PATH>     Schematic path for export_litematic (default: build.litematic)
   --schematics <DIR>  Directory paste resolves .litematic names in (default: schematics)
   --resource-pack <ZIP> Default Java resource pack for rendering and the web UI
-  --max-turns <N>     Model/tool turns per prompt round (default: 64)
+  --max-turns <N>     Model/tool turns per prompt round (default: 100)
   --max-rounds <N>    Prompt rounds before giving up (default: 20 interactive, 6 headless)
   --web               Start the localhost browser UI (build with --features web)
   -h, --help          Show this help
@@ -65,7 +65,7 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
         prompt_text: None,
         output: "build.litematic".to_string(),
         schematics: "schematics".to_string(),
-        max_turns: 64,
+        max_turns: 100,
         max_rounds: 0, // resolved below
         resource_pack: None,
         web: false,
@@ -323,6 +323,21 @@ mod tests {
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_string()).collect()
+    }
+
+    #[test]
+    fn max_turns_defaults_to_100_and_is_used_in_web_mode() {
+        let cli = parse_args(&args(&["--web"])).unwrap();
+        assert_eq!(cli.max_turns, 100);
+        assert!(cli.web);
+        assert!(USAGE.contains("(default: 100)"));
+    }
+
+    #[test]
+    fn max_turns_override_is_used_in_web_mode() {
+        let cli = parse_args(&args(&["--max-turns", "37", "--web"])).unwrap();
+        assert_eq!(cli.max_turns, 37);
+        assert!(cli.web);
     }
 
     #[test]

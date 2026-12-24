@@ -48,7 +48,8 @@ until export:
 Options: `--env-file <FILE>` (use this file instead of `.env`),
 `--prompt <FILE>`, `--output <PATH>` (default
 `build.litematic`), `--schematics <DIR>` (default `schematics`, where
-`paste` resolves `.litematic` names), `--max-turns <N>`,
+`paste` resolves `.litematic` names), `--max-turns <N>` (default 100
+model/tool turns per prompt round),
 `--max-rounds <N>`, `--resource-pack <ZIP>`, plus an optional positional
 prompt. Resource-pack selection applies to the browser server and, when built
 with `--features render`, to the native `render` tool.

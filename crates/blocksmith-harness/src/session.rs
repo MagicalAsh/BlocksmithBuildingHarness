@@ -103,6 +103,7 @@ fn system_prompt_with_render(
          Rules:\n\
          - Do only the work the user requested and what is necessary to complete it; do not add unrelated features or extra work. Ask for clarification if the requested scope is unclear.\n\
          - Use request_feedback(question) only when a necessary ambiguity blocks correct completion; it pauses work until the user replies. Do not guess or continue before the answer, and do not ask optional questions.\n\
+         - When multiple tool calls are independent and all arguments are known, call them together in one response to avoid unnecessary round trips. Wait for results before any call that depends on a prior result or world change; keep feedback, inspect/fix cycles, validate, and export in their required sequence.\n\
          - Block arguments accept Minecraft ids with or without the minecraft: namespace, such as stone or oak_stairs[facing=north,half=bottom]. \
            Optional [key=value,...] state properties are syntax-checked but not checked against every block's complete Minecraft property schema. \
            Supply properties when orientation or another state matters; omitted properties use the block's normal/default state when loaded by Minecraft. \
@@ -538,6 +539,19 @@ mod tests {
         assert!(p.contains("request_feedback(question)"));
         assert!(p.contains("-64"));
         assert!(!p.contains("render(camera_pos, yaw, pitch)"));
+    }
+
+    #[test]
+    fn system_prompt_encourages_batching_independent_tool_calls_with_or_without_render() {
+        for render_available in [false, true] {
+            let prompt = system_prompt_with_render("out.litematic", "schematics", render_available);
+            assert!(prompt.contains("call them together in one response"));
+            assert!(prompt.contains("Wait for results before any call that depends"));
+            assert_eq!(
+                prompt.contains("render(camera_pos, yaw, pitch)"),
+                render_available
+            );
+        }
     }
 
     #[test]
