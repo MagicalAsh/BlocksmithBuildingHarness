@@ -24,7 +24,7 @@ works — MSVC `link.exe`, or MinGW-w64 with the
 
 ```powershell
 cargo build
-.\target\debug\minecraft-build-harness.exe
+.\target\debug\blocksmith-harness.exe
 ```
 
 Interactive mode prompts on stdin ("Describe the Minecraft build:"),
@@ -42,7 +42,7 @@ Headless mode reads the initial prompt from a file and auto-continues
 until export:
 
 ```powershell
-.\target\debug\minecraft-build-harness.exe --prompt house.txt --output house.litematic
+.\target\debug\blocksmith-harness.exe --prompt house.txt --output house.litematic
 ```
 
 Options: `--env-file <FILE>` (use this file instead of `.env`),
@@ -63,13 +63,13 @@ WebGPU through the same Bevy/`wgpu` renderer used for native captures. It
 requires a browser with WebGPU enabled and a compatible GPU/driver; WebGL2
 fallback is not currently supported.
 
-Build the browser renderer once (repeat after changing `minecraft-render`):
+Build the browser renderer once (repeat after changing `blocksmith-render`):
 
 ```powershell
 rustup target add wasm32-unknown-unknown
 cargo install wasm-bindgen-cli --version 0.2.130 --locked
-cargo build -p minecraft-render-web --target wasm32-unknown-unknown --release
-wasm-bindgen --target web --out-name minecraft_render --out-dir web\renderer target\wasm32-unknown-unknown\release\minecraft_render_web.wasm
+cargo build -p blocksmith-render-web --target wasm32-unknown-unknown --release
+wasm-bindgen --target web --out-name minecraft_render --out-dir crates\blocksmith-harness\web\renderer target\wasm32-unknown-unknown\release\blocksmith_render_web.wasm
 ```
 
 The `wasm-bindgen-cli` version must match `wasm-bindgen` in `Cargo.lock`.
@@ -235,7 +235,7 @@ resource-pack limitations above.
 Prompt-file mode (abridged actual output):
 
 ```text
-$ minecraft-build-harness --prompt house.txt --output house.litematic
+$ blocksmith-harness --prompt house.txt --output house.litematic
 [tool] fill({"block":"stone","from_pos":[-3,0,-3],"to_pos":[3,0,3]})
 [result] fill: {"blocks_added":49,"blocks_replaced":0,...}
 [tool] hollow_shell({"block":"oak_planks","from_pos":[-3,1,-3],"thickness":1,"to_pos":[3,3,3]})
@@ -254,13 +254,13 @@ the `example_house_session_and_litematic_round_trip` test.
 
 | File | Role |
 | --- | --- |
-| `src/world.rs` | The world: layered sparse state, compositing, undo, and every deterministic tool implementation. All argument validation happens before any mutation. |
-| `src/blocks.rs` + `blocks.json` | Curated block-id list (machine-readable `BlockID` enum, embedded at compile time). Ids are validated on every call. |
-| `src/litematic_io.rs` | `.litematic` reading/writing on top of the `litematica` crate (single-region writer layout; multi-region reader for `paste`). |
-| `src/tools.rs` | Rig `DynamicTool` definitions binding tool names/schemas to `World` methods over a shared `Arc<Mutex<World>>`. |
-| `src/io.rs` | `HarnessIo` trait — the front-end seam. `CliIo` prints to the terminal; `WebIo` backs the local browser UI. |
-| `src/session.rs` | The agentic loop (rig `Agent`): prompt rounds with chat history until `export_litematic` succeeds, asking the user for extra input between rounds in interactive mode. |
-| `src/main.rs` | CLI parsing, env loading, model construction (OpenAI chat wire via rig). |
+| `crates/blocksmith-harness/src/world.rs` | The world: layered sparse state, compositing, undo, and every deterministic tool implementation. All argument validation happens before any mutation. |
+| `crates/blocksmith-harness/src/blocks.rs` + `crates/blocksmith-harness/blocks.json` | Curated block-id list (machine-readable `BlockID` enum, embedded at compile time). Ids are validated on every call. |
+| `crates/blocksmith-harness/src/litematic_io.rs` | `.litematic` reading/writing on top of the `litematica` crate (single-region writer layout; multi-region reader for `paste`). |
+| `crates/blocksmith-harness/src/tools.rs` | Rig `DynamicTool` definitions binding tool names/schemas to `World` methods over a shared `Arc<Mutex<World>>`. |
+| `crates/blocksmith-harness/src/io.rs` | `HarnessIo` trait — the front-end seam. `CliIo` prints to the terminal; `WebIo` backs the local browser UI. |
+| `crates/blocksmith-harness/src/session.rs` | The agentic loop (rig `Agent`): prompt rounds with chat history until `export_litematic` succeeds, asking the user for extra input between rounds in interactive mode. |
+| `crates/blocksmith-harness/src/main.rs` | CLI parsing, env loading, model construction (OpenAI chat wire via rig). |
 
 World semantics in brief (see `HarnessPrompt.md`):
 
@@ -287,7 +287,7 @@ World semantics in brief (see `HarnessPrompt.md`):
 
 ```powershell
 cargo test
-cargo test -p minecraft-render
+cargo test -p blocksmith-render
 ```
 
 The renderer tests cover ZIP input, model inheritance, blockstate selection,

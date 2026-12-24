@@ -2515,6 +2515,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "blocksmith-harness"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "blocksmith-render",
+ "dotenvy",
+ "futures-util",
+ "litematica",
+ "rig",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "blocksmith-render"
+version = "0.1.0"
+dependencies = [
+ "bevy",
+ "image",
+ "serde_json",
+ "wasm-bindgen",
+ "zip",
+]
+
+[[package]]
+name = "blocksmith-render-web"
+version = "0.1.0"
+dependencies = [
+ "blocksmith-render",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "brotli"
 version = "9.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6573,40 +6607,6 @@ checksum = "f7c44f8e672c00fe5308fa235f821cb4198414e1c77935c1ab6948d3fd78550e"
 dependencies = [
  "mime",
  "unicase",
-]
-
-[[package]]
-name = "minecraft-build-harness"
-version = "0.1.0"
-dependencies = [
- "axum",
- "dotenvy",
- "futures-util",
- "litematica",
- "minecraft-render",
- "rig",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "minecraft-render"
-version = "0.1.0"
-dependencies = [
- "bevy",
- "image",
- "serde_json",
- "wasm-bindgen",
- "zip",
-]
-
-[[package]]
-name = "minecraft-render-web"
-version = "0.1.0"
-dependencies = [
- "minecraft-render",
- "wasm-bindgen",
 ]
 
 [[package]]

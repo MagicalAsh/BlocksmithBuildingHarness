@@ -152,7 +152,7 @@ mod tests {
     use std::io::{Cursor, Write};
 
     /// Requires a wgpu adapter (GPU or software rasteriser in CI):
-    /// `cargo test -p minecraft-render --features png-capture -- --ignored`
+    /// `cargo test -p blocksmith-render --features png-capture -- --ignored`
     #[test]
     #[ignore = "needs a GPU/wgpu adapter"]
     fn renders_a_cube_to_png() {

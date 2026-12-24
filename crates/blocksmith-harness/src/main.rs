@@ -1,7 +1,7 @@
 //! Command-line entry point.
 //!
 //! ```text
-//! minecraft-build-harness [--env-file FILE] [--prompt FILE] [--output PATH]
+//! blocksmith-harness [--env-file FILE] [--prompt FILE] [--output PATH]
 //!                         [--schematics DIR] [--max-turns N] [--max-rounds N]
 //!                         [--resource-pack ZIP] [--web]
 //!                         [PROMPT TEXT...]
@@ -13,8 +13,8 @@
 //! configuration comes from the environment (see `.env`):
 //! `OPENAI_BASE_URL`, `OPENAI_API_KEY`, and `MODEL`.
 
-use minecraft_build_harness::io::{CliIo, HarnessIo};
-use minecraft_build_harness::session::{build_agent, fresh_world, run_session, SessionConfig};
+use blocksmith_harness::io::{CliIo, HarnessIo};
+use blocksmith_harness::session::{build_agent, fresh_world, run_session, SessionConfig};
 use rig::providers::openai::OpenAIConfig;
 use std::ffi::OsString;
 #[cfg(feature = "render")]
@@ -37,7 +37,7 @@ struct Cli {
 }
 
 const USAGE: &str = "\
-Usage: minecraft-build-harness [OPTIONS] [PROMPT...]
+Usage: blocksmith-harness [OPTIONS] [PROMPT...]
 
 Options:
   --env-file <FILE>   Load environment variables from FILE instead of .env
@@ -124,7 +124,7 @@ fn resolve_resource_pack_path(
 }
 
 #[cfg(feature = "render")]
-fn load_resource_pack(path: &Path) -> Result<minecraft_render::ResourcePack, String> {
+fn load_resource_pack(path: &Path) -> Result<blocksmith_render::ResourcePack, String> {
     const MAX_RESOURCE_PACK_BYTES: u64 = 64 * 1024 * 1024;
     let metadata = std::fs::metadata(path)
         .map_err(|error| format!("cannot read resource pack {}: {error}", path.display()))?;
@@ -146,7 +146,7 @@ fn load_resource_pack(path: &Path) -> Result<minecraft_render::ResourcePack, Str
             "resource pack exceeds the {MAX_RESOURCE_PACK_BYTES}-byte limit"
         ));
     }
-    minecraft_render::ResourcePack::from_zip(&bytes)
+    blocksmith_render::ResourcePack::from_zip(&bytes)
 }
 
 #[tokio::main]
@@ -190,7 +190,7 @@ async fn run() -> Result<(), String> {
     if cli.web {
         #[cfg(feature = "web")]
         {
-            return minecraft_build_harness::web::serve_with_resource_pack(
+            return blocksmith_harness::web::serve_with_resource_pack(
                 cli.output,
                 cli.schematics,
                 cli.max_turns,

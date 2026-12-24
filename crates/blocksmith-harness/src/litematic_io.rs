@@ -25,7 +25,7 @@ use std::path::Path;
 /// Minecraft data version written into exported files (1.21.4).
 pub const MINECRAFT_DATA_VERSION: i32 = 4189;
 /// Author credited in exported file metadata.
-pub const SCHEMATIC_AUTHOR: &str = "minecraft-build-harness";
+pub const SCHEMATIC_AUTHOR: &str = "blocksmith-harness";
 /// Hard cap on voxels read from one schematic file. The world volume itself
 /// is at most ~549k cells, so anything larger cannot paste fully in-bounds;
 /// the cap only guards against hostile/absurd declared sizes.

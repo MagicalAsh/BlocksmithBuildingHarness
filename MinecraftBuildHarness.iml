@@ -2,7 +2,13 @@
 <module type="RUST_MODULE" version="4">
   <component name="NewModuleRootManager" inherit-compiler-output="true">
     <exclude-output />
-    <content url="file://$MODULE_DIR$" />
+    <content url="file://$MODULE_DIR$">
+      <sourceFolder url="file://$MODULE_DIR$/crates/blocksmith-harness/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/blocksmith-harness/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/blocksmith-render-web/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/blocksmith-render/src" isTestSource="false" />
+      <excludeFolder url="file://$MODULE_DIR$/target" />
+    </content>
     <orderEntry type="inheritedJdk" />
     <orderEntry type="sourceFolder" forTests="false" />
   </component>

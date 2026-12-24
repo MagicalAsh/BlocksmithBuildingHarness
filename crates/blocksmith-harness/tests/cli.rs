@@ -19,7 +19,7 @@ impl TestDir {
     }
 
     fn run(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_minecraft-build-harness"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_blocksmith-harness"));
         command.args(args).current_dir(&self.0).env_clear();
         for (key, value) in env {
             command.env(key, value);

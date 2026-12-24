@@ -2,7 +2,7 @@
 
 #[cfg(target_arch = "wasm32")]
 mod web {
-    use minecraft_render::browser;
+    use blocksmith_render::browser;
     use wasm_bindgen::prelude::*;
 
     #[wasm_bindgen]

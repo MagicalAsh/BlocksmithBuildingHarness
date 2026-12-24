@@ -149,7 +149,7 @@ impl SessionCancellation {
 pub trait HarnessIo: Send + Sync {
     /// Active renderer resource pack, shared with the user-facing preview.
     #[cfg(feature = "render")]
-    fn resource_pack(&self) -> Option<std::sync::Arc<minecraft_render::ResourcePack>> {
+    fn resource_pack(&self) -> Option<std::sync::Arc<blocksmith_render::ResourcePack>> {
         None
     }
     /// A tool call is about to execute.
@@ -220,7 +220,7 @@ pub struct CliIo {
     cancellation: SessionCancellation,
     usage: Mutex<UsageTotals>,
     #[cfg(feature = "render")]
-    resource_pack: Option<std::sync::Arc<minecraft_render::ResourcePack>>,
+    resource_pack: Option<std::sync::Arc<blocksmith_render::ResourcePack>>,
 }
 
 impl CliIo {
@@ -235,7 +235,7 @@ impl CliIo {
     }
 
     #[cfg(feature = "render")]
-    pub fn set_resource_pack(&mut self, pack: minecraft_render::ResourcePack) {
+    pub fn set_resource_pack(&mut self, pack: blocksmith_render::ResourcePack) {
         self.resource_pack = Some(std::sync::Arc::new(pack));
     }
 }
@@ -264,7 +264,7 @@ fn read_stdin_line(stdin: &Mutex<std::io::Stdin>) -> Option<String> {
 
 impl HarnessIo for CliIo {
     #[cfg(feature = "render")]
-    fn resource_pack(&self) -> Option<std::sync::Arc<minecraft_render::ResourcePack>> {
+    fn resource_pack(&self) -> Option<std::sync::Arc<blocksmith_render::ResourcePack>> {
         self.resource_pack.clone()
     }
     fn on_tool_call(&self, tool: &str, args: &Value) {

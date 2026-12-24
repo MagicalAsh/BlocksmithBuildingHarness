@@ -20,7 +20,7 @@ use crate::world::{
     region_selector_from_json, Axis, HarnessError, Pos, World, MAX_FILL, MAX_SHAPE,
 };
 #[cfg(feature = "render")]
-use minecraft_render::{CameraSpec, RenderScene};
+use blocksmith_render::{CameraSpec, RenderScene};
 use rig::message::ToolName;
 #[cfg(feature = "render")]
 use rig::message::{DocumentSourceKind, Image, ImageMediaType, ToolResultContent};
@@ -772,7 +772,7 @@ fn make_render_tool(world: &SharedWorld, io: &Arc<dyn HarnessIo>) -> DynamicTool
                 let pitch = camera.pitch_degrees;
                 let pack = io.resource_pack();
                 let png = match tokio::task::spawn_blocking(move || {
-                    minecraft_render::render_to_png_with_pack(&scene, &camera, width, height, pack.as_deref())
+                    blocksmith_render::render_to_png_with_pack(&scene, &camera, width, height, pack.as_deref())
                 })
                 .await
                 {

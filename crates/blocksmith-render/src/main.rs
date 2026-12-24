@@ -2,13 +2,13 @@
 //! headless native) or in an interactive Bevy window.
 //!
 //! ```text
-//! minecraft-render-demo --png house.png [--width 512] [--height 512]
+//! blocksmith-render --png house.png [--width 512] [--height 512]
 //!                       [--yaw DEG] [--pitch DEG] [--pos x,y,z]
-//! minecraft-render-demo            # interactive window
+//! blocksmith-render                 # interactive window
 //! ```
 
 #[cfg(not(target_arch = "wasm32"))]
-use minecraft_render::{CameraSpec, RenderScene};
+use blocksmith_render::{CameraSpec, RenderScene};
 
 #[cfg(not(target_arch = "wasm32"))]
 fn demo_scene() -> RenderScene {
@@ -74,7 +74,7 @@ fn main() {
                 }
             }
             "-h" | "--help" => {
-                eprintln!("Usage: minecraft-render-demo [--png PATH] [--width N] [--height N] [--yaw DEG] [--pitch DEG] [--pos x,y,z]");
+                eprintln!("Usage: blocksmith-render [--png PATH] [--width N] [--height N] [--yaw DEG] [--pitch DEG] [--pos x,y,z]");
                 return;
             }
             other => {
@@ -90,7 +90,7 @@ fn main() {
     match png {
         Some(path) => {
             #[cfg(feature = "png-capture")]
-            match minecraft_render::render_to_png(&scene, &camera, width, height) {
+            match blocksmith_render::render_to_png(&scene, &camera, width, height) {
                 Ok(bytes) => {
                     if let Err(e) = std::fs::write(&path, &bytes) {
                         eprintln!("cannot write {path}: {e}");
@@ -106,12 +106,12 @@ fn main() {
             #[cfg(not(feature = "png-capture"))]
             {
                 let _ = (path, width, height);
-                eprintln!("PNG capture needs the png-capture feature: cargo build -p minecraft-render --features png-capture");
+                eprintln!("PNG capture needs the png-capture feature: cargo build -p blocksmith-render --features png-capture");
                 std::process::exit(1);
             }
         }
         None => {
-            if let Err(e) = minecraft_render::run_interactive(&scene, &camera, "Minecraft Render Demo") {
+            if let Err(e) = blocksmith_render::run_interactive(&scene, &camera, "Minecraft Render Demo") {
                 eprintln!("render failed: {e}");
                 std::process::exit(1);
             }

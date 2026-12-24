@@ -14,7 +14,7 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use minecraft_render::{block_rgb, render_to_png_with_pack, CameraSpec, RenderScene, ResourcePack};
+use blocksmith_render::{block_rgb, render_to_png_with_pack, CameraSpec, RenderScene, ResourcePack};
 use rig::catalog::{Catalog, Sampling};
 use rig::providers::openai::{OpenAI, OpenAIConfig};
 use rig::providers::registry::ProviderId;
@@ -1364,7 +1364,7 @@ mod tests {
         loop {
             let id = NEXT_TEST_FILE.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!(
-                "minecraft-build-harness-{prefix}-{}-{id}.litematic",
+                "blocksmith-harness-{prefix}-{}-{id}.litematic",
                 std::process::id()
             ));
             if !path.exists() {
