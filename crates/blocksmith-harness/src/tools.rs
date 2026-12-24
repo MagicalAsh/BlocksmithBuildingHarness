@@ -191,6 +191,16 @@ fn str_at(args: &Value, key: &str) -> Result<String, HarnessError> {
         .ok_or_else(|| bad(format!("missing required string argument '{key}'")))
 }
 
+fn optional_usize_at(args: &Value, key: &str, default: usize) -> Result<usize, HarnessError> {
+    let Some(value) = args.get(key) else {
+        return Ok(default);
+    };
+    let value = value
+        .as_u64()
+        .ok_or_else(|| bad(format!("argument '{key}' must be a non-negative integer")))?;
+    usize::try_from(value).map_err(|_| bad(format!("argument '{key}' is out of range")))
+}
+
 fn opt_str_at(args: &Value, key: &str) -> Option<String> {
     args.get(key).and_then(Value::as_str).map(str::to_string)
 }
@@ -330,6 +340,71 @@ pub(crate) fn tools_for_model(
             p
         }, &["block"]),
         |w, a| w.find(&str_at(a, "block")?, opt_region(a)?)));
+
+    tools.push(make_tool(
+        world,
+        io,
+        "search_blocks",
+        "Search the embedded block catalog by whole-ID glob. Use '*' for any sequence and '?' for one character; optionally prefix with minecraft:. Returns sorted bare IDs, total matches, and a numeric next_cursor when another page remains. This searches catalog names, not blocks placed in the world.",
+        obj(
+            json!({
+                "pattern": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "description": "Whole block ID glob, e.g. *stairs or minecraft:oak_*; '*' matches any sequence and '?' matches one character"
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": crate::blocks::MAX_BLOCK_SEARCH_LIMIT,
+                    "description": format!("Maximum results per page (default {})", crate::blocks::DEFAULT_BLOCK_SEARCH_LIMIT)
+                },
+                "cursor": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Numeric offset returned as next_cursor by the previous page; default 0"
+                }
+            }),
+            &["pattern"],
+        ),
+        |_, args| {
+            let limit = optional_usize_at(
+                args,
+                "limit",
+                crate::blocks::DEFAULT_BLOCK_SEARCH_LIMIT,
+            )?;
+            let cursor = optional_usize_at(args, "cursor", 0)?;
+            let (blocks, total, next_cursor) =
+                crate::blocks::search_blocks(&str_at(args, "pattern")?, limit, cursor)
+                    .map_err(bad)?;
+            Ok(json!({
+                "blocks": blocks,
+                "total": total,
+                "next_cursor": next_cursor,
+            }))
+        },
+    ));
+
+    tools.push(make_tool(
+        world,
+        io,
+        "describe_block",
+        "Return the curated property names and allowed string values for one exact block catalog ID. Accepts a bare ID or minecraft: prefix; do not include state properties. An empty variants object means the catalog has no property metadata for that block. This reference does not validate property combinations during placement.",
+        obj(
+            json!({
+                "id": {
+                    "type": "string",
+                    "description": "Exact bare block ID or namespaced Minecraft ID, e.g. oak_stairs or minecraft:oak_stairs"
+                }
+            }),
+            &["id"],
+        ),
+        |_, args| {
+            let (id, variants) = crate::blocks::describe_block(&str_at(args, "id")?).map_err(bad)?;
+            Ok(json!({"id": id, "variants": variants}))
+        },
+    ));
 
     tools.push(make_tool(world, io, "layer_create",
         "Create an empty enabled layer on top of the stack. Name must be l1..l8 (max 8 layers besides default).",
@@ -822,6 +897,8 @@ pub fn tool_names() -> Vec<&'static str> {
         "bounds",
         "count",
         "find",
+        "search_blocks",
+        "describe_block",
         "layer_create",
         "layer_delete",
         "layer_set_enabled",
@@ -926,6 +1003,46 @@ mod tests {
         assert!(names.iter().any(|name| name == "render"));
         #[cfg(not(feature = "render"))]
         assert!(!names.iter().any(|name| name == "render"));
+    }
+
+    #[tokio::test]
+    async fn catalog_tools_search_describe_and_leave_world_unchanged() {
+        let world = shared_world(World::new());
+        let io: Arc<dyn HarnessIo> = Arc::new(NullIo::default());
+        let tools = all_tools(&world, &io);
+        let before = world.lock().unwrap().bounds_tool();
+
+        let search = tools
+            .iter()
+            .find(|tool| tool.name().as_str() == "search_blocks")
+            .unwrap();
+        let result = search
+            .run(json!({"pattern": "minecraft:oak_stairs", "limit": 10}))
+            .await
+            .unwrap();
+        let content = format!("{:?}", result.as_content());
+        assert!(content.contains("oak_stairs"), "{content}");
+        assert!(content.contains("total"), "{content}");
+
+        let describe = tools
+            .iter()
+            .find(|tool| tool.name().as_str() == "describe_block")
+            .unwrap();
+        let result = describe.run(json!({"id": "oak_stairs"})).await.unwrap();
+        let content = format!("{:?}", result.as_content());
+        assert!(content.contains("variants"), "{content}");
+        assert!(content.contains("facing"), "{content}");
+        assert!(content.contains("north"), "{content}");
+
+        assert!(search
+            .run(json!({"pattern": "oak_*", "limit": 101}))
+            .await
+            .is_err());
+        assert!(describe
+            .run(json!({"id": "oak_stairs[facing=north]"}))
+            .await
+            .is_err());
+        assert_eq!(world.lock().unwrap().bounds_tool(), before);
     }
 
     #[tokio::test]

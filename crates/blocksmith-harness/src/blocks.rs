@@ -3,8 +3,7 @@
 //! [`blocks.json`](../blocks.json) at the crate root is the machine-readable
 //! source of truth (sorted block objects with bare ids and state variants). It
 //! is embedded at compile time so the harness binary is self-contained. At
-//! runtime its ids are parsed once into a set of canonical `minecraft:<id>`
-//! strings.
+//! runtime it is parsed once and reused for ID validation and catalog lookup.
 
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashSet};
@@ -13,21 +12,30 @@ use std::sync::OnceLock;
 #[derive(Deserialize)]
 struct BlockCatalogEntry {
     id: String,
-    #[serde(rename = "variants")]
-    _variants: BTreeMap<String, Vec<String>>,
+    variants: BTreeMap<String, Vec<String>>,
 }
 
 /// Every bare block id shipped with the harness (embedded `blocks.json`).
 pub static BLOCKS_JSON: &str = include_str!("../blocks.json");
 
+const MAX_BLOCK_PATTERN_LENGTH: usize = 128;
+pub const DEFAULT_BLOCK_SEARCH_LIMIT: usize = 50;
+pub const MAX_BLOCK_SEARCH_LIMIT: usize = 100;
+
+fn catalog() -> &'static [BlockCatalogEntry] {
+    static CATALOG: OnceLock<Vec<BlockCatalogEntry>> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        serde_json::from_str(BLOCKS_JSON)
+            .expect("blocks.json must be a JSON array of block objects")
+    })
+}
+
 fn canonical_set() -> &'static HashSet<String> {
     static SET: OnceLock<HashSet<String>> = OnceLock::new();
     SET.get_or_init(|| {
-        let parsed: Vec<BlockCatalogEntry> = serde_json::from_str(BLOCKS_JSON)
-            .expect("blocks.json must be a JSON array of block objects");
-        parsed
-            .into_iter()
-            .map(|BlockCatalogEntry { id, _variants: _ }| format!("minecraft:{id}"))
+        catalog()
+            .iter()
+            .map(|entry| format!("minecraft:{}", entry.id))
             .collect()
     })
 }
@@ -40,6 +48,133 @@ pub fn block_ids() -> &'static HashSet<String> {
 /// Number of valid block ids.
 pub fn block_count() -> usize {
     block_ids().len()
+}
+
+/// Search the embedded catalog by a whole-ID glob (`*` and `?`).
+///
+/// Results are sorted bare IDs. `cursor` is an offset into the complete
+/// sorted match list; a next cursor is returned only when more results remain.
+pub fn search_blocks(
+    pattern: &str,
+    limit: usize,
+    cursor: usize,
+) -> Result<(Vec<String>, usize, Option<usize>), String> {
+    if limit == 0 || limit > MAX_BLOCK_SEARCH_LIMIT {
+        return Err(format!(
+            "limit must be between 1 and {MAX_BLOCK_SEARCH_LIMIT}"
+        ));
+    }
+    let pattern = normalize_block_pattern(pattern)?;
+    let mut matches: Vec<&str> = catalog()
+        .iter()
+        .map(|entry| entry.id.as_str())
+        .filter(|id| glob_matches(&pattern, id))
+        .collect();
+    matches.sort_unstable();
+
+    let total = matches.len();
+    if cursor > total {
+        return Err(format!(
+            "cursor {cursor} is past the end of the {total} matching blocks"
+        ));
+    }
+    let end = cursor.saturating_add(limit).min(total);
+    let blocks = matches[cursor..end]
+        .iter()
+        .map(|id| (*id).to_string())
+        .collect();
+    let next_cursor = (end < total).then_some(end);
+    Ok((blocks, total, next_cursor))
+}
+
+/// Return the curated state-property values for one exact block ID.
+///
+/// Bare IDs and the `minecraft:` namespace are accepted. State-bearing IDs
+/// are rejected because this is a catalog lookup, not a placed-state query.
+pub fn describe_block(id: &str) -> Result<(String, BTreeMap<String, Vec<String>>), String> {
+    let normalized = id.trim().to_ascii_lowercase();
+    let bare = match normalized.split_once(':') {
+        Some(("minecraft", bare)) => bare,
+        Some((namespace, _)) => {
+            return Err(format!(
+                "unsupported namespace '{namespace}:' in block id '{id}'; use a plain id like 'stone'"
+            ));
+        }
+        None => normalized.as_str(),
+    };
+    if bare.is_empty()
+        || !bare
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    {
+        return Err(format!(
+            "expected an exact block id without state properties: '{id}'"
+        ));
+    }
+    let entry = catalog()
+        .iter()
+        .find(|entry| entry.id == bare)
+        .ok_or_else(|| format!("unknown block id '{id}'"))?;
+    Ok((entry.id.clone(), entry.variants.clone()))
+}
+
+fn normalize_block_pattern(pattern: &str) -> Result<String, String> {
+    let normalized = pattern.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return Err("pattern must not be empty".to_string());
+    }
+    if normalized.len() > MAX_BLOCK_PATTERN_LENGTH {
+        return Err(format!(
+            "pattern is too long (maximum {MAX_BLOCK_PATTERN_LENGTH} bytes)"
+        ));
+    }
+    let bare = match normalized.split_once(':') {
+        Some(("minecraft", bare)) => bare,
+        Some((namespace, _)) => {
+            return Err(format!(
+                "unsupported namespace '{namespace}:' in block pattern; use bare IDs or 'minecraft:'"
+            ));
+        }
+        None => normalized.as_str(),
+    };
+    if bare.is_empty()
+        || !bare.chars().all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '*' || c == '?'
+        })
+    {
+        return Err(
+            "pattern may contain only letters, digits, underscores, '*' and '?'".to_string(),
+        );
+    }
+    Ok(bare.to_string())
+}
+
+fn glob_matches(pattern: &str, value: &str) -> bool {
+    let pattern = pattern.as_bytes();
+    let value = value.as_bytes();
+    let (mut pattern_index, mut value_index) = (0, 0);
+    let mut star_index = None;
+    let mut star_match_index = 0;
+
+    while value_index < value.len() {
+        if pattern_index < pattern.len()
+            && (pattern[pattern_index] == b'?' || pattern[pattern_index] == value[value_index])
+        {
+            pattern_index += 1;
+            value_index += 1;
+        } else if pattern_index < pattern.len() && pattern[pattern_index] == b'*' {
+            star_index = Some(pattern_index);
+            pattern_index += 1;
+            star_match_index = value_index;
+        } else if let Some(star) = star_index {
+            pattern_index = star + 1;
+            star_match_index += 1;
+            value_index = star_match_index;
+        } else {
+            return false;
+        }
+    }
+    pattern[pattern_index..].iter().all(|byte| *byte == b'*')
 }
 
 /// Normalise a user/model-supplied block to canonical `minecraft:<id>` form,
@@ -557,24 +692,82 @@ mod tests {
             .iter()
             .find(|block| block.id == "oak_stairs")
             .expect("oak_stairs should be in the catalog");
-        assert!(stairs._variants["facing"]
+        assert!(stairs.variants["facing"]
             .iter()
             .any(|value| value == "north"));
-        assert!(stairs._variants["facing"]
+        assert!(stairs.variants["facing"]
             .iter()
             .any(|value| value == "east"));
-        assert!(stairs._variants["half"]
+        assert!(stairs.variants["half"]
             .iter()
             .any(|value| value == "bottom"));
-        assert!(stairs._variants["half"].iter().any(|value| value == "top"));
+        assert!(stairs.variants["half"].iter().any(|value| value == "top"));
 
         let stone = catalog
             .iter()
             .find(|block| block.id == "stone")
             .expect("stone should be in the catalog");
-        assert!(stone._variants.is_empty());
+        assert!(stone.variants.is_empty());
         assert_eq!(catalog.len(), block_count());
         assert!(normalize_block("oak_stairs[facing=north,half=bottom]").is_ok());
+    }
+
+    #[test]
+    fn block_catalog_search_supports_sorted_globs_and_namespaces() {
+        let (blocks, total, next_cursor) = search_blocks("*stairs", 100, 0).unwrap();
+        assert!(blocks.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(blocks.len(), total);
+        assert!(next_cursor.is_none());
+        assert!(blocks.iter().any(|id| id == "oak_stairs"));
+
+        let (prefixed, prefixed_total, _) = search_blocks("minecraft:oak_?tairs", 10, 0).unwrap();
+        assert_eq!(prefixed_total, 1);
+        assert_eq!(prefixed, ["oak_stairs"]);
+
+        let (missing, missing_total, cursor) = search_blocks("not_a_block*", 10, 0).unwrap();
+        assert!(missing.is_empty());
+        assert_eq!(missing_total, 0);
+        assert!(cursor.is_none());
+    }
+
+    #[test]
+    fn block_catalog_search_paginates_and_rejects_invalid_input() {
+        let (first, total, next) = search_blocks("oak_*", 3, 0).unwrap();
+        assert_eq!(first.len(), 3);
+        assert!(first.windows(2).all(|pair| pair[0] < pair[1]));
+        let next = next.expect("more oak blocks should remain");
+        let (second, second_total, _) = search_blocks("oak_*", 3, next).unwrap();
+        assert_eq!(second_total, total);
+        assert!(second.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(first.last().unwrap() < second.first().unwrap());
+
+        for invalid in [
+            "",
+            "mod:oak_*",
+            "oak-[*]",
+            &"a".repeat(MAX_BLOCK_PATTERN_LENGTH + 1),
+        ] {
+            assert!(search_blocks(invalid, 10, 0).is_err(), "{invalid}");
+        }
+        assert!(search_blocks("oak_*", 0, 0).is_err());
+        assert!(search_blocks("oak_*", MAX_BLOCK_SEARCH_LIMIT + 1, 0).is_err());
+        assert!(search_blocks("not_a_block", 10, 1).is_err());
+    }
+
+    #[test]
+    fn exact_block_description_returns_variants_and_rejects_non_ids() {
+        let (id, variants) = describe_block("minecraft:oak_stairs").unwrap();
+        assert_eq!(id, "oak_stairs");
+        assert!(variants["facing"].contains(&"north".to_string()));
+        assert!(variants["half"].contains(&"bottom".to_string()));
+
+        let (id, variants) = describe_block("stone").unwrap();
+        assert_eq!(id, "stone");
+        assert!(variants.is_empty());
+
+        for invalid in ["", "mod:stone", "oak_stairs[facing=north]", "unknown_block"] {
+            assert!(describe_block(invalid).is_err(), "{invalid}");
+        }
     }
 
     #[test]

@@ -107,6 +107,8 @@ fn system_prompt_with_render(
          - Block arguments accept Minecraft ids with or without the minecraft: namespace, such as stone or oak_stairs[facing=north,half=bottom]. \
            Optional [key=value,...] state properties are syntax-checked but not checked against every block's complete Minecraft property schema. \
            Supply properties when orientation or another state matters; omitted properties use the block's normal/default state when loaded by Minecraft. \
+         - Use search_blocks(pattern, limit, cursor) to discover catalog IDs with '*' and '?' globs, then describe_block(id) to look up curated property values. \
+           These inspect the reference catalog, not placed blocks; find(block, region) searches the current composite world. Catalog variants are reference data, not exhaustive placement validation.\n\
          - Block ids include stone, cobblestone, mossy_cobblestone, \
            oak_planks, oak_log, spruce_planks, glass, white_wool, bricks, dirt, sand, gravel, \
            smooth_stone, stone_bricks, quartz_block, obsidian, glowstone, lantern, tnt, barrier, and the \

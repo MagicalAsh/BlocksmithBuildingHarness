@@ -282,6 +282,20 @@ the `example_house_session_and_litematic_round_trip` test.
 | `crates/blocksmith-harness/src/session.rs` | The agentic loop (rig `Agent`): prompt rounds with chat history until `export_litematic` succeeds, asking the user for extra input between rounds in interactive mode. |
 | `crates/blocksmith-harness/src/main.rs` | CLI parsing, env loading, model construction (OpenAI chat wire via rig). |
 
+### Block catalog discovery
+
+The model-facing `search_blocks` tool searches the embedded block catalog by
+whole-ID glob: `*` matches any sequence and `?` matches one character. Patterns
+can use bare IDs or the `minecraft:` prefix, for example `*stairs` or
+`minecraft:oak_*`. Results are sorted bare IDs and include `total` plus a
+`next_cursor` offset when more matches remain. The default page size is 50;
+`limit` can be set from 1 to 100, and the next request passes the returned
+`next_cursor` as `cursor`. `describe_block` takes one exact ID (bare or
+`minecraft:`-prefixed) and returns its curated `variants` property/value map;
+blocks with no catalog metadata return an empty map. These tools search
+reference data, while `find` searches blocks currently placed in the composite
+world. Catalog variants are not exhaustive validation of placement states.
+
 The block catalog is a sorted JSON array of objects with an `id` and a
 `variants` map. Each property maps to its possible values as strings (for
 example, `true`/`false` and numeric values remain strings); blocks without
