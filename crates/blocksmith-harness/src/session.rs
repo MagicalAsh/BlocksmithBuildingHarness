@@ -7,11 +7,12 @@
 
 use crate::io::HarnessIo;
 use crate::tools::SharedWorld;
-use crate::world::{World, DEFAULT_BOUNDS_MAX, DEFAULT_BOUNDS_MIN, MAX_FILL, MAX_SHAPE};
+use crate::world::{DEFAULT_BOUNDS_MAX, DEFAULT_BOUNDS_MIN, MAX_FILL, MAX_SHAPE, World};
 use futures_util::StreamExt;
 use rig::agent::MultiTurnStreamItem;
 use rig::agent::{AgentHook, HookContext, OutcomeAction, OutcomeEvent};
 use rig::completion::{Effort, GenerationOptions, Reasoning};
+use rig::message::{ImageMediaType, Message, UserContent};
 use rig::streaming::{Item as StreamItem, StreamEvent};
 use rig::{Agent, AgentBuilder};
 use serde::Deserialize;
@@ -68,6 +69,8 @@ impl ThinkingEffort {
 pub struct SessionConfig {
     /// First user prompt (from the terminal or `--prompt` file).
     pub initial_prompt: String,
+    /// Optional PNG views attached to the first user message.
+    pub initial_images: Option<[Vec<u8>; 2]>,
     /// Whether a human may add direction between rounds (stdin).
     /// `false` when `--prompt` supplied the whole task: the loop then
     /// auto-continues until export or `max_rounds`.
@@ -78,6 +81,24 @@ pub struct SessionConfig {
     pub max_rounds: usize,
     /// Path the model is told to pass to `export_litematic`.
     pub export_path: String,
+}
+
+fn initial_user_content(prompt: &str, images: Option<&[Vec<u8>; 2]>) -> Vec<UserContent> {
+    let mut content = vec![UserContent::text(prompt)];
+    if let Some(images) = images {
+        content.extend(
+            images
+                .iter()
+                .map(|png| UserContent::image_raw(png.clone(), Some(ImageMediaType::PNG), None)),
+        );
+    }
+    content
+}
+
+fn initial_user_message(prompt: &str, images: Option<&[Vec<u8>; 2]>) -> Message {
+    Message::User {
+        content: initial_user_content(prompt, images),
+    }
 }
 
 /// The system prompt describing the world, the rules, and the finish line.
@@ -115,8 +136,10 @@ fn system_prompt_with_render(
            usual slab/stairs/door/fence/wool/concrete variants of those families. Unknown ids are rejected.\n\
          - fill/shell/hollow_shell/outline/slope/fill_weighted volumes are capped at {MAX_FILL} blocks per call; ball/cylinder/cone/torus place at most {MAX_SHAPE} blocks per call; split larger shapes.\n\
          - For domes, towers, roofs and rings prefer the shape tools: ball (inner/outer radius), cylinder and cone (center, axis direction vector like [0,1,0], radius, height), torus (axis out of the donut hole, major/minor radius).\n\
-         - For builds with independent major parts (e.g. a building exterior and interior), use a separate layer for each part: create layers with layer_create using names l1..l8 (up to 8 besides default), then use layer_select before placing each part. Simple builds can stay on default.\n\
+         - For builds with independent major parts (e.g. a building exterior and interior), use a separate layer for each part: create layers with layer_create using names l1..l8 (up to 8 editable layers; default and user_provided do not count), then use layer_select before placing each part. Simple builds can stay on default.\n\
          - Build tools write to the active layer; queries read the composite of enabled layers.\n\
+         - If the read-only user_provided layer is present, it is the user's original build at the bottom of the stack; never select, alter, disable, clear, or delete it. Make all changes in an editable layer.\n\
+         - The first user message may include front and elevated views of the original build; inspect both as visual context before making changes.\n\
          - Weighted fills are deterministic per seed; use barrier as filler then replace_weighted to texture a shape.\n\
          - paste reads .litematic files from the '{schematics_dir}' directory.\n\
          {render_line}- Inspect your work with inspect/bounds/count/find, fix problems (undo reverts one mutation), and call validate before finishing.\n\
@@ -391,7 +414,7 @@ pub async fn run_session(
     config: &SessionConfig,
 ) -> SessionResult<PathBuf> {
     let mut history: Vec<rig::message::Message> = Vec::new();
-    let mut prompt = config.initial_prompt.clone();
+    let mut prompt = initial_user_message(&config.initial_prompt, config.initial_images.as_ref());
     let mut reasoning = ReasoningStream::default();
 
     for round in 0..config.max_rounds {
@@ -467,7 +490,7 @@ pub async fn run_session(
         if round + 1 >= config.max_rounds {
             break;
         }
-        prompt = if config.interactive {
+        let next_prompt = if config.interactive {
             match io
                 .read_line("Additional direction for the model (empty = continue automatically): ")
             {
@@ -484,6 +507,7 @@ pub async fn run_session(
         } else {
             continuation_prompt(world, &config.export_path)
         };
+        prompt = initial_user_message(&next_prompt, None);
     }
     Err(SessionError(format!(
         "model stopped after {} round(s) without calling export_litematic",
@@ -504,6 +528,26 @@ mod tests {
     use crate::io::IoFuture;
     use serde_json::Value;
     use std::sync::Mutex;
+
+    #[test]
+    fn initial_user_message_contains_prompt_then_two_png_images() {
+        let images = [vec![1, 2, 3], vec![4, 5, 6, 7]];
+        let content = initial_user_content("Finish this build", Some(&images));
+
+        assert!(matches!(
+            content.as_slice(),
+            [
+                UserContent::Text(_),
+                UserContent::Image(_),
+                UserContent::Image(_)
+            ]
+        ));
+        assert!(matches!(
+            initial_user_message("Finish this build", Some(&images)),
+            Message::User { .. }
+        ));
+        assert_eq!(initial_user_content("Continue", None).len(), 1);
+    }
 
     #[derive(Default)]
     struct ReasoningRecorder(Mutex<Vec<(u64, usize, String)>>);
@@ -540,6 +584,8 @@ mod tests {
         assert!(p.contains("out.litematic"));
         assert!(p.contains("request_feedback(question)"));
         assert!(p.contains("-64"));
+        assert!(p.contains("read-only user_provided layer"));
+        assert!(p.contains("front and elevated views"));
         assert!(!p.contains("render(camera_pos, yaw, pitch)"));
     }
 

@@ -292,6 +292,7 @@ async fn run() -> Result<(), String> {
 
     let config = SessionConfig {
         initial_prompt,
+        initial_images: None,
         interactive,
         max_turns: cli.max_turns,
         max_rounds: cli.max_rounds,

@@ -174,6 +174,14 @@ pub fn read_blocks(path: &Path, selector: &RegionSelector) -> Result<Vec<(Pos, S
     read_blocks_bytes(&raw, path, selector)
 }
 
+/// Read a schematic directly from memory without writing the upload to disk.
+pub fn read_blocks_from_bytes(
+    raw: &[u8],
+    selector: &RegionSelector,
+) -> Result<Vec<(Pos, String)>, String> {
+    read_blocks_bytes(raw, Path::new("uploaded schematic"), selector)
+}
+
 fn read_blocks_bytes(
     raw: &[u8],
     path: &Path,
@@ -376,8 +384,7 @@ mod tests {
             HashMap::from([([12, 4, -7], state.clone())]),
         );
         let bytes = write_litematic_bytes("state-round-trip", &layout).unwrap();
-        let blocks =
-            read_blocks_bytes(&bytes, Path::new("memory.litematic"), &RegionSelector::All).unwrap();
+        let blocks = read_blocks_from_bytes(&bytes, &RegionSelector::All).unwrap();
         assert_eq!(blocks, vec![([0, 0, 0], state)]);
     }
 

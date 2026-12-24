@@ -2,9 +2,10 @@
 //! harness exposes.
 //!
 //! Semantics (see `HarnessPrompt.md`):
-//! - The world is an ordered stack of layers, bottom to top. `default` is
-//!   always first, always enabled, and cannot be deleted. At most eight
-//!   further layers (`l1`..=`l8`) may exist.
+//! - The world is an ordered stack of layers, bottom to top. A read-only
+//!   `user_provided` layer, when present, is below `default`; `default` is
+//!   always enabled and cannot be deleted. At most eight editable layers
+//!   (`l1`..=`l8`) may exist.
 //! - The composite (what queries and `export_litematic` see) folds enabled
 //!   layers bottom-to-top; later layers win on collisions.
 //! - Build tools write to the *active* layer. Writing while the active
@@ -25,9 +26,9 @@ use crate::blocks::{
     block_matches_query, display_block, is_valid_block, normalize_block, transform_block_state,
 };
 use crate::litematic_io::{
-    read_blocks, transform_blocks, write_litematic, RegionSelector, SnapshotLayout,
+    RegionSelector, SnapshotLayout, read_blocks, transform_blocks, write_litematic,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
@@ -67,8 +68,10 @@ pub const COORD_MAX: i32 = 319;
 pub const DEFAULT_BOUNDS_MIN: Pos = [-64, 0, -64];
 /// Default world extent, inclusive corners.
 pub const DEFAULT_BOUNDS_MAX: Pos = [64, 32, 64];
-/// Maximum non-`default` layers.
+/// Maximum editable layers, excluding `default` and `user_provided`.
 pub const MAX_LAYERS: usize = 8;
+/// Name of the immutable layer imported for completion runs.
+pub const USER_PROVIDED_LAYER: &str = "user_provided";
 /// Undo history depth.
 pub const UNDO_LIMIT: usize = 32;
 
@@ -130,6 +133,7 @@ fn err<T>(msg: impl Into<String>) -> Result<T> {
 pub struct Layer {
     pub name: String,
     pub enabled: bool,
+    pub read_only: bool,
     /// Sparse map from position to canonical block state, such as
     /// `minecraft:oak_stairs[facing=north,half=bottom]`.
     pub blocks: HashMap<Pos, String>,
@@ -185,6 +189,7 @@ impl World {
             layers: vec![Layer {
                 name: "default".to_string(),
                 enabled: true,
+                read_only: false,
                 blocks: HashMap::new(),
             }],
             active: "default".to_string(),
@@ -202,6 +207,44 @@ impl World {
 
     pub fn schematics_dir(&self) -> &Path {
         &self.schematics_dir
+    }
+
+    /// Add a validated, immutable schematic as the bottom layer.
+    pub fn load_user_provided(&mut self, blocks: Vec<(Pos, String)>) -> Result<()> {
+        if self
+            .layers
+            .iter()
+            .any(|layer| layer.name == USER_PROVIDED_LAYER)
+        {
+            return err("the user_provided layer is already loaded");
+        }
+        if blocks.is_empty() {
+            return err("the uploaded schematic contains no non-air blocks");
+        }
+
+        let mut layer_blocks = HashMap::with_capacity(blocks.len());
+        for (pos, block) in blocks {
+            self.check_pos(pos, "schematic position")?;
+            let canonical = normalize_block(&block).map_err(HarnessError)?;
+            layer_blocks.insert(pos, canonical);
+        }
+        if layer_blocks.is_empty() {
+            return err("the uploaded schematic contains no non-air blocks");
+        }
+
+        self.layers.insert(
+            0,
+            Layer {
+                name: USER_PROVIDED_LAYER.to_string(),
+                enabled: true,
+                read_only: true,
+                blocks: layer_blocks,
+            },
+        );
+        self.active = "default".to_string();
+        self.undo.clear();
+        self.exported_path = None;
+        Ok(())
     }
 
     /// Path of the last successful `export_litematic`, if any.
@@ -283,14 +326,32 @@ impl World {
 
     /// Validate one layer name against the fixed grammar set.
     fn check_layer_name(name: &str) -> Result<()> {
-        const NAMES: [&str; 9] = ["default", "l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8"];
+        const NAMES: [&str; 10] = [
+            "default",
+            USER_PROVIDED_LAYER,
+            "l1",
+            "l2",
+            "l3",
+            "l4",
+            "l5",
+            "l6",
+            "l7",
+            "l8",
+        ];
         if NAMES.contains(&name) {
             Ok(())
         } else {
             err(format!(
-                "invalid layer name '{name}'; expected \"default\" or one of \"l1\"..=\"l8\""
+                "invalid layer name '{name}'; expected \"default\", \"{USER_PROVIDED_LAYER}\", or one of \"l1\"..=\"l8\""
             ))
         }
+    }
+
+    fn editable_layer_count(&self) -> usize {
+        self.layers
+            .iter()
+            .filter(|layer| layer.name != "default" && !layer.read_only)
+            .count()
     }
 
     /// Validate and normalise a region. When `cap` is set, reject volumes
@@ -332,7 +393,12 @@ impl World {
     /// and be enabled.
     fn writable_active_idx(&self) -> Result<usize> {
         let idx = self.active_idx();
-        if self.layers[idx].enabled {
+        if self.layers[idx].read_only {
+            err(format!(
+                "active layer '{}' is read-only; select an editable layer before building",
+                self.active
+            ))
+        } else if self.layers[idx].enabled {
             Ok(idx)
         } else {
             err(format!(
@@ -580,6 +646,7 @@ impl World {
             "layers": self.layers.iter().map(|l| json!({
                 "name": l.name,
                 "enabled": l.enabled,
+                "read_only": l.read_only,
                 "blocks": l.blocks.len(),
             })).collect::<Vec<_>>(),
         })
@@ -591,18 +658,24 @@ impl World {
         if name == "default" {
             return err("layer 'default' already exists");
         }
+        if name == USER_PROVIDED_LAYER {
+            return err(format!(
+                "layer '{USER_PROVIDED_LAYER}' is reserved for uploaded schematics"
+            ));
+        }
         if self.layers.iter().any(|l| l.name == name) {
             return err(format!("layer '{name}' already exists"));
         }
-        if self.layers.len() - 1 >= MAX_LAYERS {
+        if self.editable_layer_count() >= MAX_LAYERS {
             return err(format!(
-                "layer cap reached ({MAX_LAYERS} layers besides 'default')"
+                "layer cap reached ({MAX_LAYERS} editable layers; default and user_provided do not count)"
             ));
         }
         let snapshot = self.layer_snapshot();
         self.layers.push(Layer {
             name: name.to_string(),
             enabled: true,
+            read_only: false,
             blocks: HashMap::new(),
         });
         self.push_layers_undo(snapshot);
@@ -610,7 +683,7 @@ impl World {
             "tool": "layer_create",
             "layer": name,
             "enabled": true,
-            "layers": self.layers.len() - 1,
+            "layers": self.editable_layer_count(),
         }))
     }
 
@@ -621,6 +694,9 @@ impl World {
             return err("layer 'default' cannot be deleted");
         }
         let idx = self.layer_idx(name)?;
+        if self.layers[idx].read_only {
+            return err(format!("layer '{name}' is read-only and cannot be deleted"));
+        }
         let snapshot = self.layer_snapshot();
         let removed = self.layers.remove(idx);
         if self.active == name {
@@ -639,6 +715,11 @@ impl World {
         let idx = self.layer_idx(name)?;
         if name == "default" && !enabled {
             return err("layer 'default' is always enabled");
+        }
+        if self.layers[idx].read_only && !enabled {
+            return err(format!(
+                "layer '{name}' is read-only and cannot be disabled"
+            ));
         }
         if self.layers[idx].enabled == enabled {
             return Ok(json!({
@@ -659,7 +740,12 @@ impl World {
 
     /// `layer_select(name)` — set the active (writing) layer.
     pub fn layer_select(&mut self, name: &str) -> Result<Value> {
-        let _ = self.layer_idx(name)?;
+        let idx = self.layer_idx(name)?;
+        if self.layers[idx].read_only {
+            return err(format!(
+                "layer '{name}' is read-only and cannot be selected"
+            ));
+        }
         if self.active != name {
             let snapshot = self.layer_snapshot();
             self.active = name.to_string();
@@ -674,6 +760,9 @@ impl World {
     /// `clear_layer(name)` — empty a layer, keeping name/flag/position.
     pub fn clear_layer(&mut self, name: &str) -> Result<Value> {
         let idx = self.layer_idx(name)?;
+        if self.layers[idx].read_only {
+            return err(format!("layer '{name}' is read-only and cannot be cleared"));
+        }
         let removed = self.layers[idx].blocks.len();
         if removed > 0 {
             let snapshot = self.layer_snapshot();
@@ -694,19 +783,25 @@ impl World {
         if new_name == "default" {
             return err("layer 'default' already exists");
         }
+        if new_name == USER_PROVIDED_LAYER {
+            return err(format!(
+                "layer '{USER_PROVIDED_LAYER}' is reserved for uploaded schematics"
+            ));
+        }
         let src = self.layer_idx(name)?;
         if self.layers.iter().any(|l| l.name == new_name) {
             return err(format!("layer '{new_name}' already exists"));
         }
-        if self.layers.len() - 1 >= MAX_LAYERS {
+        if self.editable_layer_count() >= MAX_LAYERS {
             return err(format!(
-                "layer cap reached ({MAX_LAYERS} layers besides 'default')"
+                "layer cap reached ({MAX_LAYERS} editable layers; default and user_provided do not count)"
             ));
         }
         let snapshot = self.layer_snapshot();
         let copy = Layer {
             name: new_name.to_string(),
             enabled: self.layers[src].enabled,
+            read_only: false,
             blocks: self.layers[src].blocks.clone(),
         };
         let n = copy.blocks.len();
@@ -842,9 +937,11 @@ impl World {
         let stats = self.apply_writes(idx, writes);
         let mut out = self.summary_active("replace_weighted", stats);
         out["counts"] = json!(counts);
-        out["matched_before"] = json!(out["counts"]
-            .as_object()
-            .map(|m| { m.values().filter_map(|v| v.as_u64()).sum::<u64>() }));
+        out["matched_before"] = json!(
+            out["counts"]
+                .as_object()
+                .map(|m| { m.values().filter_map(|v| v.as_u64()).sum::<u64>() })
+        );
         Ok(out)
     }
 
@@ -1476,7 +1573,11 @@ impl World {
         match entry.kind {
             UndoKind::Blocks(changes) => {
                 for (layer_name, pos, before) in changes {
-                    if let Some(layer) = self.layers.iter_mut().find(|l| l.name == layer_name) {
+                    if let Some(layer) = self
+                        .layers
+                        .iter_mut()
+                        .find(|l| l.name == layer_name && !l.read_only)
+                    {
                         match before {
                             Some(block) => {
                                 layer.blocks.insert(pos, block);
@@ -1490,8 +1591,20 @@ impl World {
                 }
             }
             UndoKind::Layers(layers) => {
+                let protected = self.layers.iter().find(|layer| layer.read_only).cloned();
                 restored = layers.iter().map(|l| l.blocks.len()).sum();
                 self.layers = layers;
+                if let Some(protected) = protected {
+                    if let Some(idx) = self
+                        .layers
+                        .iter()
+                        .position(|layer| layer.name == protected.name)
+                    {
+                        self.layers[idx] = protected;
+                    } else {
+                        self.layers.insert(0, protected);
+                    }
+                }
             }
         }
         if self.layers.iter().any(|l| l.name == entry.active_before) {
@@ -1746,7 +1859,7 @@ fn rotate_point(rel: [i64; 3], axis: Axis, degrees: i32) -> [i64; 3] {
     }
 }
 
-/// Layer names accepted by the grammar (`default`, `l1`..=`l8`).
+/// Layer names accepted by the grammar (`default`, `user_provided`, `l1`..=`l8`).
 pub fn is_layer_name(name: &str) -> bool {
     World::check_layer_name(name).is_ok()
 }
@@ -1774,6 +1887,134 @@ pub fn canonical_block_set() -> &'static HashSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_provided_layer_name_is_reserved() {
+        let mut world = World::new();
+        assert!(world.layer_create("user_provided").is_err());
+    }
+
+    #[test]
+    fn user_provided_layer_cannot_be_written_even_if_selected() {
+        let mut world = World::new();
+        world.layers.insert(
+            0,
+            Layer {
+                name: "user_provided".to_string(),
+                enabled: true,
+                read_only: true,
+                blocks: HashMap::from([([0, 0, 0], "minecraft:stone".to_string())]),
+            },
+        );
+        world.active = "user_provided".to_string();
+
+        assert!(world.place("glass", [1, 0, 0]).is_err());
+        assert_eq!(world.layers[0].blocks.len(), 1);
+    }
+
+    #[test]
+    fn user_provided_layer_is_bottom_immutable_and_survives_undo() {
+        let mut world = World::new();
+        world
+            .load_user_provided(vec![
+                ([0, 0, 0], "stone".to_string()),
+                ([1, 0, 0], "oak_planks".to_string()),
+            ])
+            .unwrap();
+
+        let layers = world.layer_list();
+        assert_eq!(layers["layers"][0]["name"], USER_PROVIDED_LAYER);
+        assert_eq!(layers["layers"][0]["read_only"], true);
+        assert_eq!(layers["layers"][1]["name"], "default");
+        assert_eq!(layers["active_layer"], "default");
+        assert!(world.layer_select(USER_PROVIDED_LAYER).is_err());
+        assert!(world.layer_delete(USER_PROVIDED_LAYER).is_err());
+        assert!(world.clear_layer(USER_PROVIDED_LAYER).is_err());
+        assert!(world.layer_set_enabled(USER_PROVIDED_LAYER, false).is_err());
+
+        world.place("glass", [0, 0, 0]).unwrap();
+        assert_eq!(world.composite()[&[0, 0, 0]], "minecraft:glass");
+        world.undo().unwrap();
+        assert_eq!(world.composite()[&[0, 0, 0]], "minecraft:stone");
+        assert_eq!(world.layers[0].name, USER_PROVIDED_LAYER);
+        assert_eq!(world.layers[0].blocks.len(), 2);
+
+        for i in 1..=MAX_LAYERS {
+            let result = world.layer_create(&format!("l{i}")).unwrap();
+            if i == 1 {
+                assert_eq!(result["layers"], 1);
+            }
+        }
+        assert_eq!(world.editable_layer_count(), MAX_LAYERS);
+        assert!(world.layer_create("l1").is_err());
+    }
+
+    #[test]
+    fn user_provided_import_rejects_empty_or_out_of_bounds_blocks_atomically() {
+        let mut world = World::new();
+        assert!(world.load_user_provided(Vec::new()).is_err());
+        assert!(
+            world
+                .load_user_provided(vec![
+                    ([0, 0, 0], "stone".to_string()),
+                    ([65, 0, 0], "glass".to_string()),
+                ])
+                .is_err()
+        );
+        assert_eq!(world.layers.len(), 1);
+        assert!(world.layers[0].blocks.is_empty());
+    }
+
+    #[test]
+    fn copying_with_user_provided_layer_keeps_all_eight_editable_slots() {
+        let mut world = World::new();
+        world
+            .load_user_provided(vec![([0, 0, 0], "stone".to_string())])
+            .unwrap();
+        for i in 1..=7 {
+            world.layer_create(&format!("l{i}")).unwrap();
+        }
+
+        world.copy_layer(USER_PROVIDED_LAYER, "l8").unwrap();
+        assert_eq!(world.editable_layer_count(), MAX_LAYERS);
+        assert_eq!(world.composite().len(), 1);
+        assert!(world.copy_layer("l1", USER_PROVIDED_LAYER).is_err());
+    }
+
+    #[test]
+    fn export_litematic_includes_the_user_build_and_new_layers() {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "mbh-completion-round-trip-{}-{}.litematic",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        let mut world = World::new();
+        world
+            .load_user_provided(vec![
+                ([0, 0, 0], "stone".to_string()),
+                ([1, 0, 0], "oak_planks".to_string()),
+            ])
+            .unwrap();
+        world.place("glass", [0, 0, 1]).unwrap();
+
+        world
+            .export_litematic(path.to_str().unwrap())
+            .expect("the composite should export");
+        let blocks = crate::litematic_io::read_blocks(&path, &RegionSelector::All).unwrap();
+        std::fs::remove_file(path).unwrap();
+
+        let mut blocks = blocks;
+        blocks.sort_by_key(|(pos, _)| *pos);
+        assert_eq!(
+            blocks,
+            vec![
+                ([0, 0, 0], "minecraft:stone".to_string()),
+                ([0, 0, 1], "minecraft:glass".to_string()),
+                ([1, 0, 0], "minecraft:oak_planks".to_string()),
+            ]
+        );
+    }
 
     #[test]
     fn affected_positions_track_actual_writes_removals_and_composite() {
@@ -1832,10 +2073,12 @@ mod tests {
         world.outline("stone", [0, 0, 0], [2, 2, 2]).unwrap();
         let affected = world.finish_position_capture().unwrap();
         assert_eq!(affected.total, 20);
-        assert!(!affected
-            .positions
-            .iter()
-            .any(|entry| entry.pos == [1, 1, 1]));
+        assert!(
+            !affected
+                .positions
+                .iter()
+                .any(|entry| entry.pos == [1, 1, 1])
+        );
 
         world.begin_position_capture(100);
         world.outline("stone", [0, 0, 0], [2, 2, 2]).unwrap();
@@ -1939,9 +2182,11 @@ mod tests {
         let v = w.validate();
         assert_eq!(v["ok"], false);
         let errors = v["errors"].as_array().unwrap();
-        assert!(errors
-            .iter()
-            .any(|e| e.as_str().unwrap().contains("outside world bounds")));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.as_str().unwrap().contains("outside world bounds"))
+        );
     }
 
     #[test]
@@ -1958,11 +2203,13 @@ mod tests {
         let v = w.validate();
         assert_eq!(v["ok"], true);
         assert!(v["errors"].as_array().unwrap().is_empty());
-        assert!(v["warnings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|e| e.as_str().unwrap().contains("barrier")));
+        assert!(
+            v["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e.as_str().unwrap().contains("barrier"))
+        );
     }
 
     #[test]
@@ -1975,10 +2222,12 @@ mod tests {
         let v = w.validate();
 
         assert_eq!(v["ok"], false);
-        assert!(v["errors"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|e| e.as_str().unwrap().contains("invalid block id")));
+        assert!(
+            v["errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e.as_str().unwrap().contains("invalid block id"))
+        );
     }
 }

@@ -1,24 +1,24 @@
 //! Loopback-only browser front end for the build harness.
 
 use crate::io::{HarnessIo, IoFuture, SessionCancellation, UsageTotals};
-use crate::litematic_io::{write_litematic_bytes, SnapshotLayout};
+use crate::litematic_io::{SnapshotLayout, write_litematic_bytes};
 use crate::openrouter::OpenRouterCatalog;
 #[cfg(test)]
 use crate::session::build_agent_with_settings;
 use crate::session::{
-    build_agent_with_settings_and_image_input, fresh_world, run_session, SessionConfig,
-    SessionError, ThinkingEffort,
+    SessionConfig, SessionError, ThinkingEffort, build_agent_with_settings_and_image_input,
+    fresh_world, run_session,
 };
 use crate::tools::SharedWorld;
-use crate::world::{AffectedPosition, AffectedPositions};
+use crate::world::{AffectedPosition, AffectedPositions, World};
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use blocksmith_render::{
-    block_rgb, render_to_png_with_pack, CameraSpec, RenderScene, ResourcePack,
+    CameraSpec, RenderScene, ResourcePack, block_rgb, render_to_png_with_pack,
 };
 use rig::catalog::{Catalog, Sampling};
 use rig::providers::openai::{OpenAI, OpenAIConfig};
@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::{oneshot, Mutex as AsyncMutex, Notify, RwLock};
+use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock, oneshot};
 
 const MAX_PROMPT_BYTES: usize = 4_000;
 const MAX_QUEUED_DIRECTIONS: usize = 16;
@@ -42,6 +42,12 @@ const MAX_AFFECTED_PER_EVENT: usize = 16_384;
 const MAX_AFFECTED_TOTAL: usize = 131_072;
 const MAX_RENDER_PIXELS: u64 = 786_432;
 const MAX_RESOURCE_PACK_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_COMPLETION_SCHEMATIC_BYTES: usize = 16 * 1024 * 1024;
+const MAX_COMPLETION_BODY_BYTES: usize =
+    MAX_COMPLETION_SCHEMATIC_BYTES + MAX_PROMPT_BYTES + 64 * 1024;
+const COMPLETION_IMAGE_WIDTH: u32 = 1024;
+const COMPLETION_IMAGE_HEIGHT: u32 = 768;
+const CAMERA_VERTICAL_FOV_RADIANS: f64 = std::f64::consts::FRAC_PI_4;
 const MAX_MODEL_ID_CHARS: usize = 256;
 const MAX_MODEL_ENTRIES_TO_SCAN: usize = 10_000;
 const MAX_MODEL_CHOICES: usize = 500;
@@ -511,6 +517,14 @@ struct PromptRequest {
     temperature: Option<f64>,
 }
 
+struct CompletionRequest {
+    prompt: String,
+    thinking_effort: ThinkingEffort,
+    model: Option<String>,
+    temperature: Option<f64>,
+    schematic: Vec<u8>,
+}
+
 #[derive(Serialize)]
 struct PromptResponse {
     started: bool,
@@ -598,6 +612,12 @@ struct SceneResponse {
     voxels: Vec<SceneVoxel>,
 }
 
+#[derive(Serialize)]
+struct SchematicPreviewResponse {
+    bounds: [[i32; 3]; 2],
+    voxels: Vec<SceneVoxel>,
+}
+
 /// Start the browser interface on `127.0.0.1:8080` (or `WEB_PORT`).
 pub async fn serve(
     output_path: String,
@@ -677,6 +697,11 @@ pub async fn serve_with_resource_pack(
         .route("/api/events/{id}/affected", get(affected_handler))
         .route("/api/scene", get(scene_handler))
         .route(
+            "/api/schematic-preview",
+            post(schematic_preview_handler)
+                .layer(DefaultBodyLimit::max(MAX_COMPLETION_SCHEMATIC_BYTES)),
+        )
+        .route(
             "/api/resource-pack",
             get(default_resource_pack_handler)
                 .post(upload_resource_pack)
@@ -686,6 +711,10 @@ pub async fn serve_with_resource_pack(
         .route("/renderer/minecraft_render.js", get(renderer_script))
         .route("/renderer/minecraft_render_bg.wasm", get(renderer_wasm))
         .route("/api/prompt", post(prompt_handler))
+        .route(
+            "/api/completion",
+            post(completion_handler).layer(DefaultBodyLimit::max(MAX_COMPLETION_BODY_BYTES)),
+        )
         .route("/api/stop", post(stop_handler))
         .route("/api/render.png", get(render_handler))
         .route("/api/download", get(download_handler))
@@ -935,6 +964,272 @@ fn validate_temperature(temperature: Option<f64>) -> Result<Option<f64>, String>
     Ok(Some(temperature))
 }
 
+async fn parse_completion_request(mut multipart: Multipart) -> Result<CompletionRequest, ApiError> {
+    let mut prompt = None;
+    let mut thinking_effort = None;
+    let mut model = None;
+    let mut temperature = None;
+    let mut schematic = None;
+
+    while let Some(field) = multipart.next_field().await.map_err(|error| {
+        ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("invalid completion form: {error}"),
+        )
+    })? {
+        let name = field
+            .name()
+            .ok_or_else(|| {
+                ApiError(
+                    StatusCode::BAD_REQUEST,
+                    "form field has no name".to_string(),
+                )
+            })?
+            .to_string();
+        match name.as_str() {
+            "schematic" => {
+                if schematic.is_some() {
+                    return Err(ApiError(
+                        StatusCode::BAD_REQUEST,
+                        "upload exactly one schematic file".to_string(),
+                    ));
+                }
+                let filename = field.file_name().unwrap_or_default().to_string();
+                if !filename.to_ascii_lowercase().ends_with(".litematic") {
+                    return Err(ApiError(
+                        StatusCode::BAD_REQUEST,
+                        "schematic file must use the .litematic extension".to_string(),
+                    ));
+                }
+                let mut bytes = Vec::new();
+                let mut field = field;
+                while let Some(chunk) = field.chunk().await.map_err(|error| {
+                    ApiError(
+                        StatusCode::BAD_REQUEST,
+                        format!("could not read schematic upload: {error}"),
+                    )
+                })? {
+                    if bytes.len().saturating_add(chunk.len()) > MAX_COMPLETION_SCHEMATIC_BYTES {
+                        return Err(ApiError(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            format!(
+                                "schematic upload must be at most {MAX_COMPLETION_SCHEMATIC_BYTES} bytes"
+                            ),
+                        ));
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                if bytes.is_empty() {
+                    return Err(ApiError(
+                        StatusCode::BAD_REQUEST,
+                        "schematic upload is empty".to_string(),
+                    ));
+                }
+                schematic = Some(bytes);
+            }
+            "prompt" => {
+                if prompt.is_some() {
+                    return Err(ApiError(
+                        StatusCode::BAD_REQUEST,
+                        "completion form contains duplicate prompt fields".to_string(),
+                    ));
+                }
+                prompt = Some(field.text().await.map_err(|error| {
+                    ApiError(
+                        StatusCode::BAD_REQUEST,
+                        format!("invalid prompt field: {error}"),
+                    )
+                })?);
+            }
+            "thinking_effort" => {
+                if thinking_effort.is_some() {
+                    return Err(ApiError(
+                        StatusCode::BAD_REQUEST,
+                        "completion form contains duplicate thinking_effort fields".to_string(),
+                    ));
+                }
+                let value = field.text().await.map_err(|error| {
+                    ApiError(
+                        StatusCode::BAD_REQUEST,
+                        format!("invalid thinking_effort field: {error}"),
+                    )
+                })?;
+                thinking_effort = Some(match value.trim().to_ascii_lowercase().as_str() {
+                    "" | "default" => ThinkingEffort::Default,
+                    "off" => ThinkingEffort::Off,
+                    "low" => ThinkingEffort::Low,
+                    "medium" => ThinkingEffort::Medium,
+                    "high" => ThinkingEffort::High,
+                    _ => {
+                        return Err(ApiError(
+                            StatusCode::BAD_REQUEST,
+                            "thinking_effort must be default, off, low, medium, or high"
+                                .to_string(),
+                        ));
+                    }
+                });
+            }
+            "model" => {
+                if model.is_some() {
+                    return Err(ApiError(
+                        StatusCode::BAD_REQUEST,
+                        "completion form contains duplicate model fields".to_string(),
+                    ));
+                }
+                model = Some(field.text().await.map_err(|error| {
+                    ApiError(
+                        StatusCode::BAD_REQUEST,
+                        format!("invalid model field: {error}"),
+                    )
+                })?);
+            }
+            "temperature" => {
+                if temperature.is_some() {
+                    return Err(ApiError(
+                        StatusCode::BAD_REQUEST,
+                        "completion form contains duplicate temperature fields".to_string(),
+                    ));
+                }
+                let value = field.text().await.map_err(|error| {
+                    ApiError(
+                        StatusCode::BAD_REQUEST,
+                        format!("invalid temperature field: {error}"),
+                    )
+                })?;
+                temperature = Some(if value.trim().is_empty() {
+                    None
+                } else {
+                    Some(value.trim().parse::<f64>().map_err(|_| {
+                        ApiError(
+                            StatusCode::BAD_REQUEST,
+                            "temperature must be a number".to_string(),
+                        )
+                    })?)
+                });
+            }
+            _ => {
+                return Err(ApiError(
+                    StatusCode::BAD_REQUEST,
+                    format!("unexpected completion form field '{name}'"),
+                ));
+            }
+        }
+    }
+
+    Ok(CompletionRequest {
+        prompt: prompt.ok_or_else(|| {
+            ApiError(
+                StatusCode::BAD_REQUEST,
+                "completion prompt is required".to_string(),
+            )
+        })?,
+        thinking_effort: thinking_effort.unwrap_or_default(),
+        model,
+        temperature: temperature.flatten(),
+        schematic: schematic.ok_or_else(|| {
+            ApiError(
+                StatusCode::BAD_REQUEST,
+                "a .litematic schematic file is required".to_string(),
+            )
+        })?,
+    })
+}
+
+fn validate_completion_image_support(model: &str, support: Option<bool>) -> Result<(), String> {
+    if support == Some(false) {
+        Err(format!(
+            "model '{model}' does not support image input; choose a vision-capable model for completion mode"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn completion_world_from_bytes(bytes: &[u8], schematics_dir: &str) -> Result<SharedWorld, String> {
+    let blocks = crate::litematic_io::read_blocks_from_bytes(
+        bytes,
+        &crate::litematic_io::RegionSelector::All,
+    )
+    .map_err(|error| format!("invalid uploaded schematic: {error}"))?;
+    let mut world = World::new();
+    world.set_schematics_dir(schematics_dir.to_string());
+    world
+        .load_user_provided(blocks)
+        .map_err(|error| error.to_string())?;
+    Ok(crate::tools::shared_world(world))
+}
+
+fn completion_cameras(bounds: [[i32; 3]; 2]) -> [CameraSpec; 2] {
+    [
+        framed_camera(bounds, 0.0, 0.0),
+        framed_camera(bounds, 45.0, -30.0),
+    ]
+}
+
+fn framed_camera(bounds: [[i32; 3]; 2], yaw: f64, pitch: f64) -> CameraSpec {
+    let center = std::array::from_fn::<_, 3, _>(|axis| {
+        (bounds[0][axis] as f64 + bounds[1][axis] as f64) / 2.0
+    });
+    let half_sizes =
+        std::array::from_fn::<_, 3, _>(|axis| (bounds[1][axis] - bounds[0][axis] + 1) as f64 / 2.0);
+    let direction = CameraSpec::new([0, 0, 0], yaw, pitch).forward();
+    let yaw_radians = yaw.to_radians();
+    let right = [yaw_radians.cos(), 0.0, -yaw_radians.sin()];
+    let up = [
+        right[1] * direction[2] - right[2] * direction[1],
+        right[2] * direction[0] - right[0] * direction[2],
+        right[0] * direction[1] - right[1] * direction[0],
+    ];
+    let tan_vertical = (CAMERA_VERTICAL_FOV_RADIANS / 2.0).tan();
+    let aspect = COMPLETION_IMAGE_WIDTH as f64 / COMPLETION_IMAGE_HEIGHT as f64;
+    let tan_horizontal = tan_vertical * aspect;
+    let mut distance: f64 = 1.0;
+    for sx in [-1.0, 1.0] {
+        for sy in [-1.0, 1.0] {
+            for sz in [-1.0, 1.0] {
+                let corner = [sx * half_sizes[0], sy * half_sizes[1], sz * half_sizes[2]];
+                let depth = dot3(corner, direction);
+                distance = distance
+                    .max(dot3(corner, right).abs() / tan_horizontal - depth)
+                    .max(dot3(corner, up).abs() / tan_vertical - depth);
+            }
+        }
+    }
+    distance = distance * 1.08 + 1.0;
+    let position =
+        std::array::from_fn(|axis| (center[axis] - direction[axis] * distance).round() as i32);
+    CameraSpec::new(position, yaw, pitch)
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn capture_completion_images(
+    scene: &RenderScene,
+    pack: Option<&ResourcePack>,
+) -> Result<[Vec<u8>; 2], String> {
+    let bounds = scene
+        .bounds()
+        .ok_or_else(|| "uploaded schematic contains no renderable blocks".to_string())?;
+    let [front, elevated] = completion_cameras(bounds);
+    let front_png = render_to_png_with_pack(
+        scene,
+        &front,
+        COMPLETION_IMAGE_WIDTH,
+        COMPLETION_IMAGE_HEIGHT,
+        pack,
+    )?;
+    let elevated_png = render_to_png_with_pack(
+        scene,
+        &elevated,
+        COMPLETION_IMAGE_WIDTH,
+        COMPLETION_IMAGE_HEIGHT,
+        pack,
+    )?;
+    Ok([front_png, elevated_png])
+}
+
 fn validate_render_query(query: RenderQuery) -> Result<(CameraSpec, u32, u32), String> {
     if !(-2048..=2048).contains(&query.x)
         || !(-2048..=2048).contains(&query.y)
@@ -964,19 +1259,23 @@ fn snapshot_voxels(world: &SharedWorld, revision: u64) -> SceneResponse {
     let scene = snapshot_scene(world);
     SceneResponse {
         revision,
-        voxels: scene
-            .voxels
-            .into_iter()
-            .map(|voxel| {
-                let color = block_rgb(&voxel.block);
-                SceneVoxel {
-                    pos: voxel.pos,
-                    block: voxel.block,
-                    color,
-                }
-            })
-            .collect(),
+        voxels: serialize_scene_voxels(scene),
     }
+}
+
+fn serialize_scene_voxels(scene: RenderScene) -> Vec<SceneVoxel> {
+    scene
+        .voxels
+        .into_iter()
+        .map(|voxel| {
+            let color = block_rgb(&voxel.block);
+            SceneVoxel {
+                pos: voxel.pos,
+                block: voxel.block,
+                color,
+            }
+        })
+        .collect()
 }
 
 fn exported_path(world: &SharedWorld) -> Option<PathBuf> {
@@ -1192,6 +1491,55 @@ async fn scene_handler(State(state): State<WebState>) -> Json<SceneResponse> {
     Json(snapshot_voxels(&world, revision))
 }
 
+async fn schematic_preview_handler(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<SchematicPreviewResponse>, ApiError> {
+    if headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        != Some("application/octet-stream")
+    {
+        return Err(ApiError(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "expected application/octet-stream".to_string(),
+        ));
+    }
+    if body.is_empty() {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "schematic upload is empty".to_string(),
+        ));
+    }
+    if body.len() > MAX_COMPLETION_SCHEMATIC_BYTES {
+        return Err(ApiError(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "schematic upload must be at most {MAX_COMPLETION_SCHEMATIC_BYTES} bytes"
+            ),
+        ));
+    }
+
+    let schematics_dir = state.0.schematics_dir.clone();
+    let preview = tokio::task::spawn_blocking(move || {
+        let world = completion_world_from_bytes(&body, &schematics_dir)?;
+        let scene = snapshot_scene(&world);
+        let bounds = scene
+            .bounds()
+            .ok_or_else(|| "uploaded schematic contains no renderable blocks".to_string())?;
+        Ok::<_, String>(SchematicPreviewResponse {
+            bounds,
+            voxels: serialize_scene_voxels(scene),
+        })
+    })
+    .await
+    .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+    .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
+
+    Ok(Json(preview))
+}
+
 async fn prompt_handler(
     State(state): State<WebState>,
     Json(request): Json<PromptRequest>,
@@ -1253,6 +1601,7 @@ async fn prompt_handler(
     );
     let config = SessionConfig {
         initial_prompt: prompt.clone(),
+        initial_images: None,
         interactive: true,
         max_turns: state.0.max_turns,
         max_rounds: state.0.max_rounds,
@@ -1301,6 +1650,123 @@ async fn prompt_handler(
         started: true,
         queued: false,
         message: "Build started.",
+    }))
+}
+
+async fn completion_handler(
+    State(state): State<WebState>,
+    multipart: Multipart,
+) -> Result<Json<PromptResponse>, ApiError> {
+    let request = parse_completion_request(multipart).await?;
+    let prompt = validate_prompt(&request.prompt)
+        .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
+    let temperature = validate_temperature(request.temperature)
+        .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
+    let model_name = validate_model_id(request.model)
+        .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?
+        .unwrap_or_else(|| state.0.model_name.clone());
+
+    let mut control = state.0.control.lock().await;
+    if control.active {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "an agent run is active; use the prompt box to send additional direction".to_string(),
+        ));
+    }
+
+    let image_input_override =
+        image_input_support(&model_name, state.0.openrouter_catalog.as_ref());
+    validate_completion_image_support(&model_name, image_input_override)
+        .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
+    let provider = OpenAIConfig::from_env()
+        .map_err(|error| ApiError(StatusCode::SERVICE_UNAVAILABLE, error.to_string()))?
+        .client();
+
+    let bytes = request.schematic;
+    let schematics_dir = state.0.schematics_dir.clone();
+    let world =
+        tokio::task::spawn_blocking(move || completion_world_from_bytes(&bytes, &schematics_dir))
+            .await
+            .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+            .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
+
+    let scene = snapshot_scene(&world);
+    let _render_guard = state.0.render_lock.lock().await;
+    let pack = state.0.io.resource_pack();
+    let images =
+        tokio::task::spawn_blocking(move || capture_completion_images(&scene, pack.as_deref()))
+            .await
+            .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+            .map_err(|error| {
+                ApiError(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!("could not capture the schematic views: {error}"),
+                )
+            })?;
+    drop(_render_guard);
+
+    let io: Arc<dyn HarnessIo> = state.0.io.clone();
+    let agent = build_agent_with_settings_and_image_input(
+        provider.chat(&model_name),
+        &world,
+        &io,
+        &state.0.output_string,
+        &state.0.schematics_dir,
+        request.thinking_effort,
+        temperature,
+        image_input_override,
+    );
+    let config = SessionConfig {
+        initial_prompt: prompt.clone(),
+        initial_images: Some(images),
+        interactive: true,
+        max_turns: state.0.max_turns,
+        max_rounds: state.0.max_rounds,
+        export_path: state.0.output_string.clone(),
+    };
+
+    *state.0.world.write().await = world.clone();
+    state.0.io.reset();
+    let export_signal = state.0.io.begin_run();
+    state.0.io.set_phase("running", None);
+    state.0.io.record("user", prompt, false);
+    control.active = true;
+    let inner = state.0.clone();
+    tokio::spawn(async move {
+        let result = tokio::select! {
+            result = run_session(&agent, &world, io.as_ref(), &config) => result,
+            _ = export_signal.notified() => exported_path(&world).ok_or_else(|| {
+                SessionError("export_litematic succeeded without recording its path".to_string())
+            }),
+        };
+        let exported = exported_path(&world);
+        let (phase, error) = match result {
+            Ok(path)
+                if path.is_file()
+                    && paths_match(&path, &inner.output_path)
+                    && exported
+                        .as_deref()
+                        .is_some_and(|recorded| paths_match(recorded, &inner.output_path)) =>
+            {
+                ("completed", None)
+            }
+            Ok(path) => (
+                "error",
+                Some(format!(
+                    "The agent exported {} instead of the configured output {}; download is disabled.",
+                    path.display(),
+                    inner.output_path.display()
+                )),
+            ),
+            Err(error) => ("error", Some(error.to_string())),
+        };
+        finish_run(&inner, phase, error).await;
+    });
+
+    Ok(Json(PromptResponse {
+        started: true,
+        queued: false,
+        message: "Completion started.",
     }))
 }
 
@@ -1413,6 +1879,7 @@ async fn download_handler(State(state): State<WebState>) -> Result<Response, Api
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::world::USER_PROVIDED_LAYER;
     use crate::world::World;
     use std::sync::atomic::AtomicU64;
 
@@ -1607,6 +2074,7 @@ mod tests {
         );
         let config = SessionConfig {
             initial_prompt: "Build a small house.".to_string(),
+            initial_images: None,
             interactive: false,
             max_turns: 1,
             max_rounds: 1,
@@ -1690,23 +2158,29 @@ mod tests {
                 .total,
             0
         );
-        assert!(place
-            .run(json!({"block": "invalid_block", "pos": [0, 0, 0]}))
-            .await
-            .is_err());
-        assert!(state
-            .0
-            .io
-            .snapshot()
-            .events
-            .back()
-            .unwrap()
-            .affected
-            .is_none());
+        assert!(
+            place
+                .run(json!({"block": "invalid_block", "pos": [0, 0, 0]}))
+                .await
+                .is_err()
+        );
+        assert!(
+            state
+                .0
+                .io
+                .snapshot()
+                .events
+                .back()
+                .unwrap()
+                .affected
+                .is_none()
+        );
         state.0.io.reset();
-        assert!(affected_handler(State(state.clone()), AxumPath(id))
-            .await
-            .is_err());
+        assert!(
+            affected_handler(State(state.clone()), AxumPath(id))
+                .await
+                .is_err()
+        );
         place
             .run(json!({"block": "glass", "pos": [0, 0, 0]}))
             .await
@@ -1779,9 +2253,11 @@ mod tests {
         let id = first.id;
         let summary = first.affected.as_ref().unwrap();
         assert!(summary.truncated && !summary.available);
-        assert!(affected_handler(State(state.clone()), AxumPath(id))
-            .await
-            .is_err());
+        assert!(
+            affected_handler(State(state.clone()), AxumPath(id))
+                .await
+                .is_err()
+        );
         let last = snapshot.events.back().unwrap();
         assert!(last.affected.as_ref().unwrap().available);
         assert_eq!(
@@ -1795,16 +2271,20 @@ mod tests {
         for _ in 0..MAX_EVENTS {
             state.0.io.record("user", "x", false);
         }
-        assert!(state
-            .0
-            .io
-            .snapshot()
-            .events
-            .iter()
-            .all(|event| event.affected.is_none()));
-        assert!(affected_handler(State(state), AxumPath(last.id))
-            .await
-            .is_err());
+        assert!(
+            state
+                .0
+                .io
+                .snapshot()
+                .events
+                .iter()
+                .all(|event| event.affected.is_none())
+        );
+        assert!(
+            affected_handler(State(state), AxumPath(last.id))
+                .await
+                .is_err()
+        );
     }
 
     fn stop_headers() -> HeaderMap {
@@ -1858,10 +2338,12 @@ mod tests {
             assert_eq!(request.thinking_effort, expected);
         }
 
-        assert!(serde_json::from_str::<PromptRequest>(
-            r#"{"prompt":"build a tower","thinking_effort":"maximum"}"#
-        )
-        .is_err());
+        assert!(
+            serde_json::from_str::<PromptRequest>(
+                r#"{"prompt":"build a tower","thinking_effort":"maximum"}"#
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1986,6 +2468,173 @@ mod tests {
             None
         );
         assert_eq!(image_input_support("unknown", Some(&openrouter)), None);
+    }
+
+    #[test]
+    fn completion_import_loads_bytes_as_an_enabled_read_only_bottom_layer() {
+        let layout = SnapshotLayout::new(
+            [0, 0, 0],
+            [2, 1, 1],
+            std::collections::HashMap::from([
+                ([0, 0, 0], "minecraft:stone".to_string()),
+                ([1, 0, 0], "minecraft:oak_planks".to_string()),
+            ]),
+        );
+        let bytes = write_litematic_bytes("completion-test", &layout).unwrap();
+        let shared_world = completion_world_from_bytes(&bytes, "unused-schematics").unwrap();
+        let world = shared_world.lock().unwrap();
+        let layers = world.layer_list();
+
+        assert_eq!(layers["layers"][0]["name"], USER_PROVIDED_LAYER);
+        assert_eq!(layers["layers"][0]["read_only"], true);
+        assert_eq!(layers["layers"][0]["enabled"], true);
+        assert_eq!(layers["layers"][1]["name"], "default");
+        assert_eq!(world.composite().len(), 2);
+        assert!(completion_world_from_bytes(b"not a litematic", "unused").is_err());
+    }
+
+    #[tokio::test]
+    async fn schematic_preview_serializes_uploaded_blocks_without_replacing_the_live_world() {
+        let state = test_state();
+        let current_layout = SnapshotLayout::new(
+            [8, 0, 2],
+            [1, 1, 1],
+            std::collections::HashMap::from([([8, 0, 2], "minecraft:gold_block".to_string())]),
+        );
+        let current_bytes = write_litematic_bytes("current-world", &current_layout).unwrap();
+        let current_world = completion_world_from_bytes(&current_bytes, "unused").unwrap();
+        let before = snapshot_scene(&current_world);
+        *state.0.world.write().await = current_world.clone();
+
+        let preview_layout = SnapshotLayout::new(
+            [0, 0, 0],
+            [2, 1, 1],
+            std::collections::HashMap::from([
+                ([0, 0, 0], "minecraft:stone".to_string()),
+                ([1, 0, 0], "minecraft:oak_planks".to_string()),
+            ]),
+        );
+        let preview_bytes = write_litematic_bytes("preview", &preview_layout).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        let Json(preview) = schematic_preview_handler(
+            State(state.clone()),
+            headers,
+            Bytes::from(preview_bytes),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(preview.bounds, [[0, 0, 0], [1, 0, 0]]);
+        assert_eq!(preview.voxels.len(), 2);
+        assert_eq!(preview.voxels[0].block, "minecraft:stone");
+        assert_eq!(preview.voxels[1].block, "minecraft:oak_planks");
+        assert_eq!(snapshot_scene(&state.0.world.read().await.clone()), before);
+    }
+
+    #[tokio::test]
+    async fn schematic_preview_rejects_malformed_upload_without_changing_the_live_world() {
+        let state = test_state();
+        let layout = SnapshotLayout::new(
+            [0, 0, 0],
+            [1, 1, 1],
+            std::collections::HashMap::from([([0, 0, 0], "minecraft:stone".to_string())]),
+        );
+        let current_bytes = write_litematic_bytes("current-world", &layout).unwrap();
+        let current_world = completion_world_from_bytes(&current_bytes, "unused").unwrap();
+        let before = snapshot_scene(&current_world);
+        *state.0.world.write().await = current_world;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+
+        let error = match schematic_preview_handler(
+            State(state.clone()),
+            headers,
+            Bytes::from_static(b"not a litematic"),
+        )
+        .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("malformed schematic must be rejected"),
+        };
+
+        assert_eq!(error.0, StatusCode::BAD_REQUEST);
+        assert_eq!(snapshot_scene(&state.0.world.read().await.clone()), before);
+    }
+
+    #[tokio::test]
+    async fn schematic_preview_enforces_the_upload_size_limit() {
+        let state = test_state();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+
+        let error = match schematic_preview_handler(
+            State(state),
+            headers,
+            Bytes::from(vec![0; MAX_COMPLETION_SCHEMATIC_BYTES + 1]),
+        )
+        .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("oversized schematic must be rejected"),
+        };
+
+        assert_eq!(error.0, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[test]
+    fn completion_camera_views_frame_all_bounds_and_use_front_and_elevated_angles() {
+        let bounds = [[-14, 0, -6], [10, 12, 20]];
+        let cameras = completion_cameras(bounds);
+        assert_eq!(cameras[0].yaw_degrees, 0.0);
+        assert_eq!(cameras[0].pitch_degrees, 0.0);
+        assert_eq!(cameras[1].yaw_degrees, 45.0);
+        assert_eq!(cameras[1].pitch_degrees, -30.0);
+
+        let tan_vertical = (CAMERA_VERTICAL_FOV_RADIANS / 2.0).tan();
+        let tan_horizontal =
+            tan_vertical * COMPLETION_IMAGE_WIDTH as f64 / COMPLETION_IMAGE_HEIGHT as f64;
+        for camera in cameras {
+            let forward = camera.forward();
+            let yaw = camera.yaw_degrees.to_radians();
+            let right = [yaw.cos(), 0.0, -yaw.sin()];
+            let up = [
+                right[1] * forward[2] - right[2] * forward[1],
+                right[2] * forward[0] - right[0] * forward[2],
+                right[0] * forward[1] - right[1] * forward[0],
+            ];
+            for x in [bounds[0][0] as f64 - 0.5, bounds[1][0] as f64 + 0.5] {
+                for y in [bounds[0][1] as f64 - 0.5, bounds[1][1] as f64 + 0.5] {
+                    for z in [bounds[0][2] as f64 - 0.5, bounds[1][2] as f64 + 0.5] {
+                        let relative = [
+                            x - camera.position[0] as f64,
+                            y - camera.position[1] as f64,
+                            z - camera.position[2] as f64,
+                        ];
+                        let depth = dot3(relative, forward);
+                        assert!(depth > 0.0);
+                        assert!(dot3(relative, right).abs() <= depth * tan_horizontal);
+                        assert!(dot3(relative, up).abs() <= depth * tan_vertical);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn completion_mode_rejects_known_models_without_image_input() {
+        assert!(validate_completion_image_support("text-only", Some(false)).is_err());
+        assert!(validate_completion_image_support("vision", Some(true)).is_ok());
+        assert!(validate_completion_image_support("unlisted", None).is_ok());
     }
 
     #[tokio::test]
@@ -2201,30 +2850,38 @@ mod tests {
             height: 512,
         };
         assert!(validate_render_query(valid).is_ok());
-        assert!(validate_render_query(RenderQuery {
-            pitch: 91.0,
-            ..valid
-        })
-        .is_err());
+        assert!(
+            validate_render_query(RenderQuery {
+                pitch: 91.0,
+                ..valid
+            })
+            .is_err()
+        );
         assert!(validate_render_query(RenderQuery { x: 2049, ..valid }).is_err());
-        assert!(validate_render_query(RenderQuery {
-            width: 1024,
-            height: 768,
-            ..valid
-        })
-        .is_ok());
-        assert!(validate_render_query(RenderQuery {
-            width: 1024,
-            height: 769,
-            ..valid
-        })
-        .is_err());
-        assert!(validate_render_query(RenderQuery {
-            width: 1024,
-            height: 1024,
-            ..valid
-        })
-        .is_err());
+        assert!(
+            validate_render_query(RenderQuery {
+                width: 1024,
+                height: 768,
+                ..valid
+            })
+            .is_ok()
+        );
+        assert!(
+            validate_render_query(RenderQuery {
+                width: 1024,
+                height: 769,
+                ..valid
+            })
+            .is_err()
+        );
+        assert!(
+            validate_render_query(RenderQuery {
+                width: 1024,
+                height: 1024,
+                ..valid
+            })
+            .is_err()
+        );
     }
 
     #[tokio::test]
@@ -2462,11 +3119,12 @@ mod tests {
         assert_eq!(io.snapshot().revision, 3);
         assert!(data.events.is_empty());
         assert_eq!(io.read_line(""), Some(String::new()));
-        assert!(io
-            .export_signal
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_none());
+        assert!(
+            io.export_signal
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none()
+        );
     }
 
     #[test]
@@ -2577,9 +3235,11 @@ mod tests {
                 .is_err()
         );
         assert!(io.resource_pack().is_some());
-        assert!(clear_resource_pack(State(state.clone()), HeaderMap::new())
-            .await
-            .is_err());
+        assert!(
+            clear_resource_pack(State(state.clone()), HeaderMap::new())
+                .await
+                .is_err()
+        );
         let mut headers = HeaderMap::new();
         headers.insert(
             "x-requested-with",
@@ -2599,11 +3259,13 @@ mod tests {
         assert!(
             default_resource_pack_from_bytes("bad.zip".to_string(), b"not zip".to_vec()).is_err()
         );
-        assert!(default_resource_pack_from_bytes(
-            "large.zip".to_string(),
-            vec![0; MAX_RESOURCE_PACK_BYTES as usize + 1],
-        )
-        .is_err());
+        assert!(
+            default_resource_pack_from_bytes(
+                "large.zip".to_string(),
+                vec![0; MAX_RESOURCE_PACK_BYTES as usize + 1],
+            )
+            .is_err()
+        );
     }
 
     #[tokio::test]
@@ -2688,11 +3350,13 @@ mod tests {
         );
 
         assert_eq!(std::fs::read(&configured_path).unwrap(), stale_output);
-        assert!(world
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .exported_path()
-            .is_none());
+        assert!(
+            world
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .exported_path()
+                .is_none()
+        );
         assert_eq!(state.0.io.snapshot().phase, "error");
         std::fs::remove_file(configured_path).unwrap();
     }
@@ -2833,11 +3497,13 @@ mod tests {
         let mut run = start_agent_until_feedback(&state, &base_url, "unlisted-test-model").await;
         wait_for_feedback(&mut run, &state).await;
 
-        assert!(requests
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|request| request.get("temperature").is_none()));
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|request| request.get("temperature").is_none())
+        );
 
         let Json(response) = state_handler(State(state.clone())).await;
         assert!(response.running);

@@ -77,8 +77,16 @@
           </div>
         </section>
         <div class="form-footer">
+          <div id="schematic-selection" class="schematic-selection" hidden>
+            <span id="schematic-name" class="schematic-name" aria-live="polite"></span>
+            <button id="clear-schematic" class="clear-schematic" type="button" aria-label="Remove uploaded schematic" title="Remove uploaded schematic">×</button>
+          </div>
           <div class="form-actions">
-            <button id="stop" class="stop-button" type="button" hidden>Stop agent</button>
+            <div class="completion-upload">
+              <input id="schematic-file" type="file" accept=".litematic,application/octet-stream" hidden>
+              <button id="upload-schematic" class="upload-button" type="button" aria-controls="schematic-file" aria-label="Upload a .litematic schematic, up to 16 MiB" title="The file stays in memory and is not saved by the harness.">Upload schematic</button>
+              <button id="stop" class="stop-button" type="button" hidden>Stop agent</button>
+            </div>
             <button id="send" class="send-button" type="submit"><span>Start building</span><b aria-hidden="true">↗</b></button>
           </div>
         </div>

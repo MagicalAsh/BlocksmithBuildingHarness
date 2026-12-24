@@ -126,6 +126,25 @@ model accepts image input, using OpenRouter metadata when available and
 otherwise Rig's model specification. An indeterminate checkbox means support
 is unknown; the harness still treats unknown image support conservatively and
 does not register `render`.
+
+To continue an existing build, upload a `.litematic` file (up to 16 MiB) beside
+the **Start building** button, then describe the requested changes. Without an
+upload, the same prompt starts a new build. The uploaded file is parsed in
+memory and immediately appears in the live view after it is validated; the
+preview does not replace or save the current world. The file must contain
+non-air blocks that fit the harness world bounds after import. Completion
+requires a vision-capable model: before the first agent turn, the server
+captures a front and an elevated diagonal view of the full uploaded build, then
+sends both PNG images alongside the prompt. Models known not to support image
+input are rejected before the run; unknown support is left to the provider to
+validate.
+The original schematic is loaded as the enabled, read-only `user_provided`
+bottom layer. The agent builds in the editable layers above it, and
+`export_litematic` includes both the original build and all completion work.
+Capturing the initial views requires a working server-side GPU/wgpu adapter;
+capture errors are reported without starting the run or replacing the current
+world.
+
 Thinking effort's default leaves the model endpoint in control, while **Off**,
 **Low**, **Medium**, and **High** request the
 corresponding OpenAI-compatible reasoning effort (`Off` is sent as `none`).

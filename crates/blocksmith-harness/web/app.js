@@ -1,6 +1,11 @@
 (() => {
   const form = document.querySelector('#prompt-form');
   const promptBox = document.querySelector('#prompt');
+  const schematicFile = document.querySelector('#schematic-file');
+  const uploadSchematic = document.querySelector('#upload-schematic');
+  const schematicSelection = document.querySelector('#schematic-selection');
+  const schematicName = document.querySelector('#schematic-name');
+  const clearSchematic = document.querySelector('#clear-schematic');
   const inputTabs = [...document.querySelectorAll('.prompt-tab')];
   const thinkingEffort = document.querySelector('#thinking-effort');
   const temperatureSlider = document.querySelector('#temperature-slider');
@@ -40,6 +45,10 @@
   let scenePending = false;
   let sceneRetryTimer = 0;
   let sceneRevision = -1;
+  let sceneFetchSequence = 0;
+  let schematicPreviewSequence = 0;
+  let schematicPreviewPending = false;
+  let schematicPreviewActive = false;
   let voxelCount = 0;
   let currentPack = false;
   let packName = '';
@@ -61,6 +70,7 @@
   let samplingSupport = 'unknown';
   let capabilitySequence = 0;
   let capabilityTimer = 0;
+  let agentRunning = false;
 
   function errorText(error, fallback) {
     return (error && error.message) || (typeof error === 'string' && error) || fallback;
@@ -74,6 +84,23 @@
       document.getElementById(inputTab.getAttribute('aria-controls')).hidden = !selected;
     }
     if (focus) tab.focus();
+  }
+
+  function updateSchematicSelection() {
+    const file = schematicFile.files && schematicFile.files[0];
+    const hasSchematic = Boolean(file);
+    schematicSelection.hidden = !hasSchematic;
+    schematicName.textContent = file ? file.name : '';
+    promptLabel.textContent = hasSchematic ? 'DESCRIBE YOUR COMPLETION' : 'DESCRIBE YOUR BUILD';
+    promptBox.placeholder = hasSchematic
+      ? 'Extend the uploaded build with a matching entrance and roof...'
+      : 'A cozy hillside cabin with a stone chimney...';
+  }
+
+  function updateSchematicControls() {
+    const disabled = agentRunning || promptBusy;
+    uploadSchematic.disabled = disabled;
+    clearSchematic.disabled = disabled;
   }
 
   function updateTemperatureVisibility() {
@@ -180,6 +207,51 @@
 
   function requestDraw() {
     if (renderer) renderer.set_camera(...view.target, view.yaw, view.pitch, view.distance);
+  }
+
+  function frameSchematicPreview(bounds) {
+    const min = bounds[0];
+    const max = bounds[1];
+    const center = min.map((coordinate, axis) => (coordinate + max[axis]) / 2);
+    const halfSizes = min.map((coordinate, axis) => (max[axis] - coordinate + 1) / 2);
+    const yaw = 44;
+    const pitch = -32;
+    const yawRadians = yaw * Math.PI / 180;
+    const pitchRadians = pitch * Math.PI / 180;
+    const forward = [
+      -Math.sin(yawRadians) * Math.cos(pitchRadians),
+      Math.sin(pitchRadians),
+      -Math.cos(yawRadians) * Math.cos(pitchRadians),
+    ];
+    const right = [Math.cos(yawRadians), 0, -Math.sin(yawRadians)];
+    const up = [
+      right[1] * forward[2] - right[2] * forward[1],
+      right[2] * forward[0] - right[0] * forward[2],
+      right[0] * forward[1] - right[1] * forward[0],
+    ];
+    const aspect = Math.max(1, viewport.clientWidth) / Math.max(1, viewport.clientHeight);
+    const tanVertical = Math.tan(Math.PI / 8);
+    const tanHorizontal = tanVertical * aspect;
+    let distance = 1;
+    for (const sx of [-1, 1]) {
+      for (const sy of [-1, 1]) {
+        for (const sz of [-1, 1]) {
+          const corner = [sx * halfSizes[0], sy * halfSizes[1], sz * halfSizes[2]];
+          const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+          const depth = dot(corner, forward);
+          distance = Math.max(
+            distance,
+            Math.abs(dot(corner, right)) / tanHorizontal - depth,
+            Math.abs(dot(corner, up)) / tanVertical - depth,
+          );
+        }
+      }
+    }
+    view.target = center;
+    view.yaw = yaw;
+    view.pitch = pitch;
+    view.distance = distance * 1.08 + 1;
+    requestDraw();
   }
 
   function moveView(timestamp) {
@@ -323,6 +395,7 @@
   });
 
   function scheduleSceneFetch(delay = 0) {
+    if (schematicPreviewPending || schematicPreviewActive) return;
     if (sceneBusy) {
       scenePending = true;
       return;
@@ -332,9 +405,10 @@
   }
 
   async function fetchScene() {
-    if (sceneBusy || !renderer) return;
+    if (sceneBusy || !renderer || schematicPreviewPending || schematicPreviewActive) return;
     sceneBusy = true;
     scenePending = false;
+    const sequence = sceneFetchSequence;
     try {
       const response = await fetch('/api/scene', { cache: 'no-store' });
       await checkResponse(response, 'Scene request failed');
@@ -342,7 +416,9 @@
       if (!Number.isSafeInteger(scene.revision) || !Array.isArray(scene.voxels)) {
         throw new Error('The server returned an invalid scene snapshot.');
       }
-      if (scene.revision < latestRevision || scene.revision < sceneRevision) {
+      if (sequence !== sceneFetchSequence || schematicPreviewPending || schematicPreviewActive) {
+        scenePending = !schematicPreviewPending && !schematicPreviewActive;
+      } else if (scene.revision < latestRevision || scene.revision < sceneRevision) {
         scenePending = true;
       } else if (scene.revision !== sceneRevision) {
         renderer.set_scene(JSON.stringify(scene));
@@ -352,12 +428,89 @@
       }
       clearRenderError();
     } catch (error) {
-      setRenderError(errorText(error, 'The world snapshot could not be loaded.'));
-      sceneRetryTimer = window.setTimeout(fetchScene, 1400);
+      if (sequence === sceneFetchSequence && !schematicPreviewPending && !schematicPreviewActive) {
+        setRenderError(errorText(error, 'The world snapshot could not be loaded.'));
+        sceneRetryTimer = window.setTimeout(fetchScene, 1400);
+      } else if (!schematicPreviewPending && !schematicPreviewActive) {
+        scenePending = true;
+      }
     } finally {
       sceneBusy = false;
       if (scenePending) scheduleSceneFetch(80);
     }
+  }
+
+  function restoreLiveScene() {
+    schematicPreviewSequence++;
+    schematicPreviewPending = false;
+    schematicPreviewActive = false;
+    sceneFetchSequence++;
+    scenePending = false;
+    sceneRevision = -1;
+    scheduleSceneFetch();
+  }
+
+  async function previewSchematic(file) {
+    const sequence = ++schematicPreviewSequence;
+    if (!file) {
+      schematicPreviewPending = false;
+      schematicPreviewActive = false;
+      sceneFetchSequence++;
+      scenePending = false;
+      sceneRevision = -1;
+      scheduleSceneFetch();
+      return;
+    }
+
+    schematicPreviewPending = true;
+    sceneFetchSequence++;
+    scenePending = false;
+    window.clearTimeout(sceneRetryTimer);
+    if (!file.name.toLowerCase().endsWith('.litematic')) {
+      finishSchematicPreviewError(sequence, 'Choose a file with the .litematic extension.');
+      return;
+    }
+    if (file.size > 16 * 1024 * 1024) {
+      finishSchematicPreviewError(sequence, 'The schematic file must be at most 16 MiB.');
+      return;
+    }
+
+    try {
+      const response = await fetch('/api/schematic-preview', {
+        method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file,
+      });
+      await checkResponse(response, 'Could not preview the schematic');
+      const scene = await response.json();
+      if (!Array.isArray(scene.bounds) || scene.bounds.length !== 2 ||
+          !scene.bounds.every(point => Array.isArray(point) && point.length === 3 && point.every(Number.isSafeInteger)) ||
+          !Array.isArray(scene.voxels) || !scene.voxels.length) {
+        throw new Error('The server returned an invalid schematic preview.');
+      }
+      const module = await rendererReady;
+      if (sequence !== schematicPreviewSequence) return;
+      schematicPreviewPending = false;
+      schematicPreviewActive = true;
+      sceneFetchSequence++;
+      scenePending = false;
+      module.set_scene(JSON.stringify({ voxels: scene.voxels }));
+      voxelCount = scene.voxels.length;
+      renderMessage.classList.toggle('hidden', voxelCount > 0);
+      frameSchematicPreview(scene.bounds);
+      clearRenderError();
+    } catch (error) {
+      finishSchematicPreviewError(sequence, errorText(error, 'Could not preview the schematic.'));
+    }
+  }
+
+  function finishSchematicPreviewError(sequence, message) {
+    if (sequence !== schematicPreviewSequence) return;
+    schematicPreviewPending = false;
+    schematicPreviewActive = false;
+    sceneFetchSequence++;
+    scenePending = false;
+    sceneRevision = -1;
+    formError.textContent = message;
+    scheduleSceneFetch();
   }
 
   function parseToolCall(message) {
@@ -672,15 +825,21 @@
     feedbackQuestion.hidden = !question;
     feedbackQuestion.textContent = question;
     runStopping = state.phase === 'stopping';
+    agentRunning = state.running;
+    updateSchematicControls();
     stopButton.hidden = !state.running;
+    uploadSchematic.hidden = state.running;
     stopButton.disabled = runStopping || stopBusy;
     stopButton.textContent = runStopping ? 'Stopping…' : 'Stop agent';
     sendButton.disabled = runStopping || promptBusy;
     phasePill.className = `phase-pill ${state.phase}`;
     const labels = { idle: 'Waiting', running: question ? 'Feedback needed' : 'Building', stopping: 'Stopping', stopped: 'Stopped', completed: 'Complete', error: 'Needs attention' };
     phasePill.innerHTML = `<i></i> ${labels[state.phase] || state.phase}`;
-    promptLabel.textContent = question ? 'YOUR FEEDBACK' : 'DESCRIBE YOUR BUILD';
-    sendLabel.textContent = question ? 'Send feedback' : state.running ? 'Send direction' : 'Start building';
+    promptLabel.textContent = question ? 'YOUR FEEDBACK'
+      : schematicFile.files && schematicFile.files.length ? 'DESCRIBE YOUR COMPLETION' : 'DESCRIBE YOUR BUILD';
+    sendLabel.textContent = question ? 'Send feedback'
+      : state.running ? 'Send direction'
+        : 'Start building';
     download.classList.toggle('disabled', !state.download_ready);
     download.setAttribute('aria-disabled', String(!state.download_ready));
     if (state.completed) document.querySelector('#world-name').textContent = 'Build complete';
@@ -735,6 +894,19 @@
     });
   }
 
+  uploadSchematic.addEventListener('click', () => schematicFile.click());
+  schematicFile.addEventListener('change', () => {
+    updateSchematicSelection();
+    formError.textContent = '';
+    previewSchematic(schematicFile.files && schematicFile.files[0]);
+  });
+  clearSchematic.addEventListener('click', () => {
+    schematicFile.value = '';
+    updateSchematicSelection();
+    formError.textContent = '';
+    previewSchematic(null);
+  });
+
   temperature.addEventListener('input', () => {
     temperatureValue.value = String(Number(temperature.value));
   });
@@ -752,21 +924,59 @@
       promptBox.focus();
       return;
     }
+    const selectedSchematic = schematicFile.files && schematicFile.files[0];
+    const startingCompletion = !agentRunning && Boolean(selectedSchematic);
+    if (startingCompletion && imageInputSupported.checked === false && !imageInputSupported.indeterminate) {
+      formError.textContent = 'The selected model does not support image input. Choose a vision-capable model in Model settings.';
+      activateInputTab(inputTabs[1]);
+      return;
+    }
+    if (startingCompletion && selectedSchematic) {
+      if (!selectedSchematic.name.toLowerCase().endsWith('.litematic')) {
+        formError.textContent = 'Choose a file with the .litematic extension.';
+        activateInputTab(inputTabs[0]);
+        uploadSchematic.focus();
+        return;
+      }
+      if (selectedSchematic.size > 16 * 1024 * 1024) {
+        formError.textContent = 'The schematic file must be at most 16 MiB.';
+        activateInputTab(inputTabs[0]);
+        uploadSchematic.focus();
+        return;
+      }
+    }
     promptBusy = true;
     sendButton.disabled = true;
+    updateSchematicControls();
     try {
-      const response = await fetch('/api/prompt', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          prompt,
-          thinking_effort: thinkingEffort.value,
-          temperature: temperature.disabled ? null : Number(temperature.value),
-          model: modelInput.value.trim() || null,
-        }),
-      });
+      let response;
+      if (startingCompletion) {
+        const data = new FormData();
+        data.append('prompt', prompt);
+        data.append('thinking_effort', thinkingEffort.value);
+        data.append('temperature', temperature.disabled ? '' : String(Number(temperature.value)));
+        data.append('model', modelInput.value.trim());
+        data.append('schematic', selectedSchematic, selectedSchematic.name);
+        response = await fetch('/api/completion', { method: 'POST', body: data });
+      } else {
+        response = await fetch('/api/prompt', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            prompt,
+            thinking_effort: thinkingEffort.value,
+            temperature: temperature.disabled ? null : Number(temperature.value),
+            model: modelInput.value.trim() || null,
+          }),
+        });
+      }
       await checkResponse(response, 'Could not send prompt');
       const body = await response.json().catch(() => ({}));
       promptBox.value = '';
+      if (startingCompletion) {
+        schematicFile.value = '';
+        updateSchematicSelection();
+        previewSchematic(null);
+      }
       formError.textContent = body.message || '';
       formError.dataset.kind = 'run';
       await pollState();
@@ -775,6 +985,7 @@
     } finally {
       promptBusy = false;
       sendButton.disabled = runStopping;
+      updateSchematicControls();
     }
   });
 
