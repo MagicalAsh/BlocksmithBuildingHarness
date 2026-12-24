@@ -8,6 +8,9 @@
   --line: rgba(215, 229, 202, .09);
   --green: #c4f06f;
   --green-dark: #222f19;
+  --form-label-size: 10px;
+  --form-control-size: 12px;
+  --form-help-size: 10px;
   --mono: 'DM Mono', monospace;
   font-family: 'DM Sans', sans-serif;
   background: #101510;
@@ -81,21 +84,28 @@ button, textarea, select { font: inherit; }
 .prompt-form { padding-top: 18px; border-top: 1px solid var(--line); }
 .feedback-question { padding: 10px 12px; margin: 0 0 14px; border: 1px solid rgba(196,240,111,.2); border-radius: 7px; background: rgba(196,240,111,.045); color: #dce8ca; font-size: 12px; line-height: 1.5; white-space: pre-wrap; }
 .feedback-question[hidden] { display: none; }
-.prompt-form label { display: block; margin-bottom: 9px; color: var(--muted); font: 500 9px var(--mono); letter-spacing: .12em; }
-.prompt-form textarea { width: 100%; min-height: 96px; resize: vertical; padding: 13px 14px; border: 1px solid rgba(215,229,202,.13); border-radius: 8px; outline: none; background: #101510; color: var(--ink); font-size: 13px; line-height: 1.55; transition: border-color .2s, box-shadow .2s; }
+.prompt-tabs { display: flex; gap: 5px; border-bottom: 1px solid var(--line); }
+.prompt-tab { min-height: 35px; padding: 0 12px; border: 1px solid transparent; border-bottom: 0; border-radius: 6px 6px 0 0; background: transparent; color: var(--muted); font: 600 11px 'DM Sans', sans-serif; cursor: pointer; }
+.prompt-tab:hover { color: var(--ink); }
+.prompt-tab[aria-selected="true"] { border-color: var(--line); background: rgba(255,255,255,.025); color: var(--green); }
+.prompt-tab:focus-visible { outline: 2px solid rgba(196,240,111,.65); outline-offset: -2px; }
+.prompt-tab-panel { min-height: 136px; padding-top: 14px; }
+.prompt-tab-panel[hidden] { display: none; }
+.prompt-form label { display: block; margin-bottom: 9px; color: var(--muted); font: 500 var(--form-label-size) var(--mono); letter-spacing: .12em; }
+.prompt-form textarea { width: 100%; min-height: 96px; resize: vertical; padding: 13px 14px; border: 1px solid rgba(215,229,202,.13); border-radius: 8px; outline: none; background: #101510; color: var(--ink); font: var(--form-control-size)/1.55 'DM Sans', sans-serif; transition: border-color .2s, box-shadow .2s; }
 .prompt-form textarea:focus { border-color: rgba(196,240,111,.65); box-shadow: 0 0 0 3px rgba(196,240,111,.07); }
 .prompt-form textarea::placeholder { color: #687267; }
-.thinking-control { display: flex; align-items: center; gap: 9px; margin-top: 11px; }
+.thinking-control { display: flex; align-items: center; gap: 9px; }
 .thinking-control label { flex: none; margin: 0; }
-.thinking-control select { min-width: 0; flex: 1; padding: 7px 9px; border: 1px solid rgba(215,229,202,.13); border-radius: 6px; outline: none; background: #101510; color: var(--ink); font-size: 11px; }
+.thinking-control select { min-width: 0; min-height: 36px; flex: 1; padding: 7px 9px; border: 1px solid rgba(215,229,202,.13); border-radius: 6px; outline: none; background: #101510; color: var(--ink); font: var(--form-control-size) 'DM Sans', sans-serif; }
 .thinking-control select:focus { border-color: rgba(196,240,111,.65); box-shadow: 0 0 0 3px rgba(196,240,111,.07); }
-.thinking-control span { flex: none; color: var(--soft); font-size: 9px; }
+.thinking-control span { flex: none; color: var(--soft); font-size: var(--form-help-size); }
 .model-control { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 7px 9px; margin-top: 11px; }
 .model-control label { margin: 0; }
-.model-control input { min-width: 0; padding: 7px 9px; border: 1px solid rgba(215,229,202,.13); border-radius: 6px; outline: none; background: #101510; color: var(--ink); font-size: 11px; }
+.model-control input { min-width: 0; min-height: 36px; padding: 7px 9px; border: 1px solid rgba(215,229,202,.13); border-radius: 6px; outline: none; background: #101510; color: var(--ink); font: var(--form-control-size) 'DM Sans', sans-serif; }
 .model-control input:focus { border-color: rgba(196,240,111,.65); box-shadow: 0 0 0 3px rgba(196,240,111,.07); }
 .model-control input::placeholder { color: #687267; }
-.model-control span { grid-column: 2; color: var(--soft); font-size: 9px; }
+.model-control span { grid-column: 2; color: var(--soft); font-size: var(--form-help-size); }
 .model-control span.error { color: #ed9b84; }
 .form-footer { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 11px; }
 .form-actions { display: flex; align-items: center; gap: 8px; }

@@ -34,25 +34,33 @@
 
       <form id="prompt-form" class="prompt-form">
         <p id="feedback-question" class="feedback-question" hidden role="status"></p>
-        <label for="prompt" id="prompt-label">DESCRIBE YOUR BUILD</label>
-        <textarea id="prompt" name="prompt" maxlength="4000" placeholder="A cozy hillside cabin with a stone chimney..." required></textarea>
-        <div class="thinking-control">
-          <label for="thinking-effort">MODEL THINKING</label>
-          <select id="thinking-effort" name="thinking_effort" aria-describedby="thinking-hint">
-            <option value="default">Provider default</option>
-            <option value="off">Off</option>
-            <option value="low">Low</option>
-            <option value="medium">Medium</option>
-            <option value="high">High</option>
-          </select>
-          <span id="thinking-hint">Applies to the next build</span>
+        <div class="prompt-tabs" role="tablist" aria-label="Build input">
+          <button id="prompt-tab" class="prompt-tab" type="button" role="tab" aria-selected="true" aria-controls="prompt-panel" tabindex="0">Prompt</button>
+          <button id="model-settings-tab" class="prompt-tab" type="button" role="tab" aria-selected="false" aria-controls="model-settings-panel" tabindex="-1">Model settings</button>
         </div>
-        <div class="model-control">
-          <label for="model-id">MODEL</label>
-          <input id="model-id" name="model" type="text" list="provider-models" maxlength="256" placeholder="Provider default" aria-describedby="model-hint" autocomplete="off">
-          <datalist id="provider-models"></datalist>
-          <span id="model-hint" role="status">Loading provider models…</span>
-        </div>
+        <section id="prompt-panel" class="prompt-tab-panel" role="tabpanel" aria-labelledby="prompt-tab" tabindex="0">
+          <label for="prompt" id="prompt-label">DESCRIBE YOUR BUILD</label>
+          <textarea id="prompt" name="prompt" maxlength="4000" placeholder="A cozy hillside cabin with a stone chimney..." aria-required="true"></textarea>
+        </section>
+        <section id="model-settings-panel" class="prompt-tab-panel" role="tabpanel" aria-labelledby="model-settings-tab" tabindex="0" hidden>
+          <div class="thinking-control">
+            <label for="thinking-effort">MODEL THINKING</label>
+            <select id="thinking-effort" name="thinking_effort" aria-describedby="thinking-hint">
+              <option value="default">Provider default</option>
+              <option value="off">Off</option>
+              <option value="low">Low</option>
+              <option value="medium">Medium</option>
+              <option value="high">High</option>
+            </select>
+            <span id="thinking-hint">Applies to the next build</span>
+          </div>
+          <div class="model-control">
+            <label for="model-id">MODEL</label>
+            <input id="model-id" name="model" type="text" list="provider-models" maxlength="256" placeholder="Provider default" aria-describedby="model-hint" autocomplete="off">
+            <datalist id="provider-models"></datalist>
+            <span id="model-hint" role="status">Loading provider models…</span>
+          </div>
+        </section>
         <div class="form-footer">
           <span id="prompt-hint">Be as specific as you like</span>
           <div class="form-actions">

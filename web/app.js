@@ -1,6 +1,7 @@
 (() => {
   const form = document.querySelector('#prompt-form');
   const promptBox = document.querySelector('#prompt');
+  const inputTabs = [...document.querySelectorAll('.prompt-tab')];
   const thinkingEffort = document.querySelector('#thinking-effort');
   const modelInput = document.querySelector('#model-id');
   const modelOptions = document.querySelector('#provider-models');
@@ -48,6 +49,7 @@
   let movementFrame = 0;
   let lastMovementTime = null;
   let promptBusy = false;
+  let previousFeedbackQuestion = '';
   let stopBusy = false;
   let runStopping = false;
   let highlightedEvent = null;
@@ -55,6 +57,16 @@
 
   function errorText(error, fallback) {
     return (error && error.message) || (typeof error === 'string' && error) || fallback;
+  }
+
+  function activateInputTab(tab, focus = false) {
+    for (const inputTab of inputTabs) {
+      const selected = inputTab === tab;
+      inputTab.setAttribute('aria-selected', String(selected));
+      inputTab.tabIndex = selected ? 0 : -1;
+      document.getElementById(inputTab.getAttribute('aria-controls')).hidden = !selected;
+    }
+    if (focus) tab.focus();
   }
 
   async function loadModels() {
@@ -594,6 +606,8 @@
         : 'Some completed calls had missing or incomplete pricing; in-flight failed calls may also be unreported.'}`;
     }
     const question = typeof state.feedback_question === 'string' ? state.feedback_question : '';
+    if (question && question !== previousFeedbackQuestion) activateInputTab(inputTabs[0]);
+    previousFeedbackQuestion = question;
     feedbackQuestion.hidden = !question;
     feedbackQuestion.textContent = question;
     runStopping = state.phase === 'stopping';
@@ -648,6 +662,21 @@
     }
   }
 
+  for (const [index, tab] of inputTabs.entries()) {
+    tab.addEventListener('click', () => activateInputTab(tab));
+    tab.addEventListener('keydown', event => {
+      if (event.altKey || event.ctrlKey || event.metaKey) return;
+      let nextIndex;
+      if (event.key === 'ArrowRight') nextIndex = (index + 1) % inputTabs.length;
+      else if (event.key === 'ArrowLeft') nextIndex = (index + inputTabs.length - 1) % inputTabs.length;
+      else if (event.key === 'Home') nextIndex = 0;
+      else if (event.key === 'End') nextIndex = inputTabs.length - 1;
+      else return;
+      event.preventDefault();
+      activateInputTab(inputTabs[nextIndex], true);
+    });
+  }
+
   form.addEventListener('submit', async event => {
     event.preventDefault();
     if (runStopping) return;
@@ -655,6 +684,8 @@
     const prompt = promptBox.value.trim();
     if (!prompt) {
       formError.textContent = 'Write a prompt before sending.';
+      activateInputTab(inputTabs[0]);
+      promptBox.focus();
       return;
     }
     promptBusy = true;
