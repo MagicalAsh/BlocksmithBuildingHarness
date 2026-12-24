@@ -2520,10 +2520,11 @@ name = "blocksmith-harness"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "blocksmith-render",
+ "blocksmith-world-manager",
  "dotenvy",
  "futures-util",
- "litematica",
  "reqwest 0.13.5",
  "rig",
  "serde",
@@ -2548,6 +2549,16 @@ version = "0.1.0"
 dependencies = [
  "blocksmith-render",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "blocksmith-world-manager"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "litematica",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

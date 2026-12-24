@@ -1,8 +1,8 @@
 //! End-to-end tests for the harness world/tools against the spec's
 //! deliverables checklist.
 
-use blocksmith_harness::litematic_io::RegionSelector;
-use blocksmith_harness::world::{Axis, Pos, World, MAX_FILL};
+use blocksmith_world_manager::litematic_io::RegionSelector;
+use blocksmith_world_manager::world::{Axis, Pos, World, MAX_FILL};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};

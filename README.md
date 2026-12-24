@@ -293,10 +293,11 @@ the `example_house_session_and_litematic_round_trip` test.
 
 | File | Role |
 | --- | --- |
-| `crates/blocksmith-harness/src/world.rs` | The world: layered sparse state, compositing, undo, and every deterministic tool implementation. All argument validation happens before any mutation. |
-| `crates/blocksmith-harness/src/blocks.rs` + `crates/blocksmith-harness/blocks.json` | Curated block catalog (IDs and Minecraft state-property values, embedded at compile time). Ids are validated on every call. |
-| `crates/blocksmith-harness/src/litematic_io.rs` | `.litematic` reading/writing on top of the `litematica` crate (single-region writer layout; multi-region reader for `paste`). |
-| `crates/blocksmith-harness/src/tools.rs` | Rig `DynamicTool` definitions binding tool names/schemas to `World` methods over a shared `Arc<Mutex<World>>`. |
+| `crates/blocksmith-world-manager/src/world.rs` | The shared world: layered sparse state, compositing, undo, and deterministic world operations. All argument validation happens before any mutation. |
+| `crates/blocksmith-world-manager/src/blocks.rs` + `crates/blocksmith-world-manager/blocks.json` | Curated block catalog (IDs and Minecraft state-property values, embedded at compile time). Ids are validated on every call. |
+| `crates/blocksmith-world-manager/src/litematic_io.rs` | Shared `.litematic` byte reading/writing on top of the `litematica` crate (single-region writer layout; multi-region reader for `paste`). |
+| `crates/blocksmith-world-manager/src/tools.rs` | Ordered, protocol-independent world-tool definitions and execution; schematic tools consume bytes rather than accessing the filesystem. |
+| `crates/blocksmith-harness/src/tools.rs` | Rig adapter plus harness-owned feedback and optional rendering; the adapter owns locking, reporting, and filesystem path translation. |
 | `crates/blocksmith-harness/src/io.rs` | `HarnessIo` trait — the front-end seam. `CliIo` prints to the terminal; `WebIo` backs the local browser UI. |
 | `crates/blocksmith-harness/src/session.rs` | The agentic loop (rig `Agent`): prompt rounds with chat history until `export_litematic` succeeds, asking the user for extra input between rounds in interactive mode. |
 | `crates/blocksmith-harness/src/main.rs` | CLI parsing, env loading, model construction (OpenAI chat wire via rig). |
@@ -320,7 +321,7 @@ The block catalog is a sorted JSON array of objects with an `id` and a
 example, `true`/`false` and numeric values remain strings); blocks without
 properties use an empty map. Runtime validation continues to validate block
 IDs and property syntax, not block-specific property semantics. The curated ID
-scope comes from the `id` fields in `crates/blocksmith-harness/blocks.json`;
+scope comes from the `id` fields in `crates/blocksmith-world-manager/blocks.json`;
 the generator uses those IDs as input and replaces variants from source
 metadata when available. To add a curated block, add an object with its `id`
 before running the generator; its `variants` field may be omitted only if the
@@ -339,8 +340,8 @@ for added blocks (1.21.11 commit
 `c976eb3b2cfcb9f205171527dec46b266afa3ac9`):
 
 ```powershell
-python crates\blocksmith-harness\tools\generate_blocks.py
-python crates\blocksmith-harness\tools\generate_blocks.py --check
+python crates\blocksmith-world-manager\tools\generate_blocks.py
+python crates\blocksmith-world-manager\tools\generate_blocks.py --check
 ```
 
 The generator reads and writes `blocks.json` by default, downloads both pinned
@@ -350,7 +351,7 @@ read IDs from a different catalog when generating to another output file. Its
 tests can be run with:
 
 ```powershell
-python -m unittest discover -s crates\blocksmith-harness\tools -p "test_*.py"
+python -m unittest discover -s crates\blocksmith-world-manager\tools -p "test_*.py"
 ```
 
 World semantics in brief (see `HarnessPrompt.md`):
@@ -378,6 +379,8 @@ World semantics in brief (see `HarnessPrompt.md`):
 
 ```powershell
 cargo test
+cargo test -p blocksmith-world-manager
+cargo test -p blocksmith-harness
 cargo test -p blocksmith-render
 ```
 

@@ -7,16 +7,15 @@
 //! serialised to/from `.litematic` files via [`litematic_io`] on top of
 //! the `litematica` crate.
 
-pub mod blocks;
 pub mod io;
-pub mod litematic_io;
 pub mod openrouter;
 pub mod session;
 pub mod tools;
 #[cfg(feature = "web")]
 pub mod web;
-pub mod world;
 
+pub use blocksmith_world_manager::{blocks, litematic_io, world};
+
+pub use blocksmith_world_manager::{Axis, HarnessError, Layer, Pos, Region, World};
 pub use io::{CliIo, HarnessIo, NullIo};
 pub use tools::{all_tools, SharedWorld};
-pub use world::{Axis, HarnessError, Layer, Pos, Region, World};

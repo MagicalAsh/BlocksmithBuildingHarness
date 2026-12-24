@@ -26,7 +26,8 @@ use crate::blocks::{
     block_matches_query, display_block, is_valid_block, normalize_block, transform_block_state,
 };
 use crate::litematic_io::{
-    read_blocks, transform_blocks, write_litematic, RegionSelector, SnapshotLayout,
+    read_blocks, read_blocks_from_bytes, transform_blocks, write_litematic, RegionSelector,
+    SnapshotLayout,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -250,6 +251,12 @@ impl World {
     /// Path of the last successful `export_litematic`, if any.
     pub fn exported_path(&self) -> Option<&Path> {
         self.exported_path.as_deref()
+    }
+
+    /// Record a successful harness-managed export without coupling world state
+    /// to filesystem operations.
+    pub fn record_exported_path(&mut self, path: impl Into<PathBuf>) {
+        self.exported_path = Some(path.into());
     }
 
     /// Inclusive world bounds as `[x0, y0, z0, x1, y1, z1]`.
@@ -1424,20 +1431,53 @@ impl World {
             ));
         }
         self.check_pos(dest, "dest_pos")?;
-        let idx = self.writable_active_idx()?;
+        let _idx = self.writable_active_idx()?;
         if schematic_ref.trim().is_empty() {
             return err("schematic_ref must not be empty");
         }
         let path = self.resolve_schematic(schematic_ref);
         let selector = region.unwrap_or(RegionSelector::All);
         let blocks = read_blocks(&path, &selector).map_err(HarnessError)?;
+        self.paste_blocks(blocks, dest, mirror, rotate_degrees, schematic_ref)
+    }
+
+    /// Paste a schematic from memory without resolving or reading a path.
+    pub fn paste_bytes(
+        &mut self,
+        schematic: &[u8],
+        dest: Pos,
+        mirror: Option<Axis>,
+        rotate_degrees: i32,
+        region: Option<RegionSelector>,
+    ) -> Result<Value> {
+        if !matches!(rotate_degrees, 0 | 90 | 180 | 270) {
+            return err(format!(
+                "rotate must be one of 0, 90, 180, 270; got {rotate_degrees}"
+            ));
+        }
+        self.check_pos(dest, "dest_pos")?;
+        let _idx = self.writable_active_idx()?;
+        let selector = region.unwrap_or(RegionSelector::All);
+        let blocks = read_blocks_from_bytes(schematic, &selector).map_err(HarnessError)?;
+        self.paste_blocks(blocks, dest, mirror, rotate_degrees, "schematic bytes")
+    }
+
+    fn paste_blocks(
+        &mut self,
+        blocks: Vec<(Pos, String)>,
+        dest: Pos,
+        mirror: Option<Axis>,
+        rotate_degrees: i32,
+        source: &str,
+    ) -> Result<Value> {
+        let idx = self.writable_active_idx()?;
         let blocks = transform_blocks(blocks, mirror, rotate_degrees).map_err(HarnessError)?;
         let mut writes = Vec::with_capacity(blocks.len());
         for (local, block) in blocks {
             let d = [dest[0] + local[0], dest[1] + local[1], dest[2] + local[2]];
             self.check_in_world(d).map_err(|_| {
                 HarnessError(format!(
-                    "pasting {} from {schematic_ref} would place a block outside world bounds at {}",
+                    "pasting {} from {source} would place a block outside world bounds at {}",
                     display_block(&block),
                     fmt_pos(d)
                 ))

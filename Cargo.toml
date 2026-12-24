@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/blocksmith-harness",
+    "crates/blocksmith-world-manager",
     "crates/blocksmith-render",
     "crates/blocksmith-render-web",
 ]

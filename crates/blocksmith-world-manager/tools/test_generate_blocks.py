@@ -5,13 +5,16 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from generate_blocks import build_catalog, serialize_catalog
+from generate_blocks import DEFAULT_OUTPUT, build_catalog, serialize_catalog
 
 
 GENERATOR = Path(__file__).with_name("generate_blocks.py")
 
 
 class BuildCatalogTests(unittest.TestCase):
+    def test_default_output_is_world_manager_catalog(self):
+        self.assertEqual(DEFAULT_OUTPUT, Path(__file__).resolve().parents[1] / "blocks.json")
+
     def test_builds_stateful_and_stateless_entries_with_string_values(self):
         source = {
             "oak_stairs": [

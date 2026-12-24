@@ -1,0 +1,10 @@
+[package]
+name = "blocksmith-world-manager"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+base64 = "0.22.1"
+litematica = "0.2.3"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
