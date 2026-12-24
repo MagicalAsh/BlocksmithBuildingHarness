@@ -1,24 +1,24 @@
 //! Loopback-only browser front end for the build harness.
 
 use crate::io::{HarnessIo, IoFuture, SessionCancellation, UsageTotals};
-use crate::litematic_io::{SnapshotLayout, write_litematic_bytes};
+use crate::litematic_io::{write_litematic_bytes, SnapshotLayout};
 use crate::openrouter::OpenRouterCatalog;
 #[cfg(test)]
 use crate::session::build_agent_with_settings;
 use crate::session::{
-    SessionConfig, SessionError, ThinkingEffort, build_agent_with_settings_and_image_input,
-    fresh_world, run_session,
+    build_agent_with_settings_and_image_input, fresh_world, run_session, SessionConfig,
+    SessionError, ThinkingEffort,
 };
 use crate::tools::SharedWorld;
 use crate::world::{AffectedPosition, AffectedPositions, World};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use blocksmith_render::{
-    CameraSpec, RenderScene, ResourcePack, block_rgb, render_to_png_with_pack,
+    block_rgb, render_to_png_with_pack, CameraSpec, RenderScene, ResourcePack,
 };
 use rig::catalog::{Catalog, Sampling};
 use rig::providers::openai::{OpenAI, OpenAIConfig};
@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock, oneshot};
+use tokio::sync::{oneshot, Mutex as AsyncMutex, Notify, RwLock};
 
 const MAX_PROMPT_BYTES: usize = 4_000;
 const MAX_QUEUED_DIRECTIONS: usize = 16;
@@ -1515,9 +1515,7 @@ async fn schematic_preview_handler(
     if body.len() > MAX_COMPLETION_SCHEMATIC_BYTES {
         return Err(ApiError(
             StatusCode::PAYLOAD_TOO_LARGE,
-            format!(
-                "schematic upload must be at most {MAX_COMPLETION_SCHEMATIC_BYTES} bytes"
-            ),
+            format!("schematic upload must be at most {MAX_COMPLETION_SCHEMATIC_BYTES} bytes"),
         ));
     }
 
@@ -1879,8 +1877,8 @@ async fn download_handler(State(state): State<WebState>) -> Result<Response, Api
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::world::USER_PROVIDED_LAYER;
     use crate::world::World;
+    use crate::world::USER_PROVIDED_LAYER;
     use std::sync::atomic::AtomicU64;
 
     static NEXT_TEST_FILE: AtomicU64 = AtomicU64::new(0);
@@ -2158,29 +2156,23 @@ mod tests {
                 .total,
             0
         );
-        assert!(
-            place
-                .run(json!({"block": "invalid_block", "pos": [0, 0, 0]}))
-                .await
-                .is_err()
-        );
-        assert!(
-            state
-                .0
-                .io
-                .snapshot()
-                .events
-                .back()
-                .unwrap()
-                .affected
-                .is_none()
-        );
+        assert!(place
+            .run(json!({"block": "invalid_block", "pos": [0, 0, 0]}))
+            .await
+            .is_err());
+        assert!(state
+            .0
+            .io
+            .snapshot()
+            .events
+            .back()
+            .unwrap()
+            .affected
+            .is_none());
         state.0.io.reset();
-        assert!(
-            affected_handler(State(state.clone()), AxumPath(id))
-                .await
-                .is_err()
-        );
+        assert!(affected_handler(State(state.clone()), AxumPath(id))
+            .await
+            .is_err());
         place
             .run(json!({"block": "glass", "pos": [0, 0, 0]}))
             .await
@@ -2253,11 +2245,9 @@ mod tests {
         let id = first.id;
         let summary = first.affected.as_ref().unwrap();
         assert!(summary.truncated && !summary.available);
-        assert!(
-            affected_handler(State(state.clone()), AxumPath(id))
-                .await
-                .is_err()
-        );
+        assert!(affected_handler(State(state.clone()), AxumPath(id))
+            .await
+            .is_err());
         let last = snapshot.events.back().unwrap();
         assert!(last.affected.as_ref().unwrap().available);
         assert_eq!(
@@ -2271,20 +2261,16 @@ mod tests {
         for _ in 0..MAX_EVENTS {
             state.0.io.record("user", "x", false);
         }
-        assert!(
-            state
-                .0
-                .io
-                .snapshot()
-                .events
-                .iter()
-                .all(|event| event.affected.is_none())
-        );
-        assert!(
-            affected_handler(State(state), AxumPath(last.id))
-                .await
-                .is_err()
-        );
+        assert!(state
+            .0
+            .io
+            .snapshot()
+            .events
+            .iter()
+            .all(|event| event.affected.is_none()));
+        assert!(affected_handler(State(state), AxumPath(last.id))
+            .await
+            .is_err());
     }
 
     fn stop_headers() -> HeaderMap {
@@ -2338,12 +2324,10 @@ mod tests {
             assert_eq!(request.thinking_effort, expected);
         }
 
-        assert!(
-            serde_json::from_str::<PromptRequest>(
-                r#"{"prompt":"build a tower","thinking_effort":"maximum"}"#
-            )
-            .is_err()
-        );
+        assert!(serde_json::from_str::<PromptRequest>(
+            r#"{"prompt":"build a tower","thinking_effort":"maximum"}"#
+        )
+        .is_err());
     }
 
     #[test]
@@ -2520,13 +2504,10 @@ mod tests {
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/octet-stream"),
         );
-        let Json(preview) = schematic_preview_handler(
-            State(state.clone()),
-            headers,
-            Bytes::from(preview_bytes),
-        )
-        .await
-        .unwrap();
+        let Json(preview) =
+            schematic_preview_handler(State(state.clone()), headers, Bytes::from(preview_bytes))
+                .await
+                .unwrap();
 
         assert_eq!(preview.bounds, [[0, 0, 0], [1, 0, 0]]);
         assert_eq!(preview.voxels.len(), 2);
@@ -2850,38 +2831,30 @@ mod tests {
             height: 512,
         };
         assert!(validate_render_query(valid).is_ok());
-        assert!(
-            validate_render_query(RenderQuery {
-                pitch: 91.0,
-                ..valid
-            })
-            .is_err()
-        );
+        assert!(validate_render_query(RenderQuery {
+            pitch: 91.0,
+            ..valid
+        })
+        .is_err());
         assert!(validate_render_query(RenderQuery { x: 2049, ..valid }).is_err());
-        assert!(
-            validate_render_query(RenderQuery {
-                width: 1024,
-                height: 768,
-                ..valid
-            })
-            .is_ok()
-        );
-        assert!(
-            validate_render_query(RenderQuery {
-                width: 1024,
-                height: 769,
-                ..valid
-            })
-            .is_err()
-        );
-        assert!(
-            validate_render_query(RenderQuery {
-                width: 1024,
-                height: 1024,
-                ..valid
-            })
-            .is_err()
-        );
+        assert!(validate_render_query(RenderQuery {
+            width: 1024,
+            height: 768,
+            ..valid
+        })
+        .is_ok());
+        assert!(validate_render_query(RenderQuery {
+            width: 1024,
+            height: 769,
+            ..valid
+        })
+        .is_err());
+        assert!(validate_render_query(RenderQuery {
+            width: 1024,
+            height: 1024,
+            ..valid
+        })
+        .is_err());
     }
 
     #[tokio::test]
@@ -3119,12 +3092,11 @@ mod tests {
         assert_eq!(io.snapshot().revision, 3);
         assert!(data.events.is_empty());
         assert_eq!(io.read_line(""), Some(String::new()));
-        assert!(
-            io.export_signal
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_none()
-        );
+        assert!(io
+            .export_signal
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_none());
     }
 
     #[test]
@@ -3235,11 +3207,9 @@ mod tests {
                 .is_err()
         );
         assert!(io.resource_pack().is_some());
-        assert!(
-            clear_resource_pack(State(state.clone()), HeaderMap::new())
-                .await
-                .is_err()
-        );
+        assert!(clear_resource_pack(State(state.clone()), HeaderMap::new())
+            .await
+            .is_err());
         let mut headers = HeaderMap::new();
         headers.insert(
             "x-requested-with",
@@ -3259,13 +3229,11 @@ mod tests {
         assert!(
             default_resource_pack_from_bytes("bad.zip".to_string(), b"not zip".to_vec()).is_err()
         );
-        assert!(
-            default_resource_pack_from_bytes(
-                "large.zip".to_string(),
-                vec![0; MAX_RESOURCE_PACK_BYTES as usize + 1],
-            )
-            .is_err()
-        );
+        assert!(default_resource_pack_from_bytes(
+            "large.zip".to_string(),
+            vec![0; MAX_RESOURCE_PACK_BYTES as usize + 1],
+        )
+        .is_err());
     }
 
     #[tokio::test]
@@ -3350,13 +3318,11 @@ mod tests {
         );
 
         assert_eq!(std::fs::read(&configured_path).unwrap(), stale_output);
-        assert!(
-            world
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .exported_path()
-                .is_none()
-        );
+        assert!(world
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .exported_path()
+            .is_none());
         assert_eq!(state.0.io.snapshot().phase, "error");
         std::fs::remove_file(configured_path).unwrap();
     }
@@ -3497,13 +3463,11 @@ mod tests {
         let mut run = start_agent_until_feedback(&state, &base_url, "unlisted-test-model").await;
         wait_for_feedback(&mut run, &state).await;
 
-        assert!(
-            requests
-                .lock()
-                .unwrap()
-                .iter()
-                .all(|request| request.get("temperature").is_none())
-        );
+        assert!(requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|request| request.get("temperature").is_none()));
 
         let Json(response) = state_handler(State(state.clone())).await;
         assert!(response.running);

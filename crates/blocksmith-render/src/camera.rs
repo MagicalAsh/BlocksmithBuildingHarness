@@ -80,18 +80,39 @@ mod tests {
 
     #[test]
     fn yaw_zero_faces_negative_z_and_rotates_counter_clockwise() {
-        approx(CameraSpec::new([0, 0, 0], 0.0, 0.0).forward(), [0.0, 0.0, -1.0]);
-        approx(CameraSpec::new([0, 0, 0], 90.0, 0.0).forward(), [-1.0, 0.0, 0.0]);
-        approx(CameraSpec::new([0, 0, 0], 180.0, 0.0).forward(), [0.0, 0.0, 1.0]);
-        approx(CameraSpec::new([0, 0, 0], 270.0, 0.0).forward(), [1.0, 0.0, 0.0]);
+        approx(
+            CameraSpec::new([0, 0, 0], 0.0, 0.0).forward(),
+            [0.0, 0.0, -1.0],
+        );
+        approx(
+            CameraSpec::new([0, 0, 0], 90.0, 0.0).forward(),
+            [-1.0, 0.0, 0.0],
+        );
+        approx(
+            CameraSpec::new([0, 0, 0], 180.0, 0.0).forward(),
+            [0.0, 0.0, 1.0],
+        );
+        approx(
+            CameraSpec::new([0, 0, 0], 270.0, 0.0).forward(),
+            [1.0, 0.0, 0.0],
+        );
         // Full turns are equivalent.
-        approx(CameraSpec::new([0, 0, 0], 360.0, 0.0).forward(), [0.0, 0.0, -1.0]);
+        approx(
+            CameraSpec::new([0, 0, 0], 360.0, 0.0).forward(),
+            [0.0, 0.0, -1.0],
+        );
     }
 
     #[test]
     fn pitch_positive_looks_up() {
-        approx(CameraSpec::new([0, 0, 0], 0.0, 90.0).forward(), [0.0, 1.0, 0.0]);
-        approx(CameraSpec::new([0, 0, 0], 0.0, -90.0).forward(), [0.0, -1.0, 0.0]);
+        approx(
+            CameraSpec::new([0, 0, 0], 0.0, 90.0).forward(),
+            [0.0, 1.0, 0.0],
+        );
+        approx(
+            CameraSpec::new([0, 0, 0], 0.0, -90.0).forward(),
+            [0.0, -1.0, 0.0],
+        );
         let d = CameraSpec::new([5, 6, 7], 45.0, 0.0);
         let t = d.target();
         assert!(t[0] < 5.0 && t[2] < 7.0 && (t[1] - 6.0).abs() < 1e-9);
@@ -100,7 +121,9 @@ mod tests {
     #[test]
     fn validation_rejects_bad_pitch_and_non_finite() {
         assert!(CameraSpec::new([0, 0, 0], 0.0, 91.0).validate().is_err());
-        assert!(CameraSpec::new([0, 0, 0], f64::NAN, 0.0).validate().is_err());
+        assert!(CameraSpec::new([0, 0, 0], f64::NAN, 0.0)
+            .validate()
+            .is_err());
         assert!(CameraSpec::new([0, 0, 0], 720.0, -90.0).validate().is_ok());
     }
 }

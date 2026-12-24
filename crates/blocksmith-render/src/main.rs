@@ -111,7 +111,9 @@ fn main() {
             }
         }
         None => {
-            if let Err(e) = blocksmith_render::run_interactive(&scene, &camera, "Minecraft Render Demo") {
+            if let Err(e) =
+                blocksmith_render::run_interactive(&scene, &camera, "Minecraft Render Demo")
+            {
                 eprintln!("render failed: {e}");
                 std::process::exit(1);
             }

@@ -7,7 +7,7 @@
 
 use crate::io::HarnessIo;
 use crate::tools::SharedWorld;
-use crate::world::{DEFAULT_BOUNDS_MAX, DEFAULT_BOUNDS_MIN, MAX_FILL, MAX_SHAPE, World};
+use crate::world::{World, DEFAULT_BOUNDS_MAX, DEFAULT_BOUNDS_MIN, MAX_FILL, MAX_SHAPE};
 use futures_util::StreamExt;
 use rig::agent::MultiTurnStreamItem;
 use rig::agent::{AgentHook, HookContext, OutcomeAction, OutcomeEvent};

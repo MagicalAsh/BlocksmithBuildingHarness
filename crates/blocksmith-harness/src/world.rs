@@ -26,9 +26,9 @@ use crate::blocks::{
     block_matches_query, display_block, is_valid_block, normalize_block, transform_block_state,
 };
 use crate::litematic_io::{
-    RegionSelector, SnapshotLayout, read_blocks, transform_blocks, write_litematic,
+    read_blocks, transform_blocks, write_litematic, RegionSelector, SnapshotLayout,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
@@ -937,11 +937,9 @@ impl World {
         let stats = self.apply_writes(idx, writes);
         let mut out = self.summary_active("replace_weighted", stats);
         out["counts"] = json!(counts);
-        out["matched_before"] = json!(
-            out["counts"]
-                .as_object()
-                .map(|m| { m.values().filter_map(|v| v.as_u64()).sum::<u64>() })
-        );
+        out["matched_before"] = json!(out["counts"]
+            .as_object()
+            .map(|m| { m.values().filter_map(|v| v.as_u64()).sum::<u64>() }));
         Ok(out)
     }
 
@@ -1953,14 +1951,12 @@ mod tests {
     fn user_provided_import_rejects_empty_or_out_of_bounds_blocks_atomically() {
         let mut world = World::new();
         assert!(world.load_user_provided(Vec::new()).is_err());
-        assert!(
-            world
-                .load_user_provided(vec![
-                    ([0, 0, 0], "stone".to_string()),
-                    ([65, 0, 0], "glass".to_string()),
-                ])
-                .is_err()
-        );
+        assert!(world
+            .load_user_provided(vec![
+                ([0, 0, 0], "stone".to_string()),
+                ([65, 0, 0], "glass".to_string()),
+            ])
+            .is_err());
         assert_eq!(world.layers.len(), 1);
         assert!(world.layers[0].blocks.is_empty());
     }
@@ -2073,12 +2069,10 @@ mod tests {
         world.outline("stone", [0, 0, 0], [2, 2, 2]).unwrap();
         let affected = world.finish_position_capture().unwrap();
         assert_eq!(affected.total, 20);
-        assert!(
-            !affected
-                .positions
-                .iter()
-                .any(|entry| entry.pos == [1, 1, 1])
-        );
+        assert!(!affected
+            .positions
+            .iter()
+            .any(|entry| entry.pos == [1, 1, 1]));
 
         world.begin_position_capture(100);
         world.outline("stone", [0, 0, 0], [2, 2, 2]).unwrap();
@@ -2182,11 +2176,9 @@ mod tests {
         let v = w.validate();
         assert_eq!(v["ok"], false);
         let errors = v["errors"].as_array().unwrap();
-        assert!(
-            errors
-                .iter()
-                .any(|e| e.as_str().unwrap().contains("outside world bounds"))
-        );
+        assert!(errors
+            .iter()
+            .any(|e| e.as_str().unwrap().contains("outside world bounds")));
     }
 
     #[test]
@@ -2203,13 +2195,11 @@ mod tests {
         let v = w.validate();
         assert_eq!(v["ok"], true);
         assert!(v["errors"].as_array().unwrap().is_empty());
-        assert!(
-            v["warnings"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|e| e.as_str().unwrap().contains("barrier"))
-        );
+        assert!(v["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e.as_str().unwrap().contains("barrier")));
     }
 
     #[test]
@@ -2222,12 +2212,10 @@ mod tests {
         let v = w.validate();
 
         assert_eq!(v["ok"], false);
-        assert!(
-            v["errors"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|e| e.as_str().unwrap().contains("invalid block id"))
-        );
+        assert!(v["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e.as_str().unwrap().contains("invalid block id")));
     }
 }
