@@ -33,6 +33,7 @@ button, textarea, select { font: inherit; }
 .intro > p { max-width: 310px; margin: 0; color: #9da69b; font-size: 13px; line-height: 1.65; }
 .activity { display: flex; min-height: 150px; flex: 1; flex-direction: column; margin-top: 38px; border-top: 1px solid var(--line); }
 .activity-heading { display: flex; align-items: center; justify-content: space-between; padding: 19px 0 14px; }
+.usage-summary { flex: none; margin: 0 0 10px; padding: 8px 10px; border: 1px solid rgba(196,240,111,.18); border-radius: 6px; background: rgba(196,240,111,.045); color: var(--green); font: 10px var(--mono); }
 .connection { display: flex; align-items: center; gap: 7px; color: var(--muted); font: 10px var(--mono); }
 .connection i, .phase-pill i, .local-dot, .render-indicator { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: #707c70; }
 .connection.connected i { background: var(--green); box-shadow: 0 0 9px rgba(196,240,111,.65); }
@@ -193,5 +194,5 @@ button, textarea, select { font: inherit; }
   .viewport { min-height: 430px; }
   .world-title strong { max-width: 120px; }
   .resource-pack-control { gap: 4px; }
-  .world-footer { gap: 10px; font-size: 8px; }
+  .world-footer { flex-wrap: wrap; gap: 10px; font-size: 8px; }
 }

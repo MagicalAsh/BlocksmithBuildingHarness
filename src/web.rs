@@ -1,6 +1,6 @@
 //! Loopback-only browser front end for the build harness.
 
-use crate::io::{HarnessIo, IoFuture, SessionCancellation};
+use crate::io::{HarnessIo, IoFuture, SessionCancellation, UsageTotals};
 use crate::litematic_io::{write_litematic_bytes, SnapshotLayout};
 use crate::session::{
     build_agent_with_thinking, fresh_world, run_session, SessionConfig, SessionError,
@@ -99,6 +99,7 @@ struct UiData {
     error: Option<String>,
     feedback_question: Option<String>,
     revision: u64,
+    usage: UsageTotals,
     next_event_id: u64,
     events: VecDeque<UiEvent>,
 }
@@ -110,6 +111,7 @@ impl Default for UiData {
             error: None,
             feedback_question: None,
             revision: 0,
+            usage: UsageTotals::default(),
             next_event_id: 1,
             events: VecDeque::new(),
         }
@@ -450,6 +452,14 @@ impl HarnessIo for WebIo {
         self.discard_reasoning(turn);
     }
 
+    fn on_completion_usage(&self, usage: &rig::completion::Usage) {
+        self.data
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .usage
+            .record(*usage);
+    }
+
     fn read_line(&self, _prompt: &str) -> Option<String> {
         Some(
             self.directions
@@ -533,6 +543,7 @@ struct StateResponse {
     block_count: usize,
     revision: u64,
     pack_revision: u64,
+    usage: UsageTotals,
     events: Vec<UiEvent>,
 }
 
@@ -956,6 +967,7 @@ async fn state_handler(State(state): State<WebState>) -> Json<StateResponse> {
         block_count,
         revision: data.revision,
         pack_revision: state.0.io.pack_revision.load(Ordering::SeqCst),
+        usage: data.usage,
         events: data.events.into_iter().collect(),
     })
 }
@@ -1320,6 +1332,152 @@ mod tests {
             max_turns: 1,
             max_rounds: 1,
         }))
+    }
+
+    #[derive(Clone)]
+    struct MockCompletionConfig {
+        reject_streaming: bool,
+        usage: serde_json::Value,
+    }
+
+    async fn mock_chat_completion(
+        State(config): State<Arc<MockCompletionConfig>>,
+        Json(request): Json<serde_json::Value>,
+    ) -> Response {
+        if request["stream"].as_bool().unwrap_or(false) {
+            if config.reject_streaming {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
+            let first_chunk = json!({
+                "id": "chatcmpl-mock",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": request["model"],
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "role": "assistant",
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "call_feedback",
+                            "type": "function",
+                            "function": {
+                                "name": "request_feedback",
+                                "arguments": "{\"question\":\"Which color should the roof be?\"}"
+                            }
+                        }]
+                    },
+                    "finish_reason": null
+                }]
+            });
+            let final_chunk = json!({
+                "id": "chatcmpl-mock",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": request["model"],
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                "usage": config.usage
+            });
+            return Response::builder()
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(axum::body::Body::from(format!(
+                    "data: {first_chunk}\n\ndata: {final_chunk}\n\ndata: [DONE]\n\n"
+                )))
+                .unwrap();
+        }
+
+        Json(json!({
+            "id": "chatcmpl-mock",
+            "object": "chat.completion",
+            "created": 1,
+            "model": request["model"],
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_feedback",
+                        "type": "function",
+                        "function": {
+                            "name": "request_feedback",
+                            "arguments": "{\"question\":\"Which color should the roof be?\"}"
+                        }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }],
+            "usage": config.usage
+        }))
+        .into_response()
+    }
+
+    async fn start_mock_completion_server(
+        reject_streaming: bool,
+        usage: serde_json::Value,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let config = Arc::new(MockCompletionConfig {
+            reject_streaming,
+            usage,
+        });
+        let app = Router::new()
+            .route("/v1/chat/completions", post(mock_chat_completion))
+            .with_state(config);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{address}/v1/"), server)
+    }
+
+    async fn start_agent_until_feedback(
+        state: &WebState,
+        base_url: &str,
+        model_name: &str,
+    ) -> tokio::task::JoinHandle<Result<PathBuf, SessionError>> {
+        let world = state.0.world.read().await.clone();
+        let io: Arc<dyn HarnessIo> = state.0.io.clone();
+        let provider = OpenAIConfig::new("test-key")
+            .with_base_url(base_url.to_string())
+            .client();
+        let agent = build_agent_with_thinking(
+            provider.chat(model_name),
+            &world,
+            &io,
+            &state.0.output_string,
+            &state.0.schematics_dir,
+            ThinkingEffort::Default,
+        );
+        let config = SessionConfig {
+            initial_prompt: "Build a small house.".to_string(),
+            interactive: false,
+            max_turns: 1,
+            max_rounds: 1,
+            export_path: state.0.output_string.clone(),
+        };
+        state.0.io.set_phase("running", None);
+        let run_io = state.0.io.clone();
+        tokio::spawn(async move { run_session(&agent, &world, run_io.as_ref(), &config).await })
+    }
+
+    async fn wait_for_feedback(
+        run: &mut tokio::task::JoinHandle<Result<PathBuf, SessionError>>,
+        state: &WebState,
+    ) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if state.0.io.snapshot().feedback_question.is_some() {
+                    return;
+                }
+                tokio::select! {
+                    result = &mut *run => panic!("run finished before feedback was requested: {result:?}"),
+                    _ = tokio::task::yield_now() => {}
+                }
+            }
+        })
+        .await
+        .expect("agent should reach the feedback wait");
     }
 
     #[tokio::test]
@@ -2149,6 +2307,95 @@ mod tests {
         let signal = io.begin_run();
         io.on_tool_result("export_litematic", &json!({"path": "build.litematic"}));
         signal.notified().await;
+    }
+
+    #[tokio::test]
+    async fn streamed_completion_updates_web_cost_while_feedback_tool_is_waiting() {
+        let (base_url, server) = start_mock_completion_server(
+            false,
+            json!({"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14}),
+        )
+        .await;
+        let state = test_state();
+        let mut run = start_agent_until_feedback(&state, &base_url, "gpt-4o-mini").await;
+        wait_for_feedback(&mut run, &state).await;
+
+        let Json(response) = state_handler(State(state.clone())).await;
+        assert!(response.running);
+        assert_eq!(
+            response.feedback_question.as_deref(),
+            Some("Which color should the roof be?")
+        );
+        let usage = serde_json::to_value(response.usage).unwrap();
+        assert_eq!(usage["requests"], 1);
+        assert_eq!(usage["input_tokens"], 10);
+        assert_eq!(usage["output_tokens"], 4);
+        assert!(usage["estimated_cost_usd"].as_f64().unwrap() > 0.0);
+        assert_eq!(usage["cost_complete"], true);
+
+        run.abort();
+        let _ = run.await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn unary_fallback_updates_web_tokens_and_keeps_missing_cost_unavailable() {
+        let (base_url, server) = start_mock_completion_server(
+            true,
+            json!({"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14}),
+        )
+        .await;
+        let state = test_state();
+        let mut run = start_agent_until_feedback(&state, &base_url, "unlisted-test-model").await;
+        wait_for_feedback(&mut run, &state).await;
+
+        let Json(response) = state_handler(State(state.clone())).await;
+        assert!(response.running);
+        assert!(response.feedback_question.is_some());
+        let usage = serde_json::to_value(response.usage).unwrap();
+        assert_eq!(usage["requests"], 1);
+        assert_eq!(usage["input_tokens"], 10);
+        assert_eq!(usage["output_tokens"], 4);
+        assert!(usage["estimated_cost_usd"].is_null());
+        assert_eq!(usage["unpriced_requests"], 1);
+        assert_eq!(usage["cost_complete"], false);
+
+        run.abort();
+        let _ = run.await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn state_serializes_usage_subtotals_and_a_new_run_resets_them() {
+        let state = test_state();
+        state.0.io.on_completion_usage(
+            &rig::completion::Usage::new()
+                .input_tokens(10)
+                .output_tokens(4)
+                .total_tokens(14)
+                .cost(rig::completion::Cost::from_total(0.002)),
+        );
+        state.0.io.on_completion_usage(
+            &rig::completion::Usage::new()
+                .input_tokens(2)
+                .output_tokens(1)
+                .total_tokens(3),
+        );
+
+        let Json(response) = state_handler(State(state.clone())).await;
+        let usage = serde_json::to_value(response.usage).unwrap();
+        assert_eq!(usage["requests"], 2);
+        assert_eq!(usage["input_tokens"], 12);
+        assert_eq!(usage["output_tokens"], 5);
+        assert_eq!(usage["estimated_cost_usd"], 0.002);
+        assert_eq!(usage["unpriced_requests"], 1);
+        assert_eq!(usage["cost_complete"], false);
+
+        state.0.io.reset();
+        let Json(response) = state_handler(State(state)).await;
+        let usage = serde_json::to_value(response.usage).unwrap();
+        assert_eq!(usage["requests"], 0);
+        assert!(usage["estimated_cost_usd"].is_null());
     }
 
     #[test]

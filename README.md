@@ -123,6 +123,15 @@ approximation rather than a full Minecraft renderer. Camera movement is
 rendered locally at the browser's animation-frame rate; voxel data is
 refreshed only when the world changes.
 
+The build log reports completed model-call token usage and the running total
+estimated cost as soon as Rig returns pricing for a call. Rig uses provider-reported costs
+when available and otherwise its model catalog pricing; catalog estimates use
+standard-tier token prices and may exclude long-context tiers or hosted-tool
+fees, so they can be lower than the provider bill. Missing usage or pricing is
+shown as a known-cost subtotal or unavailable rather than treated as zero.
+In-flight requests that fail or are cancelled may not report usage. CLI runs
+print the cumulative usage and estimate after each completed model request.
+
 Expand a successful `render` call in the build log and choose **View viewpoint**
 to move the current world view to that call's camera position and orientation.
 The world may have changed since the call; no rendered image is stored.

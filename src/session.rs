@@ -10,6 +10,7 @@ use crate::tools::SharedWorld;
 use crate::world::{World, DEFAULT_BOUNDS_MAX, DEFAULT_BOUNDS_MIN, MAX_FILL, MAX_SHAPE};
 use futures_util::StreamExt;
 use rig::agent::MultiTurnStreamItem;
+use rig::agent::{AgentHook, HookContext, OutcomeAction, OutcomeEvent};
 use rig::completion::{Effort, GenerationOptions, Reasoning};
 use rig::streaming::{Item as StreamItem, StreamEvent};
 use rig::{Agent, AgentBuilder};
@@ -155,8 +156,20 @@ pub fn build_agent_with_thinking(
         None => builder.temperature(0.2),
     };
     builder
+        .add_hook(UsageHook(Arc::clone(io)))
         .dynamic_tools(crate::tools::all_tools(world, io))
         .build()
+}
+
+struct UsageHook(Arc<dyn HarnessIo>);
+
+impl AgentHook for UsageHook {
+    async fn on_outcome(&self, _ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
+        if let Some(completion) = event.completion() {
+            self.0.on_completion_usage(&completion.usage);
+        }
+        OutcomeAction::proceed()
+    }
 }
 
 #[cfg(test)]

@@ -20,6 +20,7 @@
   const renderMessage = document.querySelector('#render-message');
   const renderError = document.querySelector('#render-error');
   const renderStatus = document.querySelector('#render-status');
+  const usageStatus = document.querySelector('#usage-status');
   const renderIndicator = document.querySelector('.render-indicator');
   const viewport = document.querySelector('#viewport');
   const resourcePackInput = document.querySelector('#resource-pack-file');
@@ -571,6 +572,27 @@
     connection.classList.add('connected');
     connection.innerHTML = '<i></i> Connected';
     blockCount.textContent = state.block_count.toLocaleString();
+    const usage = state.usage;
+    if (!usage || !usage.requests) {
+      usageStatus.textContent = 'No model usage yet';
+      usageStatus.title = '';
+    } else {
+      const input = Number.isSafeInteger(usage.input_tokens) ? usage.input_tokens.toLocaleString() : '?';
+      const output = Number.isSafeInteger(usage.output_tokens) ? usage.output_tokens.toLocaleString() : '?';
+      if (typeof usage.estimated_cost_usd === 'number' && Number.isFinite(usage.estimated_cost_usd)) {
+        const label = usage.cost_complete ? 'Total estimated cost' : 'Known cost subtotal';
+        const marker = usage.cost_complete ? '≈' : '≥';
+        usageStatus.textContent = `${label}: ${marker}$${usage.estimated_cost_usd.toFixed(6)} USD`;
+      } else {
+        usageStatus.textContent = 'Total estimated cost: unavailable';
+      }
+      const tokens = usage.has_token_usage
+        ? `${input} input / ${output} output tokens${usage.tokens_complete ? '' : ' (partial)'}`
+        : 'Token usage unavailable';
+      usageStatus.title = `${usage.requests} completed model calls; ${tokens}. ${usage.cost_complete
+        ? 'Estimated using cost reported or calculated by Rig.'
+        : 'Some completed calls had missing or incomplete pricing; in-flight failed calls may also be unreported.'}`;
+    }
     const question = typeof state.feedback_question === 'string' ? state.feedback_question : '';
     feedbackQuestion.hidden = !question;
     feedbackQuestion.textContent = question;
