@@ -193,6 +193,27 @@ pub fn normalize_block(input: &str) -> Result<String, String> {
     Ok(format_block_state(&canonical, &properties))
 }
 
+/// Return catalog-listed properties omitted from a parsed block state.
+/// Blocks without curated property metadata do not produce warnings.
+pub(crate) fn missing_block_properties(input: &str) -> Vec<String> {
+    let Ok((canonical, properties)) = parse_block_state(input) else {
+        return Vec::new();
+    };
+    let Some(id) = canonical.strip_prefix("minecraft:") else {
+        return Vec::new();
+    };
+    let Some(entry) = catalog().iter().find(|entry| entry.id == id) else {
+        return Vec::new();
+    };
+
+    entry
+        .variants
+        .keys()
+        .filter(|property| !properties.contains_key(*property))
+        .cloned()
+        .collect()
+}
+
 /// Parse and canonicalize an id and its optional properties without checking
 /// whether the id is in the harness's curated block list.
 pub(crate) fn parse_block_state(input: &str) -> Result<(String, BTreeMap<String, String>), String> {

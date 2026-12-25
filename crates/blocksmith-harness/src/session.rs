@@ -170,8 +170,8 @@ fn system_prompt_with_render(schematics_dir: &str, render_available: bool) -> St
          - Use request_feedback(question) only when a necessary ambiguity blocks correct completion; it pauses work until the user replies. Do not guess or continue before the answer, and do not ask optional questions.\n\
          - When multiple tool calls are independent and all arguments are known, call them together in one response to avoid unnecessary round trips. Wait for results before any call that depends on a prior result or world change; keep feedback, inspect/fix cycles, and validation in their required sequence.\n\
          - Block arguments accept Minecraft ids with or without the minecraft: namespace, such as stone or oak_stairs[facing=north,half=bottom]. \
-           Optional [key=value,...] state properties are syntax-checked but not checked against every block's complete Minecraft property schema. \
-           Supply properties when orientation or another state matters; omitted properties use the block's normal/default state when loaded by Minecraft. \
+           State properties are syntax-checked, but their allowed values are not validated. The harness never fills omitted properties; successful block-mutation results and validate warn when a state omits property names listed by the curated catalog. \
+           Warnings are advisory and catalog metadata may be incomplete; supply all listed properties when a block's state matters. Complete properties do not guarantee preview rendering if resource-pack assets are missing. \
          - Use search_blocks(pattern, limit, cursor) to discover catalog IDs with '*' and '?' globs, then describe_block(id) to look up curated property values. \
            These inspect the reference catalog, not placed blocks; find(block, region) searches the current composite world. Catalog variants are reference data, not exhaustive placement validation.\n\
          - Block ids include stone, cobblestone, mossy_cobblestone, \

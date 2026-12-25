@@ -37,6 +37,122 @@ fn fill_rejects_bounds_volume_and_bad_ids_without_mutating() {
 }
 
 #[test]
+fn mutation_summaries_warn_once_for_missing_catalog_properties() {
+    let mut w = World::new();
+    let partial_stairs = w
+        .place("oak_stairs[facing=north,half=bottom]", [0, 0, 0])
+        .unwrap();
+    assert_eq!(partial_stairs["warnings"].as_array().unwrap().len(), 1);
+    assert!(partial_stairs["warnings"][0]
+        .as_str()
+        .unwrap()
+        .contains("shape"));
+
+    let repeated = w
+        .fill("oak_stairs[facing=north,half=bottom]", [1, 0, 0], [2, 0, 0])
+        .unwrap();
+    assert_eq!(repeated["warnings"].as_array().unwrap().len(), 1);
+
+    let complete_stairs = w
+        .place(
+            "oak_stairs[facing=north,half=bottom,shape=straight,waterlogged=false]",
+            [3, 0, 0],
+        )
+        .unwrap();
+    assert!(complete_stairs["warnings"].as_array().unwrap().is_empty());
+
+    let partial_door = w
+        .place("oak_door[facing=east,half=lower]", [4, 0, 0])
+        .unwrap();
+    let door_warning = partial_door["warnings"][0].as_str().unwrap();
+    assert!(door_warning.contains("hinge"));
+    assert!(door_warning.contains("open"));
+    assert!(door_warning.contains("powered"));
+
+    let complete_door = w
+        .place(
+            "oak_door[facing=east,half=lower,hinge=left,open=false,powered=false]",
+            [5, 0, 0],
+        )
+        .unwrap();
+    assert!(complete_door["warnings"].as_array().unwrap().is_empty());
+
+    let stone = w.place("stone", [6, 0, 0]).unwrap();
+    assert!(stone["warnings"].as_array().unwrap().is_empty());
+
+    let weighted = w
+        .fill_weighted(
+            &palette(&[("oak_stairs[facing=south,half=top]", 100)]),
+            [7, 0, 0],
+            [8, 0, 0],
+            Some(1),
+        )
+        .unwrap();
+    assert_eq!(weighted["warnings"].as_array().unwrap().len(), 1);
+
+    let no_matches = w
+        .replace_weighted(
+            &palette(&[("oak_door", 100)]),
+            [20, 0, 0],
+            [21, 0, 0],
+            "barrier",
+            Some(1),
+        )
+        .unwrap();
+    assert!(no_matches["warnings"].as_array().unwrap().is_empty());
+    assert!(w
+        .place(
+            "oak_stairs[facing=north,half=bottom,shape=straight,shape=inner_left]",
+            [0, 1, 0]
+        )
+        .is_err());
+}
+
+#[test]
+fn validate_warns_for_incomplete_states_in_all_layers() {
+    let mut w = World::new();
+    w.place("oak_stairs[facing=north]", [0, 0, 0]).unwrap();
+    w.place("oak_stairs[facing=north]", [1, 0, 0]).unwrap();
+    w.layer_create("l1").unwrap();
+    w.layer_select("l1").unwrap();
+    w.place("oak_door", [2, 0, 0]).unwrap();
+    w.layer_set_enabled("l1", false).unwrap();
+
+    let result = w.validate();
+    assert_eq!(result["ok"], true);
+    let warnings = result["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 2);
+    assert!(warnings.iter().any(|warning| {
+        warning.as_str().unwrap().contains("layer 'default'")
+            && warning.as_str().unwrap().contains("oak_stairs")
+    }));
+    assert!(warnings.iter().any(|warning| {
+        warning.as_str().unwrap().contains("layer 'l1'")
+            && warning.as_str().unwrap().contains("oak_door")
+    }));
+}
+
+#[test]
+fn validate_bounds_and_deterministically_orders_state_warnings() {
+    let mut w = World::new();
+    for index in 0..34 {
+        w.place(&format!("oak_stairs[custom=value{index}]"), [index, 0, 0])
+            .unwrap();
+    }
+    w.place("barrier", [34, 0, 0]).unwrap();
+
+    let first = w.validate();
+    let warnings = first["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 33);
+    assert!(warnings.iter().any(|warning| warning
+        .as_str()
+        .unwrap()
+        .contains("barrier block(s) remain")));
+    assert_eq!(warnings.last().unwrap(), "4 additional warning(s) omitted");
+    assert_eq!(first, w.validate());
+}
+
+#[test]
 fn shell_is_hollow_and_hollow_shell_has_no_floor_or_ceiling() {
     let mut w = World::new();
     w.shell("oak_planks", 1, [0, 0, 0], [4, 4, 4]).unwrap();

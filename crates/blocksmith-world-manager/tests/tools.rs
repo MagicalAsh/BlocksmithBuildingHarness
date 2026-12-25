@@ -72,6 +72,20 @@ fn malformed_paste_data_does_not_mutate_world() {
 }
 
 #[test]
+fn place_tool_returns_missing_property_warning() {
+    let mut world = World::new();
+    let result = tool("place").execute(
+        &mut world,
+        &json!({"block": "oak_stairs[facing=north,half=bottom]", "pos": [0, 0, 0]}),
+        None,
+    );
+
+    let value = result.result.unwrap();
+    assert_eq!(value["warnings"].as_array().unwrap().len(), 1);
+    assert!(value["warnings"][0].as_str().unwrap().contains("shape"));
+}
+
+#[test]
 fn failed_transformed_paste_does_not_partially_write_blocks() {
     let mut world = World::new();
     let mut blocks = HashMap::new();

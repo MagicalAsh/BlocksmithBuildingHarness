@@ -120,6 +120,8 @@ The browser preview can use a Java Edition resource-pack `.zip` loaded with **Lo
 
 Without a pack, the preview uses flat-colour blocks. Even with a pack, it is a visual approximation and may differ from Minecraft; missing assets fall back to flat colours.
 
+Block states are stored without filling omitted properties; IDs and property order may be canonicalized. Block-mutation tool results and `validate` return advisory warnings when a block omits property names listed by the curated catalog. The catalog may be incomplete, and supplying every listed property does not guarantee preview rendering if the resource pack is missing a blockstate, model, or texture.
+
 The optional native `render` tool is disabled in the default build. To enable it for a command-line run, use `cargo run --features render`; it requires a working graphics adapter and a model that accepts image input. The browser interface enables native rendering, but requests may fail when a suitable server GPU is unavailable. The browser preview requires WebGPU; WebGL is not currently supported as a fallback.
 
 ## MCP server

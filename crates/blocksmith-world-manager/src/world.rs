@@ -23,14 +23,15 @@
 //!   they touch.
 
 use crate::blocks::{
-    block_matches_query, display_block, is_valid_block, normalize_block, transform_block_state,
+    block_matches_query, display_block, is_valid_block, missing_block_properties, normalize_block,
+    transform_block_state,
 };
 use crate::litematic_io::{
     read_blocks, read_blocks_from_bytes, transform_blocks, write_litematic, RegionSelector,
     SnapshotLayout,
 };
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 /// A world position `(x, y, z)`.
@@ -75,6 +76,8 @@ pub const MAX_LAYERS: usize = 8;
 pub const USER_PROVIDED_LAYER: &str = "user_provided";
 /// Undo history depth.
 pub const UNDO_LIMIT: usize = 32;
+/// Maximum individual warnings returned by one tool call or `validate()`.
+const MAX_WARNINGS: usize = 32;
 
 /// One axis of the world.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -154,12 +157,26 @@ struct UndoEntry {
     kind: UndoKind,
 }
 
-/// Counters describing what one applied write set did to the active layer.
-#[derive(Debug, Default, Clone, Copy)]
+/// Counts and state warnings from one applied write set.
+#[derive(Debug, Default)]
 struct Stats {
     added: usize,
     replaced: usize,
     removed: usize,
+    warnings: Vec<String>,
+}
+
+fn bounded_warnings(warnings: impl IntoIterator<Item = String>) -> Vec<String> {
+    let warnings: BTreeSet<String> = warnings.into_iter().collect();
+    let total = warnings.len();
+    let mut bounded: Vec<String> = warnings.into_iter().take(MAX_WARNINGS).collect();
+    if total > MAX_WARNINGS {
+        bounded.push(format!(
+            "{} additional warning(s) omitted",
+            total - MAX_WARNINGS
+        ));
+    }
+    bounded
 }
 
 /// The mutable harness world. All mutation goes through the tool methods.
@@ -467,9 +484,20 @@ impl World {
             )
         });
         let mut stats = Stats::default();
+        let mut state_warnings = BTreeSet::new();
         let mut before: Vec<(String, Pos, Option<String>)> = Vec::new();
         for (pos, after) in &deduped {
             let prior = self.layers[layer_idx].blocks.get(pos).cloned();
+            if let Some(block) = after {
+                let missing = missing_block_properties(block);
+                if !missing.is_empty() {
+                    state_warnings.insert(format!(
+                        "{} is missing catalog properties: {}; the state may not render as intended (catalog metadata may be incomplete)",
+                        display_block(block),
+                        missing.join(", ")
+                    ));
+                }
+            }
             match (&prior, after) {
                 (None, Some(_)) => stats.added += 1,
                 (Some(_), Some(_)) => stats.replaced += 1,
@@ -503,6 +531,7 @@ impl World {
                 before.push((layer_name.clone(), *pos, prior));
             }
         }
+        stats.warnings = state_warnings.into_iter().collect();
         if let Some((_, mut affected)) = affected {
             affected.positions.sort_unstable_by_key(|entry| entry.pos);
             self.position_capture.as_mut().unwrap().affected = Some(affected);
@@ -538,6 +567,7 @@ impl World {
             "blocks_replaced": stats.replaced,
             "blocks_removed": stats.removed,
             "bounds": self.layer_bounds(layer_idx),
+            "warnings": bounded_warnings(stats.warnings),
         })
     }
 
@@ -1509,10 +1539,12 @@ impl World {
     // -- utility ------------------------------------------------------------
 
     /// `validate()` — bounds/id checks for every layer. Remaining `barrier`
-    /// blocks in the composite produce a warning, not an error.
+    /// blocks in the composite and states with omitted catalog properties
+    /// produce warnings, not errors.
     pub fn validate(&self) -> Value {
         let mut errors: Vec<String> = Vec::new();
         let mut total_errors: usize = 0;
+        let mut warnings = BTreeSet::new();
         let add = |errors: &mut Vec<String>, total: &mut usize, msg: String| {
             *total += 1;
             if errors.len() < 32 {
@@ -1549,6 +1581,15 @@ impl World {
                         ),
                     );
                 }
+                let missing = missing_block_properties(block);
+                if !missing.is_empty() {
+                    warnings.insert(format!(
+                        "layer '{}': {} is missing catalog properties: {}; the state may not render as intended (catalog metadata may be incomplete)",
+                        layer.name,
+                        display_block(block),
+                        missing.join(", ")
+                    ));
+                }
             }
         }
 
@@ -1558,9 +1599,8 @@ impl World {
             .filter(|block| block_matches_query(block, "minecraft:barrier"))
             .count();
 
-        let mut warnings: Vec<String> = Vec::new();
         if barriers > 0 {
-            warnings.push(format!(
+            warnings.insert(format!(
                 "{barriers} barrier block(s) remain; a filler shape was probably never resolved with replace_weighted"
             ));
         }
@@ -1570,7 +1610,7 @@ impl World {
             "ok": total_errors == 0,
             "errors": errors,
             "error_count": total_errors,
-            "warnings": warnings,
+            "warnings": bounded_warnings(warnings),
         })
     }
 
