@@ -2516,14 +2516,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "blocksmith-cli"
+version = "0.1.0"
+dependencies = [
+ "blocksmith-harness",
+ "blocksmith-render",
+ "blocksmith-server",
+ "dotenvy",
+ "rig",
+ "tokio",
+]
+
+[[package]]
 name = "blocksmith-harness"
 version = "0.1.0"
 dependencies = [
- "axum",
  "base64 0.22.1",
  "blocksmith-render",
  "blocksmith-world-manager",
- "dotenvy",
  "futures-util",
  "reqwest 0.13.5",
  "rig",
@@ -2549,6 +2559,25 @@ version = "0.1.0"
 dependencies = [
  "blocksmith-render",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "blocksmith-server"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "blocksmith-harness",
+ "blocksmith-render",
+ "blocksmith-world-manager",
+ "futures",
+ "reqwest 0.12.28",
+ "rig",
+ "rmcp",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -8762,6 +8791,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "rmcp"
+version = "3.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c873a454021a27fbfcb2f04c63f8d1fae9998d3f0b3eff277795ed78794ffcf"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "bytes",
+ "futures",
+ "http",
+ "http-body",
+ "http-body-util",
+ "indexmap 2.15.0",
+ "jiff 1.1.1",
+ "libc",
+ "pastey 0.2.3",
+ "percent-encoding",
+ "pin-project-lite",
+ "rand 0.10.5",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "sse-stream",
+ "thiserror 2.0.22",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tower-service",
+ "tracing",
+ "unicode-general-category",
+ "unicode-normalization",
+ "uuid",
+]
+
+[[package]]
 name = "roaring"
 version = "0.11.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9463,6 +9527,19 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "sse-stream"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c25ac7aff0abd1dbc474536e40416e1102c7dd9bfba0b9861c6d357f835dcfb4"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "http-body",
+ "http-body-util",
+ "pin-project-lite",
 ]
 
 [[package]]
@@ -10199,6 +10276,12 @@ name = "unicode-blocks"
 version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "904aa6a57e7381e4294341de0d9f405161e445f16acfe5469eed3a9becf2a482"
+
+[[package]]
+name = "unicode-general-category"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b993bddc193ae5bd0d623b49ec06ac3e9312875fdae725a975c51db1cc1677f"
 
 [[package]]
 name = "unicode-ident"

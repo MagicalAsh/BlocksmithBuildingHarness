@@ -1,0 +1,27 @@
+[package]
+name = "blocksmith-server"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = []
+render = ["dep:base64", "dep:blocksmith-render", "dep:tokio"]
+web = ["dep:axum", "dep:blocksmith-harness", "dep:rig", "dep:serde", "dep:serde_json", "dep:tokio", "blocksmith-harness/render", "render"]
+mcp = ["dep:axum", "dep:futures", "dep:rmcp", "dep:serde_json", "dep:tokio"]
+
+[dependencies]
+base64 = { version = "0.22", optional = true }
+blocksmith-harness = { path = "../blocksmith-harness", optional = true }
+blocksmith-world-manager = { path = "../blocksmith-world-manager" }
+uuid = { version = "1.30.0", features = ["v4"] }
+axum = { version = "0.8", optional = true, features = ["json", "multipart", "query"] }
+blocksmith-render = { path = "../blocksmith-render", optional = true, default-features = false, features = ["png-capture"] }
+rig = { version = "0.47.2", optional = true, default-features = false, features = ["agent", "derive", "reqwest", "rustls"] }
+serde = { version = "1.0.230", optional = true, features = ["derive"] }
+serde_json = { version = "1.0.157", optional = true }
+tokio = { version = "1", optional = true, features = ["macros", "rt-multi-thread", "net", "sync", "fs", "time"] }
+futures = { version = "0.3", optional = true }
+rmcp = { version = "3.17.0", optional = true, default-features = false, features = ["server", "transport-streamable-http-server"] }
+
+[dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

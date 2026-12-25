@@ -11,8 +11,6 @@ pub mod io;
 pub mod openrouter;
 pub mod session;
 pub mod tools;
-#[cfg(feature = "web")]
-pub mod web;
 
 pub use blocksmith_world_manager::{blocks, litematic_io, world};
 

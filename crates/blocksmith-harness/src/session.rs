@@ -1,12 +1,12 @@
 //! The agentic session loop: prompt the model, let it drive the tools,
-//! and keep going (with optional user input) until it exports a schematic.
+//! and keep going (with optional user input) until it yields to the user.
 //!
 //! This loop is transport-agnostic: it talks to the model through rig's
 //! [`Agent`] and to the human through the [`HarnessIo`] seam, so a web UI
 //! can later reuse it verbatim with a socket-backed `HarnessIo`.
 
 use crate::io::HarnessIo;
-use crate::tools::SharedWorld;
+use crate::tools::{SharedWorld, WorldObserver};
 use crate::world::{World, DEFAULT_BOUNDS_MAX, DEFAULT_BOUNDS_MIN, MAX_FILL, MAX_SHAPE};
 use futures_util::StreamExt;
 use rig::agent::MultiTurnStreamItem;
@@ -18,7 +18,8 @@ use rig::{Agent, AgentBuilder};
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use tokio::sync::Notify;
 
 /// Session failure with a model/human-readable message.
 #[derive(Debug, Clone)]
@@ -39,6 +40,52 @@ impl From<String> for SessionError {
 }
 
 pub type SessionResult<T> = Result<T, SessionError>;
+
+#[derive(Clone, Default)]
+pub struct AgentCompletion {
+    inner: Arc<AgentCompletionInner>,
+}
+
+#[derive(Default)]
+struct AgentCompletionInner {
+    path: Mutex<Option<PathBuf>>,
+    notify: Notify,
+}
+
+impl AgentCompletion {
+    pub fn complete(&self, path: PathBuf) {
+        let mut completed = self
+            .inner
+            .path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if completed.is_none() {
+            *completed = Some(path);
+            drop(completed);
+            self.inner.notify.notify_waiters();
+        }
+    }
+
+    pub fn completed_path(&self) -> Option<PathBuf> {
+        self.inner
+            .path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    async fn wait_for_export(&self) -> PathBuf {
+        loop {
+            let notified = self.inner.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(path) = self.completed_path() {
+                return path;
+            }
+            notified.await;
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -72,14 +119,14 @@ pub struct SessionConfig {
     /// Optional PNG views attached to the first user message.
     pub initial_images: Option<[Vec<u8>; 2]>,
     /// Whether a human may add direction between rounds (stdin).
-    /// `false` when `--prompt` supplied the whole task: the loop then
-    /// auto-continues until export or `max_rounds`.
+    /// `false` when `--prompt` supplied the whole task: the loop auto-continues
+    /// until the first yield or `max_rounds`.
     pub interactive: bool,
-    /// Rig per-run turn budget (model/tool round trips per prompt).
+    /// Rig per-run turn budget (model/tool round trips per user instruction).
     pub max_turns: usize,
-    /// Prompt rounds before giving up without an export.
+    /// Prompt rounds before giving up without an agent yield.
     pub max_rounds: usize,
-    /// Path the model is told to pass to `export_litematic`.
+    /// Application-managed schematic output path, never exposed to the model.
     pub export_path: String,
 }
 
@@ -101,16 +148,12 @@ fn initial_user_message(prompt: &str, images: Option<&[Vec<u8>; 2]>) -> Message 
     }
 }
 
-/// The system prompt describing the world, the rules, and the finish line.
-pub fn system_prompt(export_path: &str, schematics_dir: &str) -> String {
-    system_prompt_with_render(export_path, schematics_dir, false)
+/// The system prompt describing the world, the rules, and the yield behavior.
+pub fn system_prompt(schematics_dir: &str) -> String {
+    system_prompt_with_render(schematics_dir, false)
 }
 
-fn system_prompt_with_render(
-    export_path: &str,
-    schematics_dir: &str,
-    render_available: bool,
-) -> String {
+fn system_prompt_with_render(schematics_dir: &str, render_available: bool) -> String {
     let render_line = if render_available {
         "- If a render tool is available, use render(camera_pos, yaw, pitch) to visually check the build before finishing; yaw 0 faces -Z, positive pitch looks up.\n\
          "
@@ -123,8 +166,9 @@ fn system_prompt_with_render(
          Simple builds need only the default layer.\n\
          Rules:\n\
          - Do only the work the user requested and what is necessary to complete it; do not add unrelated features or extra work. Ask for clarification if the requested scope is unclear.\n\
+         - Before making edits, inspect the current composite world and existing layers. This may be a shared session; continue from existing work and do not assume the world is empty unless the user explicitly requests a clean start.\n\
          - Use request_feedback(question) only when a necessary ambiguity blocks correct completion; it pauses work until the user replies. Do not guess or continue before the answer, and do not ask optional questions.\n\
-         - When multiple tool calls are independent and all arguments are known, call them together in one response to avoid unnecessary round trips. Wait for results before any call that depends on a prior result or world change; keep feedback, inspect/fix cycles, validate, and export in their required sequence.\n\
+         - When multiple tool calls are independent and all arguments are known, call them together in one response to avoid unnecessary round trips. Wait for results before any call that depends on a prior result or world change; keep feedback, inspect/fix cycles, and validation in their required sequence.\n\
          - Block arguments accept Minecraft ids with or without the minecraft: namespace, such as stone or oak_stairs[facing=north,half=bottom]. \
            Optional [key=value,...] state properties are syntax-checked but not checked against every block's complete Minecraft property schema. \
            Supply properties when orientation or another state matters; omitted properties use the block's normal/default state when loaded by Minecraft. \
@@ -143,8 +187,7 @@ fn system_prompt_with_render(
          - Weighted fills are deterministic per seed; use barrier as filler then replace_weighted to texture a shape.\n\
          - paste reads .litematic files from the '{schematics_dir}' directory.\n\
          {render_line}- Inspect your work with inspect/bounds/count/find, fix problems (undo reverts one mutation), and call validate before finishing.\n\
-         Finish by calling validate, then export_litematic with path \"{export_path}\" as your final tool call. \
-         Do not stop after text only: the run succeeds only when the schematic file is exported.",
+         When you have completed the requested changes for now, call yield as your final tool call with a brief message to the user. This ends the current agentic turn set and waits for the user's next instruction; after they respond, continue from the existing shared world. Do not save a schematic explicitly: the user downloads the current schematic with the web interface's download button.",
         mnx = DEFAULT_BOUNDS_MIN[0],
         mxx = DEFAULT_BOUNDS_MAX[0],
         mny = DEFAULT_BOUNDS_MIN[1],
@@ -155,7 +198,6 @@ fn system_prompt_with_render(
         MAX_SHAPE = MAX_SHAPE,
         render_line = render_line,
         schematics_dir = schematics_dir,
-        export_path = export_path,
     )
 }
 
@@ -235,22 +277,70 @@ pub fn build_agent_with_settings_and_image_input(
     model: impl Into<rig::DynModel<rig::operation::Completion>>,
     world: &SharedWorld,
     io: &Arc<dyn HarnessIo>,
-    export_path: &str,
+    _export_path: &str,
     schematics_dir: &str,
     thinking_effort: ThinkingEffort,
     temperature: Option<f64>,
     image_input_override: Option<bool>,
 ) -> Agent {
+    build_agent_inner(
+        model,
+        world,
+        io,
+        schematics_dir,
+        thinking_effort,
+        temperature,
+        image_input_override,
+        None,
+    )
+}
+
+/// Build an agent for one collaborative run over the shared world.
+pub fn build_agent_for_session(
+    model: impl Into<rig::DynModel<rig::operation::Completion>>,
+    world: &SharedWorld,
+    io: &Arc<dyn HarnessIo>,
+    _export_path: PathBuf,
+    schematics_dir: &str,
+    thinking_effort: ThinkingEffort,
+    temperature: Option<f64>,
+    image_input_override: Option<bool>,
+    _completion: AgentCompletion,
+    observer: Option<Arc<dyn WorldObserver>>,
+) -> Agent {
+    build_agent_inner(
+        model,
+        world,
+        io,
+        schematics_dir,
+        thinking_effort,
+        temperature,
+        image_input_override,
+        observer,
+    )
+}
+
+fn build_agent_inner(
+    model: impl Into<rig::DynModel<rig::operation::Completion>>,
+    world: &SharedWorld,
+    io: &Arc<dyn HarnessIo>,
+    schematics_dir: &str,
+    thinking_effort: ThinkingEffort,
+    temperature: Option<f64>,
+    image_input_override: Option<bool>,
+    observer: Option<Arc<dyn WorldObserver>>,
+) -> Agent {
     let model = model.into();
     let render_available = render_available(model.spec(), image_input_override);
-    let builder =
-        AgentBuilder::new(model)
-            .name("minecraft-builder")
-            .preamble(system_prompt_with_render(
-                export_path,
-                schematics_dir,
-                render_available,
-            ));
+    let mut preamble = system_prompt_with_render(schematics_dir, render_available);
+    if observer.is_some() {
+        preamble.push_str(
+            "\nCollaborative web build: other agents share this same world, active layer, and undo history. Tool calls serialize, but another agent may change the selected layer or undo an edit; inspect the shared world before relying on prior state.\n",
+        );
+    }
+    let builder = AgentBuilder::new(model)
+        .name("minecraft-builder")
+        .preamble(preamble);
     let builder = match thinking_effort.options() {
         Some(options) => builder.options(options),
         None => builder,
@@ -260,9 +350,15 @@ pub fn build_agent_with_settings_and_image_input(
     } else {
         builder
     };
+    let tools = match observer {
+        Some(observer) => {
+            crate::tools::tools_for_session_agent(world, io, render_available, Some(observer))
+        }
+        None => crate::tools::tools_for_model(world, io, render_available),
+    };
     builder
         .add_hook(UsageHook(Arc::clone(io)))
-        .dynamic_tools(crate::tools::tools_for_model(world, io, render_available))
+        .dynamic_tools(tools)
         .build()
 }
 
@@ -303,13 +399,6 @@ mod thinking_effort_tests {
     }
 }
 
-fn exported(world: &SharedWorld) -> Option<PathBuf> {
-    let guard = world
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.exported_path().map(PathBuf::from)
-}
-
 fn block_count(world: &SharedWorld) -> usize {
     let guard = world
         .lock()
@@ -317,17 +406,11 @@ fn block_count(world: &SharedWorld) -> usize {
     guard.composite().len()
 }
 
-fn continuation_prompt(world: &SharedWorld, export_path: &str) -> String {
+fn continuation_prompt(world: &SharedWorld) -> String {
     if block_count(world) == 0 {
-        format!(
-            "No blocks have been placed yet. Build the requested structure now using the tools, \
-             call validate, and finish with export_litematic(\"{export_path}\") as your final tool call."
-        )
+        "No blocks have been placed yet. Build the requested structure now using the tools, call validate, and yield when your work is finished.".to_string()
     } else {
-        format!(
-            "Continue the build with tool calls (inspect your work if unsure). When it is finished and \
-             validate() passes, call export_litematic(\"{export_path}\") as your final tool call."
-        )
+        "Continue the build with tool calls (inspect your work if unsure). When it is finished and validate() passes, yield to the user.".to_string()
     }
 }
 
@@ -405,19 +488,43 @@ impl ReasoningStream {
     }
 }
 
-/// Run prompt rounds until the model exports a schematic, the user ends
-/// the session, or `max_rounds` is exhausted. Returns the exported path.
+/// Run prompt rounds until the user ends the session or `max_rounds` is
+/// exhausted. Returns the application-managed schematic output path.
 pub async fn run_session(
     agent: &Agent,
     world: &SharedWorld,
     io: &dyn HarnessIo,
     config: &SessionConfig,
 ) -> SessionResult<PathBuf> {
+    run_session_inner(agent, world, io, config, None).await
+}
+
+pub async fn run_session_with_completion(
+    agent: &Agent,
+    world: &SharedWorld,
+    io: &dyn HarnessIo,
+    config: &SessionConfig,
+    completion: &AgentCompletion,
+) -> SessionResult<PathBuf> {
+    run_session_inner(agent, world, io, config, Some(completion)).await
+}
+
+async fn run_session_inner(
+    agent: &Agent,
+    world: &SharedWorld,
+    io: &dyn HarnessIo,
+    config: &SessionConfig,
+    completion: Option<&AgentCompletion>,
+) -> SessionResult<PathBuf> {
     let mut history: Vec<rig::message::Message> = Vec::new();
     let mut prompt = initial_user_message(&config.initial_prompt, config.initial_images.as_ref());
     let mut reasoning = ReasoningStream::default();
+    let mut round = 0;
 
-    for round in 0..config.max_rounds {
+    loop {
+        if let Some(path) = completion.and_then(AgentCompletion::completed_path) {
+            return Ok(path);
+        }
         reasoning.begin_run();
         let mut stream = agent
             .prompt(prompt.clone())
@@ -425,11 +532,18 @@ pub async fn run_session(
             .max_turns(config.max_turns)
             .stream();
         let mut saw_stream_item = false;
+        let mut yielded = false;
         let streamed_response = loop {
             let next_item = tokio::select! {
+                biased;
+                _ = io.yield_requested() => {
+                    yielded = true;
+                    break None;
+                }
                 item = stream.next() => item,
+                path = wait_for_export(completion) => return Ok(path),
                 _ = io.session_cancelled() => {
-                    return Err(SessionError("user input closed while awaiting feedback".to_string()));
+                    return completed_or_error(completion, "user input closed while awaiting feedback".to_string());
                 }
             };
             match next_item {
@@ -453,30 +567,83 @@ pub async fn run_session(
                     break None;
                 }
                 Some(Err(error)) => {
-                    return Err(SessionError(format!("model run failed: {error}")));
+                    return completed_or_error(completion, format!("model run failed: {error}"));
                 }
                 None => {
-                    return Err(SessionError(
+                    return completed_or_error(
+                        completion,
                         "model stream ended without a final response".to_string(),
-                    ));
+                    );
                 }
             }
         };
+        if yielded {
+            drop(stream);
+            history.push(prompt.clone());
+            let response = tokio::select! {
+                response = io.wait_for_yield_response() => response,
+                _ = io.session_cancelled() => {
+                    return completed_or_error(completion, "user input closed while awaiting a response to yield".to_string());
+                }
+            };
+            match response {
+                Some(response) if !response.trim().is_empty() => {
+                    prompt = initial_user_message(
+                        &format!(
+                            "The user responded after your previous yield. Continue the existing build from its current state and follow this instruction:\n{response}"
+                        ),
+                        None,
+                    );
+                    round = 0;
+                    continue;
+                }
+                Some(_) | None => return Ok(PathBuf::from(&config.export_path)),
+            }
+        }
         let response = match streamed_response {
             Some(response) => response,
             None => {
+                if let Some(path) = completion.and_then(AgentCompletion::completed_path) {
+                    return Ok(path);
+                }
                 let result = tokio::select! {
+                    biased;
                     result = agent
                         .prompt(prompt.clone())
                         .history(history.iter().cloned())
                         .max_turns(config.max_turns)
                         .run() => result,
+                    path = wait_for_export(completion) => return Ok(path),
+                    _ = io.yield_requested() => {
+                        history.push(prompt.clone());
+                        let response = tokio::select! {
+                            response = io.wait_for_yield_response() => response,
+                            _ = io.session_cancelled() => {
+                                return completed_or_error(completion, "user input closed while awaiting a response to yield".to_string());
+                            }
+                        };
+                        match response {
+                            Some(response) if !response.trim().is_empty() => {
+                                prompt = initial_user_message(
+                                    &format!("The user responded after your previous yield. Continue the existing build from its current state and follow this instruction:\n{response}"),
+                                    None,
+                                );
+                                round = 0;
+                                continue;
+                            }
+                            Some(_) | None => return Ok(PathBuf::from(&config.export_path)),
+                        }
+                    }
                     _ = io.session_cancelled() => {
-                        return Err(SessionError("user input closed while awaiting feedback".to_string()));
+                        return completed_or_error(completion, "user input closed while awaiting feedback".to_string());
                     }
                 };
-                let response =
-                    result.map_err(|error| SessionError(format!("model run failed: {error}")))?;
+                let response = match result {
+                    Ok(response) => response,
+                    Err(error) => {
+                        return completed_or_error(completion, format!("model run failed: {error}"))
+                    }
+                };
                 reasoning.on_final_content(&response.content, io);
                 response
             }
@@ -484,35 +651,54 @@ pub async fn run_session(
         history.extend(response.messages.iter().cloned());
         io.on_assistant_text(&response.output());
 
-        if let Some(path) = exported(world) {
+        if let Some(path) = completion.and_then(AgentCompletion::completed_path) {
             return Ok(path);
         }
         if round + 1 >= config.max_rounds {
             break;
         }
+        round += 1;
         let next_prompt = if config.interactive {
             match io
                 .read_line("Additional direction for the model (empty = continue automatically): ")
             {
                 None => {
-                    return Err(SessionError(
-                        "ended by user before export_litematic was called".to_string(),
-                    ));
+                    return completed_or_error(
+                        completion,
+                        "user input ended before the agent yielded".to_string(),
+                    );
                 }
-                Some(line) if line.trim().is_empty() => {
-                    continuation_prompt(world, &config.export_path)
-                }
+                Some(line) if line.trim().is_empty() => continuation_prompt(world),
                 Some(line) => line,
             }
         } else {
-            continuation_prompt(world, &config.export_path)
+            continuation_prompt(world)
         };
         prompt = initial_user_message(&next_prompt, None);
     }
-    Err(SessionError(format!(
-        "model stopped after {} round(s) without calling export_litematic",
-        config.max_rounds
-    )))
+    completed_or_error(
+        completion,
+        format!(
+            "model stopped after {} round(s) without yielding",
+            config.max_rounds
+        ),
+    )
+}
+
+fn completed_or_error(
+    completion: Option<&AgentCompletion>,
+    error: String,
+) -> SessionResult<PathBuf> {
+    completion
+        .and_then(AgentCompletion::completed_path)
+        .ok_or(SessionError(error))
+}
+
+async fn wait_for_export(completion: Option<&AgentCompletion>) -> PathBuf {
+    match completion {
+        Some(completion) => completion.wait_for_export().await,
+        None => std::future::pending().await,
+    }
 }
 
 /// Convenience: a fresh shared world with the schematics dir configured.
@@ -528,6 +714,89 @@ mod tests {
     use crate::io::IoFuture;
     use serde_json::Value;
     use std::sync::Mutex;
+
+    #[tokio::test]
+    async fn completion_wakes_all_waiters_and_remembers_the_first_path() {
+        let completion = AgentCompletion::default();
+        let a = completion.clone();
+        let b = completion.clone();
+        let first = tokio::spawn(async move { a.wait_for_export().await });
+        let second = tokio::spawn(async move { b.wait_for_export().await });
+        tokio::task::yield_now().await;
+        completion.complete(PathBuf::from("first.litematic"));
+        completion.complete(PathBuf::from("second.litematic"));
+        let expected = PathBuf::from("first.litematic");
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), first)
+                .await
+                .unwrap()
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), second)
+                .await
+                .unwrap()
+                .unwrap(),
+            expected
+        );
+        assert_eq!(completion.wait_for_export().await, expected);
+    }
+
+    #[tokio::test]
+    async fn collaborative_session_keeps_shared_world_guidance_without_an_export_path() {
+        let provider = rig::providers::openai::OpenAIConfig::new("test-key").client();
+        let world = crate::tools::shared_world(World::new());
+        world
+            .lock()
+            .unwrap()
+            .record_exported_path("other.litematic");
+        let io: Arc<dyn HarnessIo> = Arc::new(crate::io::NullIo::default());
+        let completion = AgentCompletion::default();
+        let agent = build_agent_for_session(
+            provider.chat("test-model"),
+            &world,
+            &io,
+            PathBuf::from("own.litematic"),
+            "schematics",
+            ThinkingEffort::Default,
+            None,
+            None,
+            completion.clone(),
+            Some(Arc::new(TestWorldObserver)),
+        );
+        let preamble = agent.run_spec().preamble.unwrap();
+        assert!(preamble.contains("other agents share this same world"));
+        assert!(!preamble.contains("own.litematic"));
+        let config = SessionConfig {
+            initial_prompt: "build".into(),
+            initial_images: None,
+            interactive: false,
+            max_turns: 1,
+            max_rounds: 0,
+            export_path: "own.litematic".into(),
+        };
+        assert!(
+            run_session_with_completion(&agent, &world, io.as_ref(), &config, &completion)
+                .await
+                .is_err()
+        );
+        completion.complete(PathBuf::from("own.litematic"));
+        assert_eq!(
+            run_session_with_completion(&agent, &world, io.as_ref(), &config, &completion)
+                .await
+                .unwrap(),
+            PathBuf::from("own.litematic")
+        );
+    }
+
+    struct TestWorldObserver;
+
+    impl WorldObserver for TestWorldObserver {
+        fn on_success(&self, _tool: &str, _world: &World) {}
+
+        fn on_activity(&self, _tool: &str) {}
+    }
 
     #[test]
     fn initial_user_message_contains_prompt_then_two_png_images() {
@@ -578,13 +847,16 @@ mod tests {
     }
 
     #[test]
-    fn system_prompt_mentions_export_and_bounds() {
-        let p = system_prompt("out.litematic", "schematics");
-        assert!(p.contains("export_litematic"));
-        assert!(p.contains("out.litematic"));
+    fn system_prompt_mentions_yield_and_bounds_without_model_export() {
+        let p = system_prompt("schematics");
+        assert!(p.contains("call yield as your final tool call"));
+        assert!(p.contains("web interface's download button"));
+        assert!(!p.contains("export_litematic"));
         assert!(p.contains("request_feedback(question)"));
         assert!(p.contains("-64"));
         assert!(p.contains("read-only user_provided layer"));
+        assert!(p.contains("inspect the current composite world and existing layers"));
+        assert!(p.contains("do not assume the world is empty"));
         assert!(p.contains("front and elevated views"));
         assert!(!p.contains("render(camera_pos, yaw, pitch)"));
     }
@@ -592,7 +864,7 @@ mod tests {
     #[test]
     fn system_prompt_encourages_batching_independent_tool_calls_with_or_without_render() {
         for render_available in [false, true] {
-            let prompt = system_prompt_with_render("out.litematic", "schematics", render_available);
+            let prompt = system_prompt_with_render("schematics", render_available);
             assert!(prompt.contains("call them together in one response"));
             assert!(prompt.contains("Wait for results before any call that depends"));
             assert_eq!(
@@ -627,7 +899,7 @@ mod tests {
             let render_available = render_available(spec, image_input_fallback);
             let should_register_render = cfg!(feature = "render") && supports_images;
             assert_eq!(render_available, should_register_render);
-            let prompt = system_prompt_with_render("out.litematic", "schematics", render_available);
+            let prompt = system_prompt_with_render("schematics", render_available);
             assert_eq!(
                 prompt.contains("render(camera_pos, yaw, pitch)"),
                 render_available

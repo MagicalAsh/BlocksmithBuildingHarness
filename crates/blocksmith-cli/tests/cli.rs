@@ -1,5 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
+#[cfg(feature = "mcp")]
+use std::process::{Child, Stdio};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -34,8 +36,84 @@ impl Drop for TestDir {
     }
 }
 
+#[cfg(feature = "mcp")]
+struct ChildCleanup(Child);
+
+#[cfg(feature = "mcp")]
+impl Drop for ChildCleanup {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[cfg(feature = "mcp")]
+#[test]
+fn mcp_cli_starts_without_model_credentials() {
+    use std::io::{BufRead, BufReader, Read};
+    use std::net::{SocketAddr, TcpStream};
+
+    let dir = TestDir::new();
+    let mut child = ChildCleanup(
+        Command::new(env!("CARGO_BIN_EXE_blocksmith-harness"))
+            .args(["--mcp", "--mcp-address", "127.0.0.1:0"])
+            .current_dir(&dir.0)
+            .env_clear()
+            .env("SystemRoot", std::env::var_os("SystemRoot").unwrap())
+            .env("TEMP", &dir.0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut line = String::new();
+    let bytes_read = BufReader::new(child.0.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    if bytes_read == 0 {
+        let mut stderr = String::new();
+        child
+            .0
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        panic!("MCP process exited before readiness: {stderr}");
+    }
+    let address = line
+        .trim()
+        .strip_prefix("MCP listening at http://")
+        .and_then(|address| address.strip_suffix("/mcp"))
+        .expect("MCP server should report its bound address")
+        .parse::<SocketAddr>()
+        .unwrap();
+    TcpStream::connect(address).expect("MCP listener should accept a connection");
+}
+
+#[cfg(not(feature = "mcp"))]
+#[test]
+fn mcp_flag_without_feature_fails_before_model_configuration() {
+    let output = TestDir::new().run(&["--mcp"], &[]);
+    assert!(!output.status.success());
+    let message = stderr(&output);
+    assert!(message.contains("MCP mode requires building with --features mcp"));
+    assert!(!message.contains("MODEL environment variable is not set"));
+}
+
+#[cfg(not(feature = "web"))]
+#[test]
+fn web_flag_without_feature_fails_before_model_configuration() {
+    let output = TestDir::new().run(&["--web"], &[]);
+    assert!(!output.status.success());
+    let message = stderr(&output);
+    assert!(message.contains("web mode requires building with --features web"));
+    assert!(!message.contains("MODEL environment variable is not set"));
 }
 
 fn assert_reached_openai_config(output: &Output) {

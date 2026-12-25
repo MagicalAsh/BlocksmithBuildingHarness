@@ -19,6 +19,17 @@ use std::sync::{Arc, Mutex};
 /// The world state shared between the agent loop and every tool callback.
 pub type SharedWorld = Arc<Mutex<World>>;
 
+/// Observes successful world tool operations without coupling the harness to a
+/// transport or registry. Both hooks are called for reads as well as mutations.
+pub trait WorldObserver: Send + Sync {
+    /// Called while the world lock is held, so revision updates are atomic
+    /// with the operation. Implementations must not attempt to lock the world.
+    fn on_success(&self, tool: &str, world: &World);
+
+    /// Called after releasing the world lock; activity callbacks may overlap.
+    fn on_activity(&self, tool: &str);
+}
+
 const MAX_FEEDBACK_BYTES: usize = 4_000;
 
 pub fn shared_world(world: World) -> SharedWorld {
@@ -34,9 +45,30 @@ pub(crate) fn tools_for_model(
     io: &Arc<dyn HarnessIo>,
     render_available: bool,
 ) -> Vec<DynamicTool> {
-    let mut tools = vec![make_feedback_tool(io)];
+    tools_for_agent_context(world, io, render_available, None)
+}
+
+pub(crate) fn tools_for_session_agent(
+    world: &SharedWorld,
+    io: &Arc<dyn HarnessIo>,
+    render_available: bool,
+    observer: Option<Arc<dyn WorldObserver>>,
+) -> Vec<DynamicTool> {
+    tools_for_agent_context(world, io, render_available, observer)
+}
+
+fn tools_for_agent_context(
+    world: &SharedWorld,
+    io: &Arc<dyn HarnessIo>,
+    render_available: bool,
+    observer: Option<Arc<dyn WorldObserver>>,
+) -> Vec<DynamicTool> {
+    let mut tools = vec![make_feedback_tool(io), make_yield_tool(io)];
     for tool in blocksmith_world_manager::tools::world_tools() {
-        tools.push(make_world_tool(world, io, tool));
+        if tool.name() == "export_litematic" {
+            continue;
+        }
+        tools.push(make_world_tool(world, io, tool, observer.clone()));
     }
     #[cfg(feature = "render")]
     if render_available {
@@ -48,23 +80,32 @@ pub(crate) fn tools_for_model(
 }
 
 pub fn tool_names() -> Vec<&'static str> {
-    let mut names = world_tool_names();
+    let mut names = world_tool_names()
+        .into_iter()
+        .filter(|name| *name != "export_litematic")
+        .collect::<Vec<_>>();
+    names.insert(0, "yield");
     names.insert(0, "request_feedback");
     #[cfg(feature = "render")]
     names.push("render");
     names
 }
 
-fn make_world_tool(world: &SharedWorld, io: &Arc<dyn HarnessIo>, tool: WorldTool) -> DynamicTool {
+fn make_world_tool(
+    world: &SharedWorld,
+    io: &Arc<dyn HarnessIo>,
+    tool: WorldTool,
+    observer: Option<Arc<dyn WorldObserver>>,
+) -> DynamicTool {
     let name = tool.name();
     let description = match name {
         "paste" => "Insert a .litematic sub-schematic from the schematics directory into the active layer. Optional mirror (x/y/z) and rotate (0/90/180/270 about vertical) apply within the schematic's local box first; then its min corner lands at dest_pos. region selects one region by name (string) or zero-based index (integer); omit for all regions.",
-        "export_litematic" => "Serialize the composite world to a .litematic file. Call this last, once the build is finished and validate() passes.",
         _ => tool.description(),
     };
     let schema = harness_schema(&tool);
     let world = world.clone();
     let io = io.clone();
+    let observer = observer.clone();
     DynamicTool::new_with_context(
         ToolName::new(name).expect("static tool names are valid"),
         description.to_string(),
@@ -73,10 +114,12 @@ fn make_world_tool(world: &SharedWorld, io: &Arc<dyn HarnessIo>, tool: WorldTool
             let world = world.clone();
             let io = io.clone();
             let tool = tool.clone();
+            let observer = observer.clone();
             Box::pin(async move {
                 io.on_tool_call(name, &args);
                 let capture_limit = io.affected_positions_limit();
-                let execution = execute_harness_tool(&tool, &world, &args, capture_limit);
+                let execution =
+                    execute_harness_tool(&tool, &world, &args, capture_limit, observer.as_deref());
                 match execution {
                     Ok((value, affected)) => {
                         io.on_tool_result_with_positions(name, &value, affected);
@@ -105,13 +148,6 @@ fn harness_schema(tool: &WorldTool) -> Value {
             },
             "required": ["schematic_ref", "dest_pos"]
         }),
-        "export_litematic" => json!({
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": "Output file path, e.g. house.litematic"}
-            },
-            "required": ["path"]
-        }),
         _ => tool.schema().clone(),
     }
 }
@@ -131,6 +167,7 @@ fn execute_harness_tool(
     shared_world: &SharedWorld,
     args: &Value,
     capture_limit: Option<usize>,
+    observer: Option<&dyn WorldObserver>,
 ) -> Result<
     (
         Value,
@@ -138,15 +175,17 @@ fn execute_harness_tool(
     ),
     HarnessError,
 > {
-    let mut world = shared_world
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if tool.name() == "paste" {
         let reference = string_argument(args, "schematic_ref")?;
         if reference.trim().is_empty() {
             return Err(HarnessError("schematic_ref must not be empty".into()));
         }
-        let path = resolve_schematic(&world, &reference);
+        let schematics_dir = shared_world
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .schematics_dir()
+            .to_path_buf();
+        let path = resolve_schematic(&schematics_dir, &reference);
         let bytes = fs::read(&path).map_err(|error| {
             HarnessError(format!("cannot read schematic {}: {error}", path.display()))
         })?;
@@ -159,46 +198,42 @@ fn execute_harness_tool(
             "schematic_base64".into(),
             Value::String(STANDARD.encode(bytes)),
         );
-        let result = tool.execute(&mut world, &shared_args, capture_limit);
-        return result
-            .result
-            .map(|value| (value, result.affected_positions));
+        return execute_world_tool(tool, shared_world, &shared_args, capture_limit, observer);
     }
 
-    if tool.name() == "export_litematic" {
-        let path = string_argument(args, "path")?;
-        if path.trim().is_empty() {
-            return Err(HarnessError("path must not be empty".into()));
+    execute_world_tool(tool, shared_world, args, capture_limit, observer)
+}
+
+fn execute_world_tool(
+    tool: &WorldTool,
+    shared_world: &SharedWorld,
+    args: &Value,
+    capture_limit: Option<usize>,
+    observer: Option<&dyn WorldObserver>,
+) -> Result<
+    (
+        Value,
+        Option<blocksmith_world_manager::world::AffectedPositions>,
+    ),
+    HarnessError,
+> {
+    let result = {
+        let mut world = shared_world
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let result = tool.execute(&mut world, args, capture_limit);
+        if result.result.is_ok() {
+            if let Some(observer) = observer {
+                observer.on_success(tool.name(), &world);
+            }
         }
-        let name = Path::new(&path)
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .filter(|stem| !stem.trim().is_empty())
-            .unwrap_or("build");
-        let result = tool.execute(&mut world, &json!({"name": name}), capture_limit);
-        let value = result.result?;
-        let encoded = value
-            .get("schematic_base64")
-            .and_then(Value::as_str)
-            .ok_or_else(|| HarnessError("shared export did not return schematic bytes".into()))?;
-        let bytes = STANDARD.decode(encoded).map_err(|error| {
-            HarnessError(format!("shared export returned invalid base64: {error}"))
-        })?;
-        write_export(Path::new(&path), &bytes)?;
-        world.record_exported_path(PathBuf::from(&path));
-        let summary = json!({
-            "tool": "export_litematic",
-            "path": path,
-            "blocks": value.get("blocks"),
-            "bounds": value.get("bounds"),
-        });
-        return Ok((summary, result.affected_positions));
+        result
+    };
+    let value = result.result?;
+    if let Some(observer) = observer {
+        observer.on_activity(tool.name());
     }
-
-    let result = tool.execute(&mut world, args, capture_limit);
-    result
-        .result
-        .map(|value| (value, result.affected_positions))
+    Ok((value, result.affected_positions))
 }
 
 fn string_argument(args: &Value, name: &str) -> Result<String, HarnessError> {
@@ -208,12 +243,12 @@ fn string_argument(args: &Value, name: &str) -> Result<String, HarnessError> {
         .ok_or_else(|| HarnessError(format!("missing required string argument '{name}'")))
 }
 
-fn resolve_schematic(world: &World, reference: &str) -> PathBuf {
+fn resolve_schematic(schematics_dir: &Path, reference: &str) -> PathBuf {
     let direct = PathBuf::from(reference);
     if direct.exists() {
         return direct;
     }
-    let in_dir = world.schematics_dir().join(reference);
+    let in_dir = schematics_dir.join(reference);
     if in_dir.exists() {
         return in_dir;
     }
@@ -222,22 +257,6 @@ fn resolve_schematic(world: &World, reference: &str) -> PathBuf {
     } else {
         direct
     }
-}
-
-fn write_export(path: &Path, bytes: &[u8]) -> Result<(), HarnessError> {
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        fs::create_dir_all(parent).map_err(|error| {
-            HarnessError(format!(
-                "cannot create directory {}: {error}",
-                parent.display()
-            ))
-        })?;
-    }
-    fs::write(path, bytes)
-        .map_err(|error| HarnessError(format!("cannot write {}: {error}", path.display())))
 }
 
 fn make_feedback_tool(io: &Arc<dyn HarnessIo>) -> DynamicTool {
@@ -287,6 +306,47 @@ fn make_feedback_tool(io: &Arc<dyn HarnessIo>) -> DynamicTool {
                         Err(ToolExecutionError::invalid_args(error.0))
                     }
                 }
+            })
+        },
+    )
+}
+
+fn make_yield_tool(io: &Arc<dyn HarnessIo>) -> DynamicTool {
+    let io = io.clone();
+    DynamicTool::new_with_context(
+        ToolName::new("yield").expect("static tool names are valid"),
+        "Finish this agentic turn set and wait for the user's next instruction. Call this only after validating the current build. The user can download the current schematic from the web interface.",
+        json!({
+            "type": "object",
+            "properties": {
+                "message": {
+                    "type": "string",
+                    "maxLength": MAX_FEEDBACK_BYTES,
+                    "description": "A brief completion message for the user"
+                }
+            }
+        }),
+        move |_context, args| {
+            let io = io.clone();
+            Box::pin(async move {
+                io.on_tool_call("yield", &args);
+                let message = args
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("I have finished making changes for now.");
+                if message.len() > MAX_FEEDBACK_BYTES {
+                    let error = format!("message must be at most {MAX_FEEDBACK_BYTES} bytes");
+                    io.on_tool_result("yield", &json!({"error": error}));
+                    return Err(ToolExecutionError::invalid_args(error));
+                }
+                if !io.begin_yield(message) {
+                    let error = "yield is unavailable for this interaction";
+                    io.on_tool_result("yield", &json!({"error": error}));
+                    return Err(ToolExecutionError::invalid_args(error));
+                }
+                io.on_tool_result("yield", &json!({"yielded": true, "message": message}));
+                std::future::pending::<()>().await;
+                unreachable!()
             })
         },
     )
@@ -397,7 +457,12 @@ fn make_render_tool(world: &SharedWorld, io: &Arc<dyn HarnessIo>) -> DynamicTool
                 let yaw = camera.yaw_degrees;
                 let pitch = camera.pitch_degrees;
                 let pack = io.resource_pack();
+                let render_guard = match io.render_lock() {
+                    Some(lock) => Some(lock.lock_owned().await),
+                    None => None,
+                };
                 let png = match tokio::task::spawn_blocking(move || {
+                    let _render_guard = render_guard;
                     blocksmith_render::render_to_png_with_pack(
                         &scene,
                         &camera,
@@ -448,6 +513,72 @@ fn make_render_tool(world: &SharedWorld, io: &Arc<dyn HarnessIo>) -> DynamicTool
 mod tests {
     use super::*;
 
+    struct RecordingObserver {
+        world: SharedWorld,
+        events: Mutex<Vec<String>>,
+    }
+
+    impl WorldObserver for RecordingObserver {
+        fn on_success(&self, tool: &str, _world: &World) {
+            assert!(self.world.try_lock().is_err());
+            self.events.lock().unwrap().push(format!("success:{tool}"));
+        }
+
+        fn on_activity(&self, tool: &str) {
+            assert!(self.world.try_lock().is_ok());
+            self.events.lock().unwrap().push(format!("activity:{tool}"));
+        }
+    }
+
+    fn test_tool(name: &str) -> WorldTool {
+        blocksmith_world_manager::tools::world_tools()
+            .into_iter()
+            .find(|tool| tool.name() == name)
+            .unwrap()
+    }
+
+    #[test]
+    fn observer_sees_only_successful_operations_in_lock_order() {
+        let world = shared_world(World::new());
+        let observer = RecordingObserver {
+            world: world.clone(),
+            events: Mutex::new(Vec::new()),
+        };
+        let place = test_tool("place");
+        assert!(execute_harness_tool(
+            &place,
+            &world,
+            &json!({"block": "stone", "pos": [0, 0, 0]}),
+            None,
+            Some(&observer)
+        )
+        .is_ok());
+        assert!(execute_harness_tool(
+            &place,
+            &world,
+            &json!({"block": "not_a_block", "pos": [0, 0, 0]}),
+            None,
+            Some(&observer)
+        )
+        .is_err());
+        assert_eq!(
+            *observer.events.lock().unwrap(),
+            ["success:place", "activity:place"]
+        );
+    }
+
+    #[test]
+    fn model_toolset_exposes_yield_but_never_schematic_export() {
+        let world = shared_world(World::new());
+        let io: Arc<dyn HarnessIo> = Arc::new(crate::io::NullIo::default());
+        let tools = all_tools(&world, &io);
+        let names = tools.iter().map(DynamicTool::name).collect::<Vec<_>>();
+        assert!(names.iter().any(|name| name.as_ref() == "yield"));
+        assert!(!names.iter().any(|name| name.as_ref() == "export_litematic"));
+        assert!(tool_names().contains(&"yield"));
+        assert!(!tool_names().contains(&"export_litematic"));
+    }
+
     #[test]
     fn harness_path_schemas_stay_outside_shared_tool_schemas() {
         let shared_tools = blocksmith_world_manager::tools::world_tools();
@@ -461,13 +592,5 @@ mod tests {
         assert!(shared_paste.schema()["properties"]
             .get("schematic_base64")
             .is_some());
-
-        let shared_export = shared_tools
-            .iter()
-            .find(|tool| tool.name() == "export_litematic")
-            .unwrap();
-        let export = harness_schema(shared_export);
-        assert!(export["properties"].get("path").is_some());
-        assert!(shared_export.schema()["properties"].get("path").is_none());
     }
 }

@@ -3,17 +3,19 @@
 //! ```text
 //! blocksmith-harness [--env-file FILE] [--prompt FILE] [--output PATH]
 //!                         [--schematics DIR] [--max-turns N] [--max-rounds N]
-//!                         [--resource-pack ZIP] [--web]
+//!                         [--resource-pack ZIP] [--web] [--mcp]
+//!                         [--mcp-address IP:PORT]
 //!                         [PROMPT TEXT...]
 //! ```
 //!
 //! Without `--prompt`/positional text the initial build prompt is read
 //! from stdin. With `--prompt FILE` the prompt is read from that file and
-//! the session runs headlessly (auto-continuing until export). Model
+//! the session runs headlessly (automatically saving at the first yield). Model
 //! configuration comes from the environment (see `.env`):
 //! `OPENAI_BASE_URL`, `OPENAI_API_KEY`, and `MODEL`.
 
 use blocksmith_harness::io::{CliIo, HarnessIo};
+use blocksmith_harness::litematic_io::{write_litematic_bytes, SnapshotLayout};
 use blocksmith_harness::openrouter::OpenRouterCatalog;
 use blocksmith_harness::session::{
     build_agent_with_settings_and_image_input, fresh_world, run_session, SessionConfig,
@@ -21,7 +23,7 @@ use blocksmith_harness::session::{
 };
 use rig::providers::openai::OpenAIConfig;
 use std::ffi::OsString;
-#[cfg(feature = "render")]
+use std::net::SocketAddr;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -38,6 +40,8 @@ struct Cli {
     max_rounds: usize,
     resource_pack: Option<PathBuf>,
     web: bool,
+    mcp: bool,
+    mcp_address: Option<SocketAddr>,
 }
 
 const USAGE: &str = "\
@@ -46,12 +50,14 @@ Usage: blocksmith-harness [OPTIONS] [PROMPT...]
 Options:
   --env-file <FILE>   Load environment variables from FILE instead of .env
   --prompt <FILE>     Read the initial build prompt from FILE (headless mode)
-  --output <PATH>     Schematic path for export_litematic (default: build.litematic)
+  --output <PATH>     Where the CLI saves the schematic after yield (default: build.litematic)
   --schematics <DIR>  Directory paste resolves .litematic names in (default: schematics)
   --resource-pack <ZIP> Default Java resource pack for rendering and the web UI
   --max-turns <N>     Model/tool turns per prompt round (default: 100)
   --max-rounds <N>    Prompt rounds before giving up (default: 20 interactive, 6 headless)
   --web               Start the localhost browser UI (build with --features web)
+  --mcp               Start the Streamable HTTP MCP server (build with --features mcp)
+  --mcp-address <IP:PORT> MCP listen address (default: 127.0.0.1:8081; MCP only)
   -h, --help          Show this help
 
 Environment: OPENAI_BASE_URL, OPENAI_API_KEY, MODEL, DEFAULT_RESOURCE_PACK
@@ -69,6 +75,8 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
         max_rounds: 0, // resolved below
         resource_pack: None,
         web: false,
+        mcp: false,
+        mcp_address: None,
     };
     let mut words: Vec<String> = Vec::new();
     let mut i = 0;
@@ -90,6 +98,13 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                 cli.resource_pack = Some(PathBuf::from(take_value("--resource-pack", &mut i)?))
             }
             "--web" => cli.web = true,
+            "--mcp" => cli.mcp = true,
+            "--mcp-address" => {
+                let value = take_value("--mcp-address", &mut i)?;
+                cli.mcp_address = Some(value.parse().map_err(|_| {
+                    "--mcp-address must be a socket address such as 127.0.0.1:8081"
+                })?);
+            }
             "--max-turns" => {
                 let v = take_value("--max-turns", &mut i)?;
                 cli.max_turns = v.parse().map_err(|_| "--max-turns must be a number")?;
@@ -110,6 +125,9 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
     }
     if cli.prompt_file.is_some() && cli.prompt_text.is_some() {
         return Err("pass either --prompt FILE or prompt text, not both".to_string());
+    }
+    if cli.mcp_address.is_some() && !cli.mcp {
+        return Err("--mcp-address requires --mcp".to_string());
     }
     if cli.max_rounds == 0 {
         cli.max_rounds = if cli.prompt_file.is_some() { 6 } else { 20 };
@@ -186,15 +204,28 @@ async fn run() -> Result<(), String> {
     }
 
     let resource_pack_path = resolve_resource_pack_path(
-        cli.resource_pack,
+        cli.resource_pack.clone(),
         std::env::var_os("DEFAULT_RESOURCE_PACK"),
         std::env::var_os("WEB_RESOURCE_PACK"),
     );
 
+    if cli.web && cli.mcp {
+        #[cfg(all(feature = "web", feature = "mcp"))]
+        {
+            return run_web_and_mcp(&cli, resource_pack_path).await;
+        }
+        #[cfg(not(all(feature = "web", feature = "mcp")))]
+        {
+            return Err(
+                "running --web and --mcp together requires building with --features web,mcp".into(),
+            );
+        }
+    }
+
     if cli.web {
         #[cfg(feature = "web")]
         {
-            return blocksmith_harness::web::serve_with_resource_pack(
+            return blocksmith_server::web::serve_with_resource_pack(
                 cli.output,
                 cli.schematics,
                 cli.max_turns,
@@ -209,15 +240,22 @@ async fn run() -> Result<(), String> {
         }
     }
 
-    let cli_io = CliIo::new();
-    #[cfg(feature = "render")]
-    let cli_io = {
-        let mut io = cli_io;
-        if let Some(path) = resource_pack_path.as_deref() {
-            io.set_resource_pack(load_resource_pack(path)?);
+    if cli.mcp {
+        #[cfg(feature = "mcp")]
+        {
+            return run_mcp_server(&cli, resource_pack_path).await;
         }
-        io
-    };
+        #[cfg(not(feature = "mcp"))]
+        {
+            return Err("MCP mode requires building with --features mcp".to_string());
+        }
+    }
+
+    let mut cli_io = CliIo::new();
+    #[cfg(feature = "render")]
+    if let Some(path) = resource_pack_path.as_deref() {
+        cli_io.set_resource_pack(load_resource_pack(path)?);
+    }
     #[cfg(not(feature = "render"))]
     if let Some(path) = resource_pack_path.as_deref() {
         return Err(format!(
@@ -225,7 +263,6 @@ async fn run() -> Result<(), String> {
             path.display()
         ));
     }
-    let io: Arc<dyn HarnessIo> = Arc::new(cli_io);
     let world = fresh_world(&cli.schematics);
 
     // Initial prompt: file, positional text, or stdin.
@@ -242,7 +279,7 @@ async fn run() -> Result<(), String> {
     } else {
         let mut text;
         loop {
-            let line = io
+            let line = cli_io
                 .read_line("Describe the Minecraft build: ")
                 .ok_or("no prompt provided (stdin closed)")?;
             text = line.trim().to_string();
@@ -253,6 +290,9 @@ async fn run() -> Result<(), String> {
         }
         (text, true)
     };
+
+    cli_io.set_resume_after_yield(interactive);
+    let io: Arc<dyn HarnessIo> = Arc::new(cli_io);
 
     let model_name = std::env::var("MODEL")
         .ok()
@@ -300,11 +340,142 @@ async fn run() -> Result<(), String> {
     };
     match run_session(&agent, &world, io.as_ref(), &config).await {
         Ok(path) => {
+            save_snapshot(&world, &path)?;
             println!("Wrote {}", path.display());
             Ok(())
         }
         Err(e) => Err(e.0),
     }
+}
+
+fn save_snapshot(
+    world: &blocksmith_harness::tools::SharedWorld,
+    path: &Path,
+) -> Result<(), String> {
+    let blocks = world
+        .lock()
+        .map_err(|error| format!("cannot lock the build world: {error}"))?
+        .composite();
+    let (layout, _) = SnapshotLayout::from_blocks(blocks)
+        .ok_or_else(|| "cannot save an empty world".to_string())?;
+    let bytes = write_litematic_bytes("build", &layout)?;
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("cannot create directory {}: {error}", parent.display()))?;
+    }
+    std::fs::write(path, bytes).map_err(|error| format!("cannot write {}: {error}", path.display()))
+}
+
+#[cfg(feature = "mcp")]
+async fn run_mcp_server(cli: &Cli, resource_pack_path: Option<PathBuf>) -> Result<(), String> {
+    let coordinator = blocksmith_server::coordinator::ServerCoordinator::from_env()?;
+    let output_root = coordinator.output_root().to_path_buf();
+    #[cfg(any(feature = "render", feature = "web"))]
+    if let Some(path) = resource_pack_path.as_deref() {
+        coordinator.set_default_resource_pack_from_path(path)?;
+    }
+    #[cfg(not(any(feature = "render", feature = "web")))]
+    if let Some(path) = resource_pack_path {
+        return Err(format!(
+            "resource pack {} is configured but MCP rendering requires --features render",
+            path.display()
+        ));
+    }
+
+    let mut config = blocksmith_server::mcp::McpServerConfig::from_env()?;
+    if let Some(address) = cli.mcp_address {
+        config.listen_addr = address;
+    }
+    let result = blocksmith_server::mcp::serve_with_shutdown(coordinator, config, async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await;
+    let _ = tokio::fs::remove_dir_all(output_root).await;
+    result
+}
+
+#[cfg(all(feature = "web", feature = "mcp"))]
+async fn run_web_and_mcp(cli: &Cli, resource_pack_path: Option<PathBuf>) -> Result<(), String> {
+    use tokio::sync::watch;
+
+    let coordinator = blocksmith_server::coordinator::ServerCoordinator::from_env()?;
+    let output_root = coordinator.output_root().to_path_buf();
+    if let Some(path) = resource_pack_path.as_deref() {
+        coordinator.set_default_resource_pack_from_path(path)?;
+    }
+    let mut mcp_config = blocksmith_server::mcp::McpServerConfig::from_env()?;
+    if let Some(address) = cli.mcp_address {
+        mcp_config.listen_addr = address;
+    }
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let web = tokio::spawn(blocksmith_server::web::serve_with_coordinator_and_shutdown(
+        coordinator.clone(),
+        cli.output.clone(),
+        cli.schematics.clone(),
+        cli.max_turns,
+        cli.max_rounds,
+        None,
+        wait_for_shutdown(shutdown_rx),
+    ));
+    let mcp = tokio::spawn(blocksmith_server::mcp::serve_with_shutdown(
+        coordinator,
+        mcp_config,
+        wait_for_shutdown(shutdown_tx.subscribe()),
+    ));
+    tokio::pin!(web);
+    tokio::pin!(mcp);
+
+    let result = tokio::select! {
+        web_result = &mut web => {
+            let _ = shutdown_tx.send(true);
+            let web_result = task_result("web", web_result);
+            let mcp_result = task_result("MCP", mcp.await);
+            combine_server_results(web_result, mcp_result)
+        }
+        mcp_result = &mut mcp => {
+            let _ = shutdown_tx.send(true);
+            let mcp_result = task_result("MCP", mcp_result);
+            let web_result = task_result("web", web.await);
+            combine_server_results(web_result, mcp_result)
+        }
+        signal = tokio::signal::ctrl_c() => {
+            let _ = shutdown_tx.send(true);
+            let web_result = task_result("web", web.await);
+            let mcp_result = task_result("MCP", mcp.await);
+            match signal {
+                Ok(()) => combine_server_results(web_result, mcp_result),
+                Err(error) => Err(format!("failed to listen for Ctrl+C: {error}")),
+            }
+        }
+    };
+    let _ = tokio::fs::remove_dir_all(output_root).await;
+    result
+}
+
+#[cfg(all(feature = "web", feature = "mcp"))]
+async fn wait_for_shutdown(mut receiver: tokio::sync::watch::Receiver<bool>) {
+    while !*receiver.borrow() {
+        if receiver.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
+#[cfg(all(feature = "web", feature = "mcp"))]
+fn task_result(
+    name: &str,
+    result: Result<Result<(), String>, tokio::task::JoinError>,
+) -> Result<(), String> {
+    result.map_err(|error| format!("{name} listener task failed: {error}"))?
+}
+
+#[cfg(all(feature = "web", feature = "mcp"))]
+fn combine_server_results(web: Result<(), String>, mcp: Result<(), String>) -> Result<(), String> {
+    web.and(mcp)
 }
 
 fn default_temperature(supports_temperature: Option<bool>) -> Option<f64> {
@@ -314,6 +485,26 @@ fn default_temperature(supports_temperature: Option<bool>) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_SNAPSHOT: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn application_snapshot_writer_saves_the_current_world() {
+        let world = blocksmith_harness::tools::shared_world(blocksmith_harness::World::new());
+        world.lock().unwrap().place("stone", [1, 2, 3]).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "blocksmith-cli-snapshot-{}-{}.litematic",
+            std::process::id(),
+            NEXT_SNAPSHOT.fetch_add(1, Ordering::Relaxed)
+        ));
+
+        save_snapshot(&world, &path).unwrap();
+
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.starts_with(&[0x1f, 0x8b]));
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn default_temperature_respects_explicit_openrouter_support() {
@@ -339,6 +530,23 @@ mod tests {
         let cli = parse_args(&args(&["--max-turns", "37", "--web"])).unwrap();
         assert_eq!(cli.max_turns, 37);
         assert!(cli.web);
+    }
+
+    #[test]
+    fn mcp_flag_and_independent_listen_address_are_parsed() {
+        let cli = parse_args(&args(&["--mcp", "--mcp-address", "0.0.0.0:9090", "--web"])).unwrap();
+        assert!(cli.mcp);
+        assert!(cli.web);
+        assert_eq!(cli.mcp_address, Some("0.0.0.0:9090".parse().unwrap()));
+    }
+
+    #[test]
+    fn mcp_address_requires_mcp_flag_and_valid_socket_address() {
+        assert_eq!(
+            parse_args(&args(&["--mcp-address", "127.0.0.1:8081"])).unwrap_err(),
+            "--mcp-address requires --mcp"
+        );
+        assert!(parse_args(&args(&["--mcp", "--mcp-address", "not-an-address"])).is_err());
     }
 
     #[test]

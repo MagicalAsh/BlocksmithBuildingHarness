@@ -1,9 +1,11 @@
 [workspace]
 members = [
     "crates/blocksmith-harness",
+    "crates/blocksmith-cli",
+    "crates/blocksmith-server",
     "crates/blocksmith-world-manager",
     "crates/blocksmith-render",
     "crates/blocksmith-render-web",
 ]
-default-members = ["crates/blocksmith-harness"]
+default-members = ["crates/blocksmith-cli"]
 resolver = "2"

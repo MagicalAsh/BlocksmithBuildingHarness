@@ -21,6 +21,24 @@
         <p>Describe a world. Your agent will shape it, one block at a time.</p>
       </section>
 
+      <section class="collaboration" aria-label="Session and agent controls">
+        <label for="session-id">SESSION ID</label>
+        <div class="session-controls">
+          <div class="session-id-field">
+            <input id="session-id" autocomplete="off" placeholder="Enter a session ID">
+            <button id="copy-session-id" type="button" aria-label="Copy session ID" title="Copy session ID" disabled>⧉</button>
+          </div>
+          <button id="join-session" type="button">Join</button>
+        </div>
+        <p id="session-status" role="status">Create or join a session to begin. Visited sessions are remembered in this browser.</p>
+        <label for="agent-select">SESSION / AGENT</label>
+        <select id="agent-select">
+          <option value="">+ New agent in this session</option>
+          <option value="__new_session__">+ New session</option>
+        </select>
+        <p class="shared-warning">Use a session group to return to its agents or open that build; switching does not stop agents in other sessions. New agents share their session’s world, active layer, and undo history, so layer changes or undo can affect its other agents. Choose “+ New session” for an isolated build. Upload a schematic only when starting a new, empty session.</p>
+      </section>
+
       <section class="activity" aria-label="Agent conversation">
         <div class="activity-heading">
           <span class="section-label">BUILD LOG</span>
@@ -33,6 +51,7 @@
 
       <form id="prompt-form" class="prompt-form">
         <p id="feedback-question" class="feedback-question" hidden role="status"></p>
+        <div id="directions" class="directions" hidden aria-live="polite"></div>
         <div class="prompt-tabs" role="tablist" aria-label="Build input">
           <button id="prompt-tab" class="prompt-tab" type="button" role="tab" aria-selected="true" aria-controls="prompt-panel" tabindex="0">Prompt</button>
           <button id="model-settings-tab" class="prompt-tab" type="button" role="tab" aria-selected="false" aria-controls="model-settings-panel" tabindex="-1">Model settings</button>
@@ -87,14 +106,14 @@
               <button id="upload-schematic" class="upload-button" type="button" aria-controls="schematic-file" aria-label="Upload a .litematic schematic, up to 16 MiB" title="The file stays in memory and is not saved by the harness.">Upload schematic</button>
               <button id="stop" class="stop-button" type="button" hidden>Stop agent</button>
             </div>
-            <button id="send" class="send-button" type="submit"><span>Start building</span><b aria-hidden="true">↗</b></button>
+            <button id="send" class="send-button" type="submit"><span>Start agent in this session</span><b aria-hidden="true">↗</b></button>
           </div>
         </div>
         <p id="form-error" class="form-error" role="alert"></p>
       </form>
 
       <footer class="panel-footer">
-        <a id="download" class="download-button disabled" href="/api/download" aria-disabled="true">
+        <a id="download" class="download-button disabled" href="#" aria-disabled="true">
           <span class="download-icon" aria-hidden="true">↓</span><span>Download current schematic</span>
         </a>
       </footer>

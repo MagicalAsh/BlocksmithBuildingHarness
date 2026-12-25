@@ -1,22 +1,34 @@
 //! Loopback-only browser front end for the build harness.
 
-use crate::io::{HarnessIo, IoFuture, SessionCancellation, UsageTotals};
-use crate::litematic_io::{write_litematic_bytes, SnapshotLayout};
-use crate::openrouter::OpenRouterCatalog;
-#[cfg(test)]
-use crate::session::build_agent_with_settings;
-use crate::session::{
-    build_agent_with_settings_and_image_input, fresh_world, run_session, SessionConfig,
-    SessionError, ThinkingEffort,
+use crate::coordinator::{
+    BuildSession, CoordinatorError, DefaultResourcePack, InitializationReservation,
+    RenderResources, ServerCoordinator,
 };
-use crate::tools::SharedWorld;
-use crate::world::{AffectedPosition, AffectedPositions, World};
+#[cfg(test)]
+use crate::registry::SessionRegistryConfig;
+use crate::registry::{SessionError as RegistryError, SessionHandle};
+use crate::runtime::{AgentStatus, RunningAgent};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use blocksmith_harness::io::{HarnessIo, IoFuture, SessionCancellation};
+use blocksmith_harness::litematic_io::{write_litematic_bytes, SnapshotLayout};
+use blocksmith_harness::openrouter::OpenRouterCatalog;
+#[cfg(test)]
+use blocksmith_harness::session::build_agent_with_settings;
+use blocksmith_harness::session::{
+    build_agent_for_session, fresh_world, run_session_with_completion, SessionConfig,
+    ThinkingEffort,
+};
+#[cfg(test)]
+use blocksmith_harness::session::{
+    build_agent_with_settings_and_image_input, run_session, SessionError,
+};
+use blocksmith_harness::tools::SharedWorld;
+use blocksmith_harness::world::{AffectedPosition, AffectedPositions, World};
 use blocksmith_render::{
     block_rgb, render_to_png_with_pack, CameraSpec, RenderScene, ResourcePack,
 };
@@ -25,14 +37,17 @@ use rig::providers::openai::{OpenAI, OpenAIConfig};
 use rig::providers::registry::ProviderId;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::{oneshot, Mutex as AsyncMutex, Notify, RwLock};
+#[cfg(test)]
+use tokio::sync::RwLock;
+use tokio::sync::{oneshot, Mutex as AsyncMutex, Notify};
 
 const MAX_PROMPT_BYTES: usize = 4_000;
 const MAX_QUEUED_DIRECTIONS: usize = 16;
@@ -53,15 +68,82 @@ const MAX_MODEL_ENTRIES_TO_SCAN: usize = 10_000;
 const MAX_MODEL_CHOICES: usize = 500;
 const MODEL_LIST_TIMEOUT: Duration = Duration::from_secs(8);
 
+#[derive(Clone, Debug, Default, Serialize)]
+struct UsageTotals {
+    requests: u64,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    total_tokens: Option<u64>,
+    has_token_usage: bool,
+    tokens_complete: bool,
+    estimated_cost_usd: Option<f64>,
+    cost_complete: bool,
+    priced_requests: u64,
+    unpriced_requests: u64,
+    incomplete_cost_requests: u64,
+    unreported_usage_requests: u64,
+    #[serde(skip)]
+    usage: rig::completion::Usage,
+}
+
+impl UsageTotals {
+    fn record(&mut self, usage: rig::completion::Usage) {
+        let first = self.requests == 0;
+        let complete = usage.input_tokens.is_some()
+            && usage.output_tokens.is_some()
+            && usage.total_tokens.is_some();
+        self.has_token_usage |= usage.input_tokens.is_some()
+            || usage.output_tokens.is_some()
+            || usage.total_tokens.is_some();
+        self.tokens_complete = if first {
+            complete
+        } else {
+            self.tokens_complete && complete
+        };
+        self.usage += usage;
+        self.input_tokens = self.usage.input_tokens;
+        self.output_tokens = self.usage.output_tokens;
+        self.total_tokens = self.usage.total_tokens;
+        let complete = usage
+            .cost
+            .is_some_and(|cost| cost.is_complete() && cost.total.is_finite());
+        self.cost_complete = if first {
+            complete
+        } else {
+            self.cost_complete && complete
+        };
+        match usage.cost {
+            Some(cost) if cost.total.is_finite() => {
+                self.priced_requests = self.priced_requests.saturating_add(1);
+                self.estimated_cost_usd =
+                    Some(self.estimated_cost_usd.unwrap_or_default() + cost.total);
+                if !cost.is_complete() {
+                    self.incomplete_cost_requests = self.incomplete_cost_requests.saturating_add(1);
+                }
+            }
+            _ => self.unpriced_requests = self.unpriced_requests.saturating_add(1),
+        }
+        if !usage.is_reported() {
+            self.unreported_usage_requests = self.unreported_usage_requests.saturating_add(1);
+        }
+        self.requests = self.requests.saturating_add(1);
+    }
+}
+
 #[derive(Clone)]
 struct WebState(Arc<WebInner>);
 
 struct WebInner {
+    coordinator: ServerCoordinator,
+    sessions: Mutex<HashMap<String, Arc<WebSession>>>,
+    #[cfg(test)]
     world: RwLock<SharedWorld>,
     io: Arc<WebIo>,
+    #[cfg(test)]
     control: AsyncMutex<RunControl>,
-    render_lock: AsyncMutex<()>,
+    #[cfg(test)]
     output_path: PathBuf,
+    #[cfg(test)]
     output_string: String,
     schematics_dir: String,
     model_name: String,
@@ -70,12 +152,12 @@ struct WebInner {
     max_rounds: usize,
 }
 
-struct DefaultResourcePack {
-    name: String,
-    bytes: Arc<[u8]>,
-    pack: Arc<ResourcePack>,
+struct WebSession {
+    build: Arc<BuildSession>,
+    agents: Mutex<HashMap<String, Arc<WebIo>>>,
 }
 
+#[cfg(test)]
 #[derive(Default)]
 struct RunControl {
     active: bool,
@@ -133,19 +215,27 @@ impl Default for UiData {
 }
 
 struct WebIo {
+    lifecycle: Mutex<()>,
     data: Mutex<UiData>,
     directions: Mutex<VecDeque<String>>,
     feedback: Mutex<Option<PendingFeedback>>,
+    yield_input: Mutex<Option<PendingYield>>,
+    yield_signal: Notify,
     next_feedback_id: AtomicU64,
     cancellation: SessionCancellation,
-    export_signal: Mutex<Option<Arc<Notify>>>,
-    resource_pack: Mutex<Option<DefaultResourcePack>>,
-    pack_revision: AtomicU64,
+    resource_pack: Arc<Mutex<Option<DefaultResourcePack>>>,
+    pack_revision: Arc<AtomicU64>,
+    render_lock: Arc<AsyncMutex<()>>,
 }
 
 struct PendingFeedback {
     id: u64,
     sender: oneshot::Sender<String>,
+}
+
+struct PendingYield {
+    sender: Option<oneshot::Sender<String>>,
+    receiver: Option<oneshot::Receiver<String>>,
 }
 
 struct FeedbackRegistration<'a> {
@@ -176,27 +266,41 @@ impl Drop for FeedbackRegistration<'_> {
 
 enum PromptDisposition {
     Feedback,
+    Yielded,
     Queued,
     Full,
 }
 
 impl WebIo {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_resources(Arc::new(RenderResources::new()))
+    }
+
+    fn with_resources(resources: Arc<RenderResources>) -> Self {
         Self {
+            lifecycle: Mutex::new(()),
             data: Mutex::new(UiData::default()),
             directions: Mutex::new(VecDeque::new()),
             feedback: Mutex::new(None),
+            yield_input: Mutex::new(None),
+            yield_signal: Notify::new(),
             next_feedback_id: AtomicU64::new(1),
             cancellation: SessionCancellation::default(),
-            export_signal: Mutex::new(None),
-            resource_pack: Mutex::new(None),
-            pack_revision: AtomicU64::new(0),
+            resource_pack: resources.resource_pack.clone(),
+            pack_revision: resources.pack_revision.clone(),
+            render_lock: resources.render_lock.clone(),
         }
     }
 
+    #[cfg(test)]
     fn reset(&self) {
         let mut feedback = self.feedback.lock().unwrap_or_else(PoisonError::into_inner);
         feedback.take();
+        self.yield_input
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         let mut data = self.data.lock().unwrap_or_else(PoisonError::into_inner);
         let revision = data.revision.saturating_add(1);
         let next_event_id = data.next_event_id;
@@ -212,23 +316,17 @@ impl WebIo {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
-        *self
-            .export_signal
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = None;
-    }
-
-    fn begin_run(&self) -> Arc<Notify> {
-        let signal = Arc::new(Notify::new());
-        *self
-            .export_signal
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(signal.clone());
-        signal
     }
 
     fn record(&self, kind: &str, message: impl AsRef<str>, changes_world: bool) {
         self.record_with_positions(kind, message, changes_world, None);
+    }
+
+    fn clear_pending_yield(&self) {
+        self.yield_input
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
     }
 
     fn record_with_positions(
@@ -366,6 +464,28 @@ impl WebIo {
                 .unwrap_or_else(PoisonError::into_inner)
                 .feedback_question = None;
         }
+        drop(feedback);
+
+        let mut yield_input = self
+            .yield_input
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(pending) = yield_input.as_mut() {
+            if pending
+                .sender
+                .take()
+                .is_some_and(|sender| sender.send(prompt.clone()).is_ok())
+            {
+                let mut data = self.data.lock().unwrap_or_else(PoisonError::into_inner);
+                data.phase = "running".to_string();
+                drop(data);
+                drop(yield_input);
+                self.record("user", prompt, false);
+                return PromptDisposition::Yielded;
+            }
+            yield_input.take();
+        }
+        drop(yield_input);
 
         let mut directions = self
             .directions
@@ -376,7 +496,6 @@ impl WebIo {
         }
         directions.push_back(prompt.clone());
         drop(directions);
-        drop(feedback);
         self.record("user", prompt, false);
         PromptDisposition::Queued
     }
@@ -401,18 +520,52 @@ impl WebIo {
             receiver.await.ok()
         })
     }
-}
 
-fn is_successful_export(tool: &str, result: &serde_json::Value) -> bool {
-    tool == "export_litematic"
-        && result
-            .get("path")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|path| !path.is_empty())
-        && result.get("error").is_none()
+    fn begin_yield(&self, message: &str) -> bool {
+        let (sender, receiver) = oneshot::channel();
+        let mut pending = self
+            .yield_input
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if pending.is_some() {
+            return false;
+        }
+        *pending = Some(PendingYield {
+            sender: Some(sender),
+            receiver: Some(receiver),
+        });
+        drop(pending);
+        self.set_phase("yielded", None);
+        self.record("status", format!("Agent yielded: {message}"), false);
+        self.yield_signal.notify_one();
+        true
+    }
+
+    fn wait_for_yield_response(&self) -> IoFuture<'_, Option<String>> {
+        let receiver = self
+            .yield_input
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+            .and_then(|pending| pending.receiver.take());
+        Box::pin(async move {
+            let response = match receiver {
+                Some(receiver) => receiver.await.ok(),
+                None => None,
+            };
+            self.yield_input
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            response
+        })
+    }
 }
 
 impl HarnessIo for WebIo {
+    fn render_lock(&self) -> Option<Arc<AsyncMutex<()>>> {
+        Some(self.render_lock.clone())
+    }
     fn resource_pack(&self) -> Option<Arc<ResourcePack>> {
         self.resource_pack
             .lock()
@@ -439,16 +592,6 @@ impl HarnessIo for WebIo {
         affected: Option<AffectedPositions>,
     ) {
         self.record_with_positions("result", format!("{tool}: {result}"), true, affected);
-        if is_successful_export(tool, result) {
-            if let Some(signal) = self
-                .export_signal
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone()
-            {
-                signal.notify_one();
-            }
-        }
     }
 
     fn on_assistant_text(&self, text: &str) {
@@ -486,6 +629,18 @@ impl HarnessIo for WebIo {
 
     fn request_feedback(&self, question: &str) -> IoFuture<'_, Option<String>> {
         WebIo::request_feedback(self, question)
+    }
+
+    fn begin_yield(&self, message: &str) -> bool {
+        WebIo::begin_yield(self, message)
+    }
+
+    fn yield_requested(&self) -> IoFuture<'_, ()> {
+        Box::pin(self.yield_signal.notified())
+    }
+
+    fn wait_for_yield_response(&self) -> IoFuture<'_, Option<String>> {
+        WebIo::wait_for_yield_response(self)
     }
 
     fn cancel_session(&self) {
@@ -578,6 +733,7 @@ struct RenderQuery {
     height: u32,
 }
 
+#[cfg(test)]
 #[derive(Serialize)]
 struct StateResponse {
     phase: String,
@@ -646,6 +802,55 @@ pub async fn serve_with_resource_pack(
     max_rounds: usize,
     resource_pack_path: Option<PathBuf>,
 ) -> Result<(), String> {
+    let coordinator = ServerCoordinator::from_env()?;
+    let output_root = coordinator.output_root().to_path_buf();
+    let result = serve_with_coordinator(
+        coordinator,
+        output_path,
+        schematics_dir,
+        max_turns,
+        max_rounds,
+        resource_pack_path,
+    )
+    .await;
+    let _ = tokio::fs::remove_dir_all(&output_root).await;
+    result
+}
+
+/// Start the browser interface using a coordinator that can also be shared
+/// with another server transport in this process.
+pub async fn serve_with_coordinator(
+    coordinator: ServerCoordinator,
+    _output_path: String,
+    schematics_dir: String,
+    max_turns: usize,
+    max_rounds: usize,
+    resource_pack_path: Option<PathBuf>,
+) -> Result<(), String> {
+    serve_with_coordinator_and_shutdown(
+        coordinator,
+        _output_path,
+        schematics_dir,
+        max_turns,
+        max_rounds,
+        resource_pack_path,
+        std::future::pending(),
+    )
+    .await
+}
+
+pub async fn serve_with_coordinator_and_shutdown<F>(
+    coordinator: ServerCoordinator,
+    _output_path: String,
+    schematics_dir: String,
+    max_turns: usize,
+    max_rounds: usize,
+    resource_pack_path: Option<PathBuf>,
+    shutdown: F,
+) -> Result<(), String>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     let model_name = std::env::var("MODEL")
         .ok()
         .filter(|model| !model.trim().is_empty())
@@ -669,17 +874,26 @@ pub async fn serve_with_resource_pack(
         .as_deref()
         .map(read_default_resource_pack)
         .transpose()?;
-    let io = Arc::new(WebIo::new());
-    *io.resource_pack
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner) = default_resource_pack;
+    let resources = coordinator.render_resources();
+    if let Some(default_resource_pack) = default_resource_pack {
+        *resources
+            .resource_pack
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(default_resource_pack);
+    }
+    let io = Arc::new(WebIo::with_resources(resources));
     let state = WebState(Arc::new(WebInner {
+        coordinator,
+        sessions: Mutex::new(HashMap::new()),
+        #[cfg(test)]
         world: RwLock::new(fresh_world(&schematics_dir)),
         io,
+        #[cfg(test)]
         control: AsyncMutex::new(RunControl::default()),
-        render_lock: AsyncMutex::new(()),
-        output_path: PathBuf::from(&output_path),
-        output_string: output_path,
+        #[cfg(test)]
+        output_path: PathBuf::from(&_output_path),
+        #[cfg(test)]
+        output_string: _output_path,
         schematics_dir,
         model_name,
         openrouter_catalog,
@@ -687,15 +901,62 @@ pub async fn serve_with_resource_pack(
         max_rounds,
     }));
 
-    let app = Router::new()
+    let app = router(state.clone());
+    let listener = TcpListener::bind(address)
+        .await
+        .map_err(|error| format!("cannot bind web UI to {address}: {error}"))?;
+    let cleanup_state = state.clone();
+    let cleanup_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(30));
+        loop {
+            interval.tick().await;
+            cleanup_sessions(&cleanup_state).await;
+        }
+    });
+
+    println!("Minecraft Build Harness UI: http://{address}/");
+    let result = axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
+        .await
+        .map_err(|error| format!("web server failed: {error}"));
+    cleanup_task.abort();
+    result
+}
+
+fn router(state: WebState) -> Router {
+    Router::new()
         .route("/", get(index))
         .route("/app.css", get(stylesheet))
         .route("/app.js", get(script))
-        .route("/api/state", get(state_handler))
         .route("/api/models", get(models_handler))
         .route("/api/model-capabilities", get(model_capabilities_handler))
-        .route("/api/events/{id}/affected", get(affected_handler))
-        .route("/api/scene", get(scene_handler))
+        .route("/api/sessions", post(create_session))
+        .route("/api/sessions/{session}/join", post(join_session))
+        .route("/api/sessions/{session}/state", get(session_state))
+        .route("/api/sessions/{session}/scene", get(session_scene))
+        .route("/api/sessions/{session}/render.png", get(session_render))
+        .route("/api/sessions/{session}/download", get(session_download))
+        .route("/api/sessions/{session}/agents", post(create_agent))
+        .route(
+            "/api/sessions/{session}/agents/{agent}/prompt",
+            post(agent_prompt),
+        )
+        .route(
+            "/api/sessions/{session}/agents/{agent}/stop",
+            post(agent_stop),
+        )
+        .route(
+            "/api/sessions/{session}/agents/{agent}/events",
+            get(agent_events),
+        )
+        .route(
+            "/api/sessions/{session}/agents/{agent}/events/{event}/affected",
+            get(agent_affected),
+        )
+        .route(
+            "/api/sessions/{session}/completion",
+            post(session_completion).layer(DefaultBodyLimit::max(MAX_COMPLETION_BODY_BYTES)),
+        )
         .route(
             "/api/schematic-preview",
             post(schematic_preview_handler)
@@ -710,23 +971,7 @@ pub async fn serve_with_resource_pack(
         )
         .route("/renderer/minecraft_render.js", get(renderer_script))
         .route("/renderer/minecraft_render_bg.wasm", get(renderer_wasm))
-        .route("/api/prompt", post(prompt_handler))
-        .route(
-            "/api/completion",
-            post(completion_handler).layer(DefaultBodyLimit::max(MAX_COMPLETION_BODY_BYTES)),
-        )
-        .route("/api/stop", post(stop_handler))
-        .route("/api/render.png", get(render_handler))
-        .route("/api/download", get(download_handler))
-        .with_state(state);
-
-    let listener = TcpListener::bind(address)
-        .await
-        .map_err(|error| format!("cannot bind web UI to {address}: {error}"))?;
-    println!("Minecraft Build Harness UI: http://{address}/");
-    axum::serve(listener, app)
-        .await
-        .map_err(|error| format!("web server failed: {error}"))
+        .with_state(state)
 }
 
 async fn index() -> Html<&'static str> {
@@ -1146,9 +1391,9 @@ fn validate_completion_image_support(model: &str, support: Option<bool>) -> Resu
 }
 
 fn completion_world_from_bytes(bytes: &[u8], schematics_dir: &str) -> Result<SharedWorld, String> {
-    let blocks = crate::litematic_io::read_blocks_from_bytes(
+    let blocks = blocksmith_harness::litematic_io::read_blocks_from_bytes(
         bytes,
-        &crate::litematic_io::RegionSelector::All,
+        &blocksmith_harness::litematic_io::RegionSelector::All,
     )
     .map_err(|error| format!("invalid uploaded schematic: {error}"))?;
     let mut world = World::new();
@@ -1156,7 +1401,7 @@ fn completion_world_from_bytes(bytes: &[u8], schematics_dir: &str) -> Result<Sha
     world
         .load_user_provided(blocks)
         .map_err(|error| error.to_string())?;
-    Ok(crate::tools::shared_world(world))
+    Ok(blocksmith_harness::tools::shared_world(world))
 }
 
 fn completion_cameras(bounds: [[i32; 3]; 2]) -> [CameraSpec; 2] {
@@ -1255,6 +1500,7 @@ fn snapshot_scene(world: &SharedWorld) -> RenderScene {
     RenderScene::from_map(&world.composite())
 }
 
+#[cfg(test)]
 fn snapshot_voxels(world: &SharedWorld, revision: u64) -> SceneResponse {
     let scene = snapshot_scene(world);
     SceneResponse {
@@ -1278,25 +1524,11 @@ fn serialize_scene_voxels(scene: RenderScene) -> Vec<SceneVoxel> {
         .collect()
 }
 
-fn exported_path(world: &SharedWorld) -> Option<PathBuf> {
-    world
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .exported_path()
-        .map(Path::to_path_buf)
-}
-
-fn paths_match(exported: &Path, configured: &Path) -> bool {
-    exported == configured
-        || (exported.exists()
-            && configured.exists()
-            && std::fs::canonicalize(exported).ok() == std::fs::canonicalize(configured).ok())
-}
-
 fn download_ready(block_count: usize) -> bool {
     block_count > 0
 }
 
+#[cfg(test)]
 async fn state_handler(State(state): State<WebState>) -> Json<StateResponse> {
     let data = state.0.io.snapshot();
     let world = state.0.world.read().await.clone();
@@ -1461,6 +1693,7 @@ fn model_choices(models: Vec<rig::model::ModelInfo>) -> Vec<ModelChoice> {
         .collect()
 }
 
+#[cfg(test)]
 async fn affected_handler(
     State(state): State<WebState>,
     AxumPath(id): AxumPath<u64>,
@@ -1485,6 +1718,7 @@ async fn affected_handler(
     Ok(Json(positions.as_ref().clone()))
 }
 
+#[cfg(test)]
 async fn scene_handler(State(state): State<WebState>) -> Json<SceneResponse> {
     let revision = state.0.io.snapshot().revision;
     let world = state.0.world.read().await.clone();
@@ -1538,6 +1772,7 @@ async fn schematic_preview_handler(
     Ok(Json(preview))
 }
 
+#[cfg(test)]
 async fn prompt_handler(
     State(state): State<WebState>,
     Json(request): Json<PromptRequest>,
@@ -1558,6 +1793,11 @@ async fn prompt_handler(
                 started: false,
                 queued: false,
                 message: "Feedback sent to the agent.",
+            })),
+            PromptDisposition::Yielded => Ok(Json(PromptResponse {
+                started: false,
+                queued: false,
+                message: "Response sent; continuing the yielded agent.",
             })),
             PromptDisposition::Queued => Ok(Json(PromptResponse {
                 started: false,
@@ -1608,37 +1848,14 @@ async fn prompt_handler(
 
     *state.0.world.write().await = world.clone();
     state.0.io.reset();
-    let export_signal = state.0.io.begin_run();
     state.0.io.set_phase("running", None);
     state.0.io.record("user", prompt, false);
     control.active = true;
     let inner = state.0.clone();
     tokio::spawn(async move {
-        let result = tokio::select! {
-            result = run_session(&agent, &world, io.as_ref(), &config) => result,
-            _ = export_signal.notified() => exported_path(&world).ok_or_else(|| {
-                SessionError("export_litematic succeeded without recording its path".to_string())
-            }),
-        };
-        let exported = exported_path(&world);
+        let result = run_session(&agent, &world, io.as_ref(), &config).await;
         let (phase, error) = match result {
-            Ok(path)
-                if path.is_file()
-                    && paths_match(&path, &inner.output_path)
-                    && exported
-                        .as_deref()
-                        .is_some_and(|recorded| paths_match(recorded, &inner.output_path)) =>
-            {
-                ("completed", None)
-            }
-            Ok(path) => (
-                "error",
-                Some(format!(
-                    "The agent exported {} instead of the configured output {}; download is disabled.",
-                    path.display(),
-                    inner.output_path.display()
-                )),
-            ),
+            Ok(_) => ("completed", None),
             Err(error) => ("error", Some(error.to_string())),
         };
         finish_run(&inner, phase, error).await;
@@ -1651,6 +1868,7 @@ async fn prompt_handler(
     }))
 }
 
+#[cfg(test)]
 async fn completion_handler(
     State(state): State<WebState>,
     multipart: Multipart,
@@ -1689,19 +1907,20 @@ async fn completion_handler(
             .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
 
     let scene = snapshot_scene(&world);
-    let _render_guard = state.0.render_lock.lock().await;
+    let render_guard = state.0.io.render_lock.clone().lock_owned().await;
     let pack = state.0.io.resource_pack();
-    let images =
-        tokio::task::spawn_blocking(move || capture_completion_images(&scene, pack.as_deref()))
-            .await
-            .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
-            .map_err(|error| {
-                ApiError(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    format!("could not capture the schematic views: {error}"),
-                )
-            })?;
-    drop(_render_guard);
+    let images = tokio::task::spawn_blocking(move || {
+        let _guard = render_guard;
+        capture_completion_images(&scene, pack.as_deref())
+    })
+    .await
+    .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+    .map_err(|error| {
+        ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("could not capture the schematic views: {error}"),
+        )
+    })?;
 
     let io: Arc<dyn HarnessIo> = state.0.io.clone();
     let agent = build_agent_with_settings_and_image_input(
@@ -1725,37 +1944,14 @@ async fn completion_handler(
 
     *state.0.world.write().await = world.clone();
     state.0.io.reset();
-    let export_signal = state.0.io.begin_run();
     state.0.io.set_phase("running", None);
     state.0.io.record("user", prompt, false);
     control.active = true;
     let inner = state.0.clone();
     tokio::spawn(async move {
-        let result = tokio::select! {
-            result = run_session(&agent, &world, io.as_ref(), &config) => result,
-            _ = export_signal.notified() => exported_path(&world).ok_or_else(|| {
-                SessionError("export_litematic succeeded without recording its path".to_string())
-            }),
-        };
-        let exported = exported_path(&world);
+        let result = run_session(&agent, &world, io.as_ref(), &config).await;
         let (phase, error) = match result {
-            Ok(path)
-                if path.is_file()
-                    && paths_match(&path, &inner.output_path)
-                    && exported
-                        .as_deref()
-                        .is_some_and(|recorded| paths_match(recorded, &inner.output_path)) =>
-            {
-                ("completed", None)
-            }
-            Ok(path) => (
-                "error",
-                Some(format!(
-                    "The agent exported {} instead of the configured output {}; download is disabled.",
-                    path.display(),
-                    inner.output_path.display()
-                )),
-            ),
+            Ok(_) => ("completed", None),
             Err(error) => ("error", Some(error.to_string())),
         };
         finish_run(&inner, phase, error).await;
@@ -1768,6 +1964,7 @@ async fn completion_handler(
     }))
 }
 
+#[cfg(test)]
 async fn finish_run(inner: &WebInner, phase: &'static str, error: Option<String>) {
     let mut control = inner.control.lock().await;
     if inner.io.snapshot().phase == "stopping" {
@@ -1782,6 +1979,7 @@ async fn finish_run(inner: &WebInner, phase: &'static str, error: Option<String>
     control.active = false;
 }
 
+#[cfg(test)]
 async fn stop_handler(
     State(state): State<WebState>,
     headers: HeaderMap,
@@ -1816,17 +2014,19 @@ async fn stop_handler(
     ))
 }
 
+#[cfg(test)]
 async fn render_handler(
     State(state): State<WebState>,
     Query(query): Query<RenderQuery>,
 ) -> Result<Response, ApiError> {
     let (camera, width, height) =
         validate_render_query(query).map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
-    let _render_guard = state.0.render_lock.lock().await;
+    let render_guard = state.0.io.render_lock.clone().lock_owned().await;
     let world = state.0.world.read().await.clone();
     let scene = snapshot_scene(&world);
     let pack = state.0.io.resource_pack();
     let png = tokio::task::spawn_blocking(move || {
+        let _guard = render_guard;
         render_to_png_with_pack(&scene, &camera, width, height, pack.as_deref())
     })
     .await
@@ -1842,6 +2042,7 @@ async fn render_handler(
     Ok(response)
 }
 
+#[cfg(test)]
 async fn download_handler(State(state): State<WebState>) -> Result<Response, ApiError> {
     let world = state.0.world.read().await.clone();
     let blocks = world
@@ -1874,14 +2075,629 @@ async fn download_handler(State(state): State<WebState>) -> Result<Response, Api
     Ok(response)
 }
 
+impl From<RegistryError> for ApiError {
+    fn from(error: RegistryError) -> Self {
+        let status = match error {
+            RegistryError::SessionNotFound => StatusCode::NOT_FOUND,
+            RegistryError::AgentLimitReached | RegistryError::SessionLimitReached => {
+                StatusCode::TOO_MANY_REQUESTS
+            }
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        Self(status, error.to_string())
+    }
+}
+
+impl From<CoordinatorError> for ApiError {
+    fn from(error: CoordinatorError) -> Self {
+        match error {
+            CoordinatorError::Session(error) => Self::from(error),
+            other @ (CoordinatorError::InitializationInProgress
+            | CoordinatorError::SessionEstablished) => {
+                Self(StatusCode::CONFLICT, other.to_string())
+            }
+        }
+    }
+}
+
+fn resolve_session(
+    state: &WebState,
+    id: &str,
+) -> Result<(SessionHandle, Arc<WebSession>), ApiError> {
+    let build = state.0.coordinator.lookup(id)?;
+    let handle = build.handle().clone();
+    let session = web_session_for_build(state, build);
+    Ok((handle, session))
+}
+
+fn web_session_for_build(state: &WebState, build: Arc<BuildSession>) -> Arc<WebSession> {
+    state
+        .0
+        .sessions
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(build.id().to_owned())
+        .or_insert_with(|| {
+            Arc::new(WebSession {
+                build,
+                agents: Mutex::new(HashMap::new()),
+            })
+        })
+        .clone()
+}
+
+fn resolve_agent(
+    state: &WebState,
+    session: &str,
+    agent: &str,
+) -> Result<(SessionHandle, Arc<WebSession>, Arc<WebIo>), ApiError> {
+    let (handle, build) = resolve_session(state, session)?;
+    let io = build
+        .agents
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(agent)
+        .cloned()
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "agent not found".into()))?;
+    Ok((handle, build, io))
+}
+
+async fn cleanup_sessions(state: &WebState) {
+    if let Ok(expired) = state.0.coordinator.cleanup_expired() {
+        for build in expired {
+            state
+                .0
+                .sessions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&build.id);
+            let _ = tokio::fs::remove_dir_all(build.output_dir).await;
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct SessionIdResponse {
+    session_id: String,
+}
+
+async fn create_session(
+    State(state): State<WebState>,
+) -> Result<Json<SessionIdResponse>, ApiError> {
+    let build = state
+        .0
+        .coordinator
+        .create_shared_world(fresh_world(&state.0.schematics_dir))?;
+    let id = build.id().to_owned();
+    web_session_for_build(&state, build);
+    Ok(Json(SessionIdResponse { session_id: id }))
+}
+
+async fn join_session(
+    State(state): State<WebState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<SessionIdResponse>, ApiError> {
+    let build = state.0.coordinator.join(&id)?;
+    web_session_for_build(&state, build);
+    Ok(Json(SessionIdResponse { session_id: id }))
+}
+
+#[derive(Serialize)]
+struct SessionStateResponse {
+    session_id: String,
+    revision: u64,
+    block_count: usize,
+    download_ready: bool,
+    pack_revision: u64,
+    agents: Vec<AgentSummary>,
+}
+
+#[derive(Serialize)]
+struct AgentSummary {
+    agent_id: String,
+    phase: String,
+    error: Option<String>,
+}
+
+async fn session_state(
+    State(state): State<WebState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<SessionStateResponse>, ApiError> {
+    let (handle, build) = resolve_session(&state, &id)?;
+    let (revision, block_count) = {
+        let world = handle.lock_world()?;
+        (world.revision(), world.composite().len())
+    };
+    let agents = build
+        .agents
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .map(|(id, io)| {
+            let data = io.snapshot();
+            AgentSummary {
+                agent_id: id.clone(),
+                phase: data.phase,
+                error: data.error,
+            }
+        })
+        .collect();
+    Ok(Json(SessionStateResponse {
+        session_id: id,
+        revision,
+        block_count,
+        download_ready: download_ready(block_count),
+        pack_revision: state.0.io.pack_revision.load(Ordering::SeqCst),
+        agents,
+    }))
+}
+
+async fn session_scene(
+    State(state): State<WebState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<SceneResponse>, ApiError> {
+    let (handle, _) = resolve_session(&state, &id)?;
+    let (revision, scene) = {
+        let world = handle.lock_world()?;
+        (world.revision(), RenderScene::from_map(&world.composite()))
+    };
+    Ok(Json(SceneResponse {
+        revision,
+        voxels: serialize_scene_voxels(scene),
+    }))
+}
+
+async fn session_render(
+    State(state): State<WebState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<RenderQuery>,
+) -> Result<Response, ApiError> {
+    let (handle, _) = resolve_session(&state, &id)?;
+    let (camera, width, height) =
+        validate_render_query(query).map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
+    let _operation = handle.begin_operation()?;
+    let scene = {
+        let world = handle.lock_world()?;
+        RenderScene::from_map(&world.composite())
+    };
+    let pack = state.0.io.resource_pack();
+    let render_guard = state.0.io.render_lock.clone().lock_owned().await;
+    let png = tokio::task::spawn_blocking(move || {
+        let _guard = render_guard;
+        render_to_png_with_pack(&scene, &camera, width, height, pack.as_deref())
+    })
+    .await
+    .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+    .map_err(|error| ApiError(StatusCode::SERVICE_UNAVAILABLE, error))?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        png,
+    )
+        .into_response())
+}
+
+async fn session_download(
+    State(state): State<WebState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Response, ApiError> {
+    let (handle, _) = resolve_session(&state, &id)?;
+    let _operation = handle.begin_operation()?;
+    let blocks = {
+        let world = handle.lock_world()?;
+        world.composite()
+    };
+    if blocks.is_empty() {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "no blocks are available for download; place some blocks first".into(),
+        ));
+    }
+    let bytes = tokio::task::spawn_blocking(move || {
+        let (layout, _) = SnapshotLayout::from_blocks(blocks)
+            .ok_or_else(|| "cannot download an empty world".to_string())?;
+        write_litematic_bytes("build", &layout)
+    })
+    .await
+    .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+    .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error))?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/octet-stream"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"build.litematic\"",
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+#[derive(Serialize)]
+struct AgentEventsResponse {
+    phase: String,
+    error: Option<String>,
+    feedback_question: Option<String>,
+    directions: Vec<String>,
+    usage: UsageTotals,
+    events: Vec<UiEvent>,
+}
+
+async fn agent_events(
+    State(state): State<WebState>,
+    AxumPath((session, agent)): AxumPath<(String, String)>,
+) -> Result<Json<AgentEventsResponse>, ApiError> {
+    let (_, _, io) = resolve_agent(&state, &session, &agent)?;
+    let data = io.snapshot();
+    let directions = io
+        .directions
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .cloned()
+        .collect();
+    Ok(Json(AgentEventsResponse {
+        phase: data.phase,
+        error: data.error,
+        feedback_question: data.feedback_question,
+        directions,
+        usage: data.usage,
+        events: data.events.into_iter().collect(),
+    }))
+}
+
+async fn agent_affected(
+    State(state): State<WebState>,
+    AxumPath((session, agent, event)): AxumPath<(String, String, u64)>,
+) -> Result<Json<Vec<AffectedPosition>>, ApiError> {
+    let (_, _, io) = resolve_agent(&state, &session, &agent)?;
+    let data = io.data.lock().unwrap_or_else(PoisonError::into_inner);
+    let positions = data
+        .events
+        .iter()
+        .find(|item| item.id == event)
+        .and_then(|item| item.positions.as_ref())
+        .ok_or_else(|| {
+            ApiError(
+                StatusCode::NOT_FOUND,
+                "affected positions unavailable".into(),
+            )
+        })?;
+    Ok(Json(positions.as_ref().clone()))
+}
+
+async fn agent_prompt(
+    State(state): State<WebState>,
+    AxumPath((session, agent)): AxumPath<(String, String)>,
+    Json(request): Json<PromptRequest>,
+) -> Result<Json<PromptResponse>, ApiError> {
+    let prompt = validate_prompt(&request.prompt)
+        .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
+    let (handle, build, io) = resolve_agent(&state, &session, &agent)?;
+    let _lifecycle = io.lifecycle.lock().unwrap_or_else(PoisonError::into_inner);
+    let record = build
+        .build
+        .runtime()
+        .agent(&agent)
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "agent not found".into()))?;
+    if !matches!(
+        record.status(),
+        AgentStatus::Starting | AgentStatus::Running
+    ) || io.snapshot().phase == "stopping"
+    {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "agent is not running".into(),
+        ));
+    }
+    let (queued, message) = match io.submit_prompt(prompt) {
+        PromptDisposition::Feedback => (false, "Feedback sent to the agent."),
+        PromptDisposition::Yielded => (false, "Response sent; continuing the yielded agent."),
+        PromptDisposition::Queued => (true, "Direction queued for the next agent round."),
+        PromptDisposition::Full => {
+            return Err(ApiError(
+                StatusCode::TOO_MANY_REQUESTS,
+                "the direction queue is full".into(),
+            ))
+        }
+    };
+    handle.record_activity()?;
+    Ok(Json(PromptResponse {
+        started: false,
+        queued,
+        message,
+    }))
+}
+
+async fn agent_stop(
+    State(state): State<WebState>,
+    AxumPath((session, agent)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+) -> Result<(StatusCode, Json<StopResponse>), ApiError> {
+    require_web_request_header(&headers)?;
+    let (handle, build, io) = resolve_agent(&state, &session, &agent)?;
+    let _lifecycle = io.lifecycle.lock().unwrap_or_else(PoisonError::into_inner);
+    let record = build
+        .build
+        .runtime()
+        .agent(&agent)
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "agent not found".into()))?;
+    if !matches!(
+        record.status(),
+        AgentStatus::Starting | AgentStatus::Running
+    ) || io.snapshot().phase == "stopping"
+    {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "there is no active agent run to stop".into(),
+        ));
+    }
+    handle.record_activity()?;
+    io.set_phase("stopping", None);
+    io.cancel_session();
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(StopResponse {
+            stopping: true,
+            message: "Stopping the agent.",
+        }),
+    ))
+}
+
+#[derive(Serialize)]
+struct AgentIdResponse {
+    agent_id: String,
+}
+
+async fn create_agent(
+    State(state): State<WebState>,
+    AxumPath(id): AxumPath<String>,
+    Json(request): Json<PromptRequest>,
+) -> Result<Json<AgentIdResponse>, ApiError> {
+    let (handle, build) = resolve_session(&state, &id)?;
+    let permit = build.build.reserve_initialization(false)?;
+    start_agent(&state, handle, build, permit, request, None, None).await
+}
+
+async fn session_completion(
+    State(state): State<WebState>,
+    AxumPath(id): AxumPath<String>,
+    multipart: Multipart,
+) -> Result<Json<AgentIdResponse>, ApiError> {
+    let (handle, build) = resolve_session(&state, &id)?;
+    let request = parse_completion_request(multipart).await?;
+    let prompt = validate_prompt(&request.prompt)
+        .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
+    let model = validate_model_id(request.model)
+        .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?
+        .unwrap_or_else(|| state.0.model_name.clone());
+    validate_temperature(request.temperature)
+        .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
+    let support = image_input_support(&model, state.0.openrouter_catalog.as_ref());
+    validate_completion_image_support(&model, support)
+        .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
+    let permit = build.build.reserve_initialization(true)?;
+    if !handle.lock_world()?.composite().is_empty() {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "schematics may only be uploaded to a new empty session".into(),
+        ));
+    }
+    OpenAIConfig::from_env()
+        .map_err(|error| ApiError(StatusCode::SERVICE_UNAVAILABLE, error.to_string()))?;
+    let bytes = request.schematic;
+    let dir = state.0.schematics_dir.clone();
+    let uploaded = tokio::task::spawn_blocking(move || completion_world_from_bytes(&bytes, &dir))
+        .await
+        .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+        .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
+    let scene = snapshot_scene(&uploaded);
+    let pack = state.0.io.resource_pack();
+    let images = {
+        let render_guard = state.0.io.render_lock.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let _guard = render_guard;
+            capture_completion_images(&scene, pack.as_deref())
+        })
+        .await
+        .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+        .map_err(|error| {
+            ApiError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("could not capture the schematic views: {error}"),
+            )
+        })?
+    };
+    let prompt_request = PromptRequest {
+        prompt,
+        thinking_effort: request.thinking_effort,
+        model: Some(model),
+        temperature: request.temperature,
+    };
+    start_agent(
+        &state,
+        handle,
+        build,
+        permit,
+        prompt_request,
+        Some(images),
+        Some(uploaded),
+    )
+    .await
+}
+
+async fn start_agent(
+    state: &WebState,
+    handle: SessionHandle,
+    build: Arc<WebSession>,
+    permit: InitializationReservation,
+    request: PromptRequest,
+    images: Option<[Vec<u8>; 2]>,
+    uploaded: Option<SharedWorld>,
+) -> Result<Json<AgentIdResponse>, ApiError> {
+    let prompt = validate_prompt(&request.prompt)
+        .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
+    let temperature = validate_temperature(request.temperature)
+        .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
+    let model = validate_model_id(request.model)
+        .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?
+        .unwrap_or_else(|| state.0.model_name.clone());
+    let provider = OpenAIConfig::from_env()
+        .map_err(|error| ApiError(StatusCode::SERVICE_UNAVAILABLE, error.to_string()))?
+        .client();
+    let resources = state.0.coordinator.render_resources();
+    let web_io = Arc::new(WebIo::with_resources(resources));
+    let io: Arc<dyn HarnessIo> = web_io.clone();
+    let run = build.build.runtime().reserve_agent(io.clone())?;
+    let record = run.record().clone();
+    let path = record.output_path().to_path_buf();
+    if let Err(error) =
+        tokio::fs::create_dir_all(path.parent().expect("managed output has a parent")).await
+    {
+        run.finish(AgentStatus::Failed(error.to_string()));
+        return Err(ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            error.to_string(),
+        ));
+    }
+    let world = handle.shared_world();
+    let support = image_input_support(&model, state.0.openrouter_catalog.as_ref());
+    let agent = build_agent_for_session(
+        provider.chat(&model),
+        &world,
+        &io,
+        path.clone(),
+        &state.0.schematics_dir,
+        request.thinking_effort,
+        temperature,
+        support,
+        record.completion().clone(),
+        Some(Arc::new(handle.clone())),
+    );
+    let config = SessionConfig {
+        initial_prompt: prompt.clone(),
+        initial_images: images,
+        interactive: true,
+        max_turns: state.0.max_turns,
+        max_rounds: state.0.max_rounds,
+        export_path: path.to_string_lossy().into_owned(),
+    };
+    if let Some(uploaded) = uploaded {
+        let mut destination = handle.lock_world()?;
+        if !destination.composite().is_empty() {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "session is no longer empty".into(),
+            ));
+        }
+        let mut source = uploaded.lock().unwrap_or_else(PoisonError::into_inner);
+        *destination = std::mem::replace(&mut *source, World::new());
+        destination.mark_changed();
+    }
+    permit.establish();
+    web_io.set_phase("running", None);
+    web_io.record("user", prompt, false);
+    let id = record.id().to_owned();
+    build
+        .agents
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(id.clone(), web_io.clone());
+    run.mark_running();
+    tokio::spawn(run_managed_agent(run, agent, world, io, web_io, config));
+    Ok(Json(AgentIdResponse { agent_id: id }))
+}
+
+async fn run_managed_agent(
+    run: RunningAgent,
+    agent: rig::Agent,
+    world: SharedWorld,
+    io: Arc<dyn HarnessIo>,
+    web_io: Arc<WebIo>,
+    config: SessionConfig,
+) {
+    let result = run_session_with_completion(
+        &agent,
+        &world,
+        io.as_ref(),
+        &config,
+        run.record().completion(),
+    )
+    .await;
+    web_io.clear_pending_yield();
+    let _lifecycle = web_io
+        .lifecycle
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if web_io.snapshot().phase == "stopping" {
+        web_io.set_phase("stopped", None);
+        web_io.record("status", "Agent stopped by user.", false);
+        run.finish(AgentStatus::Stopped);
+    } else {
+        match result {
+            Ok(actual) => {
+                web_io.set_phase("completed", None);
+                run.finish(AgentStatus::Completed(actual));
+            }
+            Err(error) => {
+                let error = error.to_string();
+                web_io.set_phase("error", Some(error.clone()));
+                web_io.record("error", &error, false);
+                run.finish(AgentStatus::Failed(error));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::world::World;
-    use crate::world::USER_PROVIDED_LAYER;
+    use blocksmith_harness::world::World;
+    use blocksmith_harness::world::USER_PROVIDED_LAYER;
+    use std::ffi::OsString;
     use std::sync::atomic::AtomicU64;
 
     static NEXT_TEST_FILE: AtomicU64 = AtomicU64::new(0);
+    static OPENAI_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct MockOpenAiEnv {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        original_base_url: Option<OsString>,
+        original_api_key: Option<OsString>,
+    }
+
+    impl MockOpenAiEnv {
+        fn set(base_url: &str) -> Self {
+            let lock = OPENAI_ENV_LOCK.lock().unwrap();
+            let original_base_url = std::env::var_os("OPENAI_BASE_URL");
+            let original_api_key = std::env::var_os("OPENAI_API_KEY");
+            std::env::set_var("OPENAI_BASE_URL", base_url);
+            std::env::set_var("OPENAI_API_KEY", "test-key");
+            Self {
+                _lock: lock,
+                original_base_url,
+                original_api_key,
+            }
+        }
+    }
+
+    impl Drop for MockOpenAiEnv {
+        fn drop(&mut self) {
+            if let Some(value) = self.original_base_url.take() {
+                std::env::set_var("OPENAI_BASE_URL", value);
+            } else {
+                std::env::remove_var("OPENAI_BASE_URL");
+            }
+            if let Some(value) = self.original_api_key.take() {
+                std::env::set_var("OPENAI_API_KEY", value);
+            } else {
+                std::env::remove_var("OPENAI_API_KEY");
+            }
+        }
+    }
 
     fn test_file_path(prefix: &str) -> PathBuf {
         loop {
@@ -1899,9 +2715,11 @@ mod tests {
     fn read_downloaded_blocks(bytes: &[u8]) -> Vec<([i32; 3], String)> {
         let path = test_file_path("downloaded");
         std::fs::write(&path, bytes).unwrap();
-        let blocks =
-            crate::litematic_io::read_blocks(&path, &crate::litematic_io::RegionSelector::All)
-                .unwrap();
+        let blocks = blocksmith_harness::litematic_io::read_blocks(
+            &path,
+            &blocksmith_harness::litematic_io::RegionSelector::All,
+        )
+        .unwrap();
         std::fs::remove_file(path).unwrap();
         blocks
     }
@@ -1910,15 +2728,226 @@ mod tests {
         test_state_with_openrouter_catalog(None)
     }
 
+    #[tokio::test]
+    async fn session_worlds_and_agent_events_are_isolated() {
+        let state = test_state();
+        let Json(first) = create_session(State(state.clone())).await.unwrap();
+        let Json(second) = create_session(State(state.clone())).await.unwrap();
+        assert_ne!(first.session_id, second.session_id);
+        let _ = join_session(State(state.clone()), AxumPath(first.session_id.clone()))
+            .await
+            .unwrap();
+        let (handle, build) = resolve_session(&state, &first.session_id).unwrap();
+        {
+            let mut world = handle.lock_world().unwrap();
+            world.place("stone", [1, 2, 3]).unwrap();
+            world.mark_changed();
+        }
+        let Json(first_state) =
+            session_state(State(state.clone()), AxumPath(first.session_id.clone()))
+                .await
+                .unwrap();
+        let Json(second_state) =
+            session_state(State(state.clone()), AxumPath(second.session_id.clone()))
+                .await
+                .unwrap();
+        assert_eq!((first_state.block_count, first_state.revision), (1, 1));
+        assert_eq!((second_state.block_count, second_state.revision), (0, 0));
+        let Json(scene) = session_scene(State(state.clone()), AxumPath(first.session_id.clone()))
+            .await
+            .unwrap();
+        assert_eq!(scene.voxels.len(), 1);
+        assert!(
+            session_download(State(state.clone()), AxumPath(first.session_id.clone()))
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            session_download(State(state.clone()), AxumPath(second.session_id.clone()))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::NOT_FOUND
+        );
+
+        let io = Arc::new(WebIo::new());
+        let run = build.build.runtime().reserve_agent(io.clone()).unwrap();
+        let id = run.record().id().to_owned();
+        run.mark_running();
+        io.set_phase("running", None);
+        io.record("user", "first agent only", false);
+        build.agents.lock().unwrap().insert(id.clone(), io.clone());
+        let Json(events) = agent_events(
+            State(state.clone()),
+            AxumPath((first.session_id.clone(), id.clone())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(events.events[0].message, "first agent only");
+        assert_eq!(
+            agent_events(
+                State(state.clone()),
+                AxumPath((second.session_id.clone(), id.clone()))
+            )
+            .await
+            .err()
+            .unwrap()
+            .0,
+            StatusCode::NOT_FOUND
+        );
+        let request = PromptRequest {
+            prompt: "continue".into(),
+            thinking_effort: ThinkingEffort::Default,
+            model: None,
+            temperature: None,
+        };
+        assert!(
+            agent_prompt(
+                State(state.clone()),
+                AxumPath((first.session_id.clone(), id.clone())),
+                Json(request)
+            )
+            .await
+            .unwrap()
+            .0
+            .queued
+        );
+        assert_eq!(io.read_line(""), Some("continue".into()));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-requested-with",
+            HeaderValue::from_static("MinecraftBuildHarness"),
+        );
+        assert!(
+            agent_stop(State(state), AxumPath((first.session_id, id)), headers)
+                .await
+                .unwrap()
+                .1
+                 .0
+                .stopping
+        );
+        tokio::time::timeout(Duration::from_secs(1), io.session_cancelled())
+            .await
+            .unwrap();
+        run.finish(AgentStatus::Stopped);
+    }
+
+    #[tokio::test]
+    async fn polling_does_not_keep_sessions_alive_and_expiry_cleans_outputs() {
+        let mut state = test_state();
+        let output_root = state.0.coordinator.output_root().to_path_buf();
+        Arc::get_mut(&mut state.0).unwrap().coordinator = ServerCoordinator::new(
+            SessionRegistryConfig {
+                idle_timeout: Duration::from_millis(100),
+                max_sessions: 2,
+                max_agents_per_session: 1,
+            },
+            output_root.clone(),
+        )
+        .unwrap();
+        let Json(created) = create_session(State(state.clone())).await.unwrap();
+        let dir = output_root.join(&created.session_id);
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        tokio::fs::write(dir.join("output"), b"test").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let _ = session_state(State(state.clone()), AxumPath(created.session_id.clone()))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        assert_eq!(
+            session_state(State(state.clone()), AxumPath(created.session_id.clone()))
+                .await
+                .err()
+                .unwrap()
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        cleanup_sessions(&state).await;
+        assert!(!dir.exists());
+        assert!(state.0.sessions.lock().unwrap().is_empty());
+        tokio::fs::remove_dir(&output_root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn continuation_reservation_prevents_replacement_and_concurrent_startup() {
+        let state = test_state();
+        let Json(created) = create_session(State(state.clone())).await.unwrap();
+        let (_, build) = resolve_session(&state, &created.session_id).unwrap();
+        let permit = build.build.reserve_initialization(true).unwrap();
+        assert!(matches!(
+            build.build.reserve_initialization(false),
+            Err(CoordinatorError::InitializationInProgress)
+        ));
+        drop(permit);
+        let permit = build.build.reserve_initialization(false).unwrap();
+        permit.establish();
+        drop(permit);
+        assert!(matches!(
+            build.build.reserve_initialization(true),
+            Err(CoordinatorError::SessionEstablished)
+        ));
+        assert!(build.build.reserve_initialization(false).is_ok());
+    }
+
+    #[tokio::test]
+    async fn session_routes_respond_over_http() {
+        use std::io::{Read, Write};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server =
+            tokio::spawn(async move { axum::serve(listener, router(test_state())).await.unwrap() });
+        async fn request(address: SocketAddr, method: &'static str, path: String) -> String {
+            tokio::task::spawn_blocking(move || {
+                let mut stream = std::net::TcpStream::connect(address).unwrap();
+                write!(stream, "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").unwrap();
+                let mut response = String::new();
+                stream.read_to_string(&mut response).unwrap();
+                response
+            }).await.unwrap()
+        }
+        let response = request(address, "POST", "/api/sessions".into()).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let body = response.split("\r\n\r\n").nth(1).unwrap();
+        let id = serde_json::from_str::<serde_json::Value>(body).unwrap()["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(request(address, "POST", format!("/api/sessions/{id}/join"))
+            .await
+            .starts_with("HTTP/1.1 200"));
+        assert!(request(address, "GET", format!("/api/sessions/{id}/state"))
+            .await
+            .starts_with("HTTP/1.1 200"));
+        assert!(
+            request(address, "GET", "/api/sessions/missing/state".into())
+                .await
+                .starts_with("HTTP/1.1 404")
+        );
+        assert!(request(
+            address,
+            "GET",
+            format!("/api/sessions/{id}/agents/missing/events")
+        )
+        .await
+        .starts_with("HTTP/1.1 404"));
+        server.abort();
+    }
+
     fn test_state_with_openrouter_catalog(
         openrouter_catalog: Option<OpenRouterCatalog>,
     ) -> WebState {
         let output_path = test_file_path("configured-output");
+        let output_root =
+            std::env::temp_dir().join(format!("blocksmith-test-{}", uuid::Uuid::new_v4()));
+        let coordinator =
+            ServerCoordinator::new(SessionRegistryConfig::default(), output_root).unwrap();
+        let io = Arc::new(WebIo::with_resources(coordinator.render_resources()));
         WebState(Arc::new(WebInner {
-            world: RwLock::new(crate::tools::shared_world(World::new())),
-            io: Arc::new(WebIo::new()),
+            coordinator,
+            sessions: Mutex::new(HashMap::new()),
+            world: RwLock::new(blocksmith_harness::tools::shared_world(World::new())),
+            io,
             control: AsyncMutex::new(RunControl::default()),
-            render_lock: AsyncMutex::new(()),
             output_string: output_path.to_string_lossy().into_owned(),
             output_path,
             schematics_dir: "schematics".to_string(),
@@ -1934,13 +2963,29 @@ mod tests {
         reject_streaming: bool,
         usage: serde_json::Value,
         requests: Arc<Mutex<Vec<serde_json::Value>>>,
+        responses: Vec<MockToolResponse>,
+    }
+
+    #[derive(Clone)]
+    struct MockToolResponse {
+        name: String,
+        arguments: String,
     }
 
     async fn mock_chat_completion(
         State(config): State<Arc<MockCompletionConfig>>,
         Json(request): Json<serde_json::Value>,
     ) -> Response {
-        config.requests.lock().unwrap().push(request.clone());
+        let response_index = {
+            let mut requests = config.requests.lock().unwrap();
+            requests.push(request.clone());
+            requests.len().saturating_sub(1)
+        };
+        let tool_response = config
+            .responses
+            .get(response_index)
+            .or_else(|| config.responses.last())
+            .expect("mock completion server requires at least one tool response");
         if request["stream"].as_bool().unwrap_or(false) {
             if config.reject_streaming {
                 return StatusCode::BAD_REQUEST.into_response();
@@ -1956,11 +3001,11 @@ mod tests {
                         "role": "assistant",
                         "tool_calls": [{
                             "index": 0,
-                            "id": "call_feedback",
+                            "id": format!("call_{response_index}"),
                             "type": "function",
                             "function": {
-                                "name": "request_feedback",
-                                "arguments": "{\"question\":\"Which color should the roof be?\"}"
+                                "name": tool_response.name,
+                                "arguments": tool_response.arguments
                             }
                         }]
                     },
@@ -1994,11 +3039,11 @@ mod tests {
                     "role": "assistant",
                     "content": null,
                     "tool_calls": [{
-                        "id": "call_feedback",
+                        "id": format!("call_{response_index}"),
                         "type": "function",
                         "function": {
-                            "name": "request_feedback",
-                            "arguments": "{\"question\":\"Which color should the roof be?\"}"
+                            "name": tool_response.name,
+                            "arguments": tool_response.arguments
                         }
                     }]
                 },
@@ -2017,11 +3062,32 @@ mod tests {
         tokio::task::JoinHandle<()>,
         Arc<Mutex<Vec<serde_json::Value>>>,
     ) {
+        start_mock_server_with_responses(
+            reject_streaming,
+            usage,
+            vec![MockToolResponse {
+                name: "request_feedback".to_string(),
+                arguments: "{\"question\":\"Which color should the roof be?\"}".to_string(),
+            }],
+        )
+        .await
+    }
+
+    async fn start_mock_server_with_responses(
+        reject_streaming: bool,
+        usage: serde_json::Value,
+        responses: Vec<MockToolResponse>,
+    ) -> (
+        String,
+        tokio::task::JoinHandle<()>,
+        Arc<Mutex<Vec<serde_json::Value>>>,
+    ) {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let config = Arc::new(MockCompletionConfig {
             reject_streaming,
             usage,
             requests: Arc::clone(&requests),
+            responses,
         });
         let app = Router::new()
             .route("/v1/chat/completions", post(mock_chat_completion))
@@ -2032,6 +3098,297 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         (format!("http://{address}/v1/"), server, requests)
+    }
+
+    #[tokio::test]
+    async fn managed_agents_share_a_session_but_stop_independently() {
+        let (base_url, server, _) = start_mock_completion_server(false, json!({})).await;
+        let state = test_state();
+        let Json(created) = create_session(State(state.clone())).await.unwrap();
+        let (handle, build) = resolve_session(&state, &created.session_id).unwrap();
+        let mut agents = Vec::new();
+        for _ in 0..2 {
+            let web_io = Arc::new(WebIo::new());
+            let io: Arc<dyn HarnessIo> = web_io.clone();
+            let run = build.build.runtime().reserve_agent(io.clone()).unwrap();
+            let record = run.record().clone();
+            let world = handle.shared_world();
+            let path = record.output_path().to_path_buf();
+            let provider = OpenAIConfig::new("test-key")
+                .with_base_url(base_url.clone())
+                .client();
+            let agent = build_agent_for_session(
+                provider.chat("test-model"),
+                &world,
+                &io,
+                path.clone(),
+                "schematics",
+                ThinkingEffort::Default,
+                None,
+                None,
+                record.completion().clone(),
+                Some(Arc::new(handle.clone())),
+            );
+            let config = SessionConfig {
+                initial_prompt: "Build a house".into(),
+                initial_images: None,
+                interactive: true,
+                max_turns: 1,
+                max_rounds: 1,
+                export_path: path.to_string_lossy().into_owned(),
+            };
+            web_io.set_phase("running", None);
+            build
+                .agents
+                .lock()
+                .unwrap()
+                .insert(record.id().to_owned(), web_io.clone());
+            run.mark_running();
+            let task = tokio::spawn(run_managed_agent(
+                run,
+                agent,
+                world,
+                io,
+                web_io.clone(),
+                config,
+            ));
+            agents.push((record, web_io, task));
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while agents
+                .iter()
+                .any(|(_, io, _)| io.snapshot().feedback_question.is_none())
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-requested-with",
+            HeaderValue::from_static("MinecraftBuildHarness"),
+        );
+        let _ = agent_stop(
+            State(state.clone()),
+            AxumPath((created.session_id.clone(), agents[0].0.id().to_owned())),
+            headers.clone(),
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while agents[0].1.snapshot().phase != "stopped" {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(agents[0].0.status(), AgentStatus::Stopped));
+        assert!(matches!(agents[1].0.status(), AgentStatus::Running));
+        assert!(agents[1].1.snapshot().feedback_question.is_some());
+        let _ = agent_stop(
+            State(state.clone()),
+            AxumPath((created.session_id, agents[1].0.id().to_owned())),
+            headers,
+        )
+        .await
+        .unwrap();
+        for (_, _, task) in agents {
+            tokio::time::timeout(Duration::from_secs(10), task)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn starting_agent_after_join_uses_the_existing_session_world() {
+        let (base_url, server, _) = start_mock_completion_server(false, json!({})).await;
+        let _model_env = MockOpenAiEnv::set(&base_url);
+        let state = test_state();
+        let output_root = state.0.coordinator.output_root().to_path_buf();
+        let Json(joined) = create_session(State(state.clone())).await.unwrap();
+        let Json(isolated) = create_session(State(state.clone())).await.unwrap();
+
+        let Json(rejoined) =
+            join_session(State(state.clone()), AxumPath(joined.session_id.clone()))
+                .await
+                .unwrap();
+        assert_eq!(rejoined.session_id, joined.session_id);
+        let (handle, _) = resolve_session(&state, &rejoined.session_id).unwrap();
+        let joined_world = handle.shared_world();
+        {
+            let mut world = handle.lock_world().unwrap();
+            world.place("stone", [3, 4, 5]).unwrap();
+            world.mark_changed();
+        }
+
+        let Json(started) = create_agent(
+            State(state.clone()),
+            AxumPath(rejoined.session_id.clone()),
+            Json(PromptRequest {
+                prompt: "Continue the existing build".into(),
+                thinking_effort: ThinkingEffort::Default,
+                model: Some("mock-model".into()),
+                temperature: None,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let (agent_handle, _, agent_io) =
+            resolve_agent(&state, &rejoined.session_id, &started.agent_id).unwrap();
+        assert!(Arc::ptr_eq(&joined_world, &agent_handle.shared_world()));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while agent_io.snapshot().feedback_question.is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let Json(joined_state) =
+            session_state(State(state.clone()), AxumPath(rejoined.session_id.clone()))
+                .await
+                .unwrap();
+        let Json(isolated_state) =
+            session_state(State(state.clone()), AxumPath(isolated.session_id.clone()))
+                .await
+                .unwrap();
+        assert_eq!(joined_state.block_count, 1);
+        assert_eq!(joined_state.agents.len(), 1);
+        assert_eq!(joined_state.agents[0].agent_id, started.agent_id);
+        assert_eq!(isolated_state.block_count, 0);
+        assert!(isolated_state.agents.is_empty());
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-requested-with",
+            HeaderValue::from_static("MinecraftBuildHarness"),
+        );
+        let (_, Json(_)) = agent_stop(
+            State(state.clone()),
+            AxumPath((rejoined.session_id, started.agent_id)),
+            headers,
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while agent_io.snapshot().phase != "stopped" {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        server.abort();
+        let _ = tokio::fs::remove_dir_all(output_root).await;
+    }
+
+    #[tokio::test]
+    async fn model_yield_waits_for_user_response_then_starts_a_new_turn_set() {
+        let (base_url, server, requests) = start_mock_server_with_responses(
+            false,
+            json!({}),
+            vec![
+                MockToolResponse {
+                    name: "yield".to_string(),
+                    arguments: "{\"message\":\"The first pass is ready.\"}".to_string(),
+                },
+                MockToolResponse {
+                    name: "yield".to_string(),
+                    arguments: "{\"message\":\"The requested update is complete.\"}".to_string(),
+                },
+            ],
+        )
+        .await;
+        let _model_env = MockOpenAiEnv::set(&base_url);
+        let state = test_state();
+        let output_root = state.0.coordinator.output_root().to_path_buf();
+        let Json(session) = create_session(State(state.clone())).await.unwrap();
+        let Json(started) = create_agent(
+            State(state.clone()),
+            AxumPath(session.session_id.clone()),
+            Json(PromptRequest {
+                prompt: "Build a small house".to_string(),
+                thinking_effort: ThinkingEffort::Default,
+                model: Some("mock-model".to_string()),
+                temperature: None,
+            }),
+        )
+        .await
+        .unwrap();
+        let (_, build, agent_io) =
+            resolve_agent(&state, &session.session_id, &started.agent_id).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while agent_io.snapshot().phase != "yielded" {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(requests.lock().unwrap().len(), 1);
+
+        let Json(reply) = agent_prompt(
+            State(state.clone()),
+            AxumPath((session.session_id.clone(), started.agent_id.clone())),
+            Json(PromptRequest {
+                prompt: "Make the house taller".to_string(),
+                thinking_effort: ThinkingEffort::Default,
+                model: None,
+                temperature: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(!reply.queued);
+        assert!(reply.message.contains("continuing the yielded agent"));
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while agent_io.snapshot().phase != "yielded" || requests.lock().unwrap().len() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(requests.lock().unwrap()[1]["messages"]
+            .to_string()
+            .contains("Make the house taller"));
+        assert_eq!(agent_io.snapshot().phase, "yielded");
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-requested-with",
+            HeaderValue::from_static("MinecraftBuildHarness"),
+        );
+        let _ = agent_stop(
+            State(state.clone()),
+            AxumPath((session.session_id, started.agent_id.clone())),
+            headers,
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while agent_io.snapshot().phase != "stopped" {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            build
+                .build
+                .runtime()
+                .agent(&started.agent_id)
+                .unwrap()
+                .status(),
+            AgentStatus::Stopped
+        ));
+        server.abort();
+        let _ = tokio::fs::remove_dir_all(output_root).await;
     }
 
     async fn start_agent_until_feedback(
@@ -2107,7 +3464,7 @@ mod tests {
         let state = test_state();
         let world = state.0.world.read().await.clone();
         let io: Arc<dyn HarnessIo> = state.0.io.clone();
-        let tools = crate::tools::all_tools(&world, &io);
+        let tools = blocksmith_harness::tools::all_tools(&world, &io);
         let place = tools
             .iter()
             .find(|tool| tool.name().as_str() == "place")
@@ -3053,6 +4410,62 @@ mod tests {
         assert_eq!(waiting.await, Some("Dark oak.".to_string()));
     }
 
+    #[tokio::test]
+    async fn agent_feedback_directions_and_cancellation_are_independent() {
+        let resources = Arc::new(RenderResources::new());
+        let first = WebIo::with_resources(resources.clone());
+        let second = WebIo::with_resources(resources);
+        let first_feedback = first.request_feedback("First question?");
+        let second_feedback = second.request_feedback("Second question?");
+        assert!(matches!(
+            first.submit_prompt("first answer".into()),
+            PromptDisposition::Feedback
+        ));
+        assert_eq!(first_feedback.await.as_deref(), Some("first answer"));
+        assert_eq!(
+            second.snapshot().feedback_question.as_deref(),
+            Some("Second question?")
+        );
+        first.cancel_session();
+        tokio::time::timeout(Duration::from_secs(1), first.session_cancelled())
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), second.session_cancelled())
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            second.submit_prompt("second answer".into()),
+            PromptDisposition::Feedback
+        ));
+        assert_eq!(second_feedback.await.as_deref(), Some("second answer"));
+        assert!(matches!(
+            first.submit_prompt("first direction".into()),
+            PromptDisposition::Queued
+        ));
+        assert_eq!(second.read_line(""), Some(String::new()));
+    }
+
+    #[tokio::test]
+    async fn agents_share_server_render_coordination() {
+        let resources = Arc::new(RenderResources::new());
+        let first = WebIo::with_resources(resources.clone());
+        let second = WebIo::with_resources(resources.clone());
+        let first_lock = first.render_lock().unwrap();
+        let second_lock = second.render_lock().unwrap();
+        assert!(Arc::ptr_eq(&first_lock, &resources.render_lock));
+        assert!(Arc::ptr_eq(&first_lock, &second_lock));
+        let guard = first_lock.lock_owned().await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), second_lock.lock())
+                .await
+                .is_err()
+        );
+        drop(guard);
+        assert!(second_lock.try_lock().is_ok());
+    }
+
     #[test]
     fn direction_queue_is_bounded_and_preserves_order() {
         let io = WebIo::new();
@@ -3080,8 +4493,6 @@ mod tests {
             io.submit_prompt("stale direction".to_string()),
             PromptDisposition::Queued
         ));
-        io.begin_run();
-
         io.reset();
 
         let data = io.snapshot();
@@ -3092,18 +4503,43 @@ mod tests {
         assert_eq!(io.snapshot().revision, 3);
         assert!(data.events.is_empty());
         assert_eq!(io.read_line(""), Some(String::new()));
-        assert!(io
-            .export_signal
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_none());
+    }
+
+    #[tokio::test]
+    async fn yielded_agent_waits_for_a_response_and_can_yield_again() {
+        let io = Arc::new(WebIo::new());
+        assert!(io.begin_yield("Build is ready."));
+        assert_eq!(io.snapshot().phase, "yielded");
+
+        let waiting_io = io.clone();
+        let waiting = tokio::spawn(async move { waiting_io.wait_for_yield_response().await });
+        tokio::task::yield_now().await;
+        assert!(matches!(
+            io.submit_prompt("Add a roof.".to_string()),
+            PromptDisposition::Yielded
+        ));
+        assert_eq!(waiting.await.unwrap(), Some("Add a roof.".to_string()));
+        assert_eq!(io.snapshot().phase, "running");
+
+        assert!(io.begin_yield("The roof is complete."));
+        let waiting_io = io.clone();
+        let waiting = tokio::spawn(async move { waiting_io.wait_for_yield_response().await });
+        tokio::task::yield_now().await;
+        assert!(matches!(
+            io.submit_prompt("Make the roof blue.".to_string()),
+            PromptDisposition::Yielded
+        ));
+        assert_eq!(
+            waiting.await.unwrap(),
+            Some("Make the roof blue.".to_string())
+        );
     }
 
     #[test]
     fn world_snapshot_contains_composite_blocks() {
         let mut world = World::new();
         world.place("stone", [3, 4, 5]).unwrap();
-        let world = crate::tools::shared_world(world);
+        let world = blocksmith_harness::tools::shared_world(world);
         let scene = snapshot_scene(&world);
         assert_eq!(scene.len(), 1);
         assert_eq!(scene.bounds(), Some([[3, 4, 5], [3, 4, 5]]));
@@ -3121,7 +4557,7 @@ mod tests {
         world
             .place("oak_stairs[facing=north,half=bottom]", [3, 4, 5])
             .unwrap();
-        let world = crate::tools::shared_world(world);
+        let world = blocksmith_harness::tools::shared_world(world);
 
         let response = snapshot_voxels(&world, 9);
 
@@ -3171,12 +4607,17 @@ mod tests {
 
     #[tokio::test]
     async fn pack_upload_and_clear_are_shared_with_harness_io() {
-        let io = Arc::new(WebIo::new());
+        let output_root =
+            std::env::temp_dir().join(format!("blocksmith-test-{}", uuid::Uuid::new_v4()));
+        let coordinator =
+            ServerCoordinator::new(SessionRegistryConfig::default(), output_root).unwrap();
+        let io = Arc::new(WebIo::with_resources(coordinator.render_resources()));
         let state = WebState(Arc::new(WebInner {
+            coordinator,
+            sessions: Mutex::new(HashMap::new()),
             world: RwLock::new(fresh_world("schematics")),
             io: io.clone(),
             control: AsyncMutex::new(RunControl::default()),
-            render_lock: AsyncMutex::new(()),
             output_path: PathBuf::from("build.litematic"),
             output_string: "build.litematic".to_string(),
             schematics_dir: "schematics".to_string(),
@@ -3253,7 +4694,7 @@ mod tests {
             assert_eq!(response.block_count, 1);
         }
 
-        *state.0.world.write().await = crate::tools::shared_world(World::new());
+        *state.0.world.write().await = blocksmith_harness::tools::shared_world(World::new());
         state.0.io.reset();
         let Json(response) = state_handler(State(state)).await;
         assert!(!response.download_ready);
@@ -3341,31 +4782,6 @@ mod tests {
             b"stale output"
         );
         std::fs::remove_file(&state.0.output_path).unwrap();
-    }
-
-    #[test]
-    fn only_a_successful_schematic_export_signals_completion() {
-        assert!(is_successful_export(
-            "export_litematic",
-            &json!({"path": "build.litematic"})
-        ));
-        assert!(!is_successful_export(
-            "export_litematic",
-            &json!({"error": "invalid path"})
-        ));
-        assert!(!is_successful_export(
-            "place",
-            &json!({"path": "build.litematic"})
-        ));
-        assert!(!is_successful_export("export_litematic", &json!({})));
-    }
-
-    #[tokio::test]
-    async fn successful_export_notifies_the_run_completion_waiter() {
-        let io = WebIo::new();
-        let signal = io.begin_run();
-        io.on_tool_result("export_litematic", &json!({"path": "build.litematic"}));
-        signal.notified().await;
     }
 
     #[tokio::test]

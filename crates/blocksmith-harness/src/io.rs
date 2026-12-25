@@ -152,6 +152,12 @@ pub trait HarnessIo: Send + Sync {
     fn resource_pack(&self) -> Option<std::sync::Arc<blocksmith_render::ResourcePack>> {
         None
     }
+
+    /// Optional shared coordination for GPU work initiated by this frontend.
+    #[cfg(feature = "render")]
+    fn render_lock(&self) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        None
+    }
     /// A tool call is about to execute.
     fn on_tool_call(&self, tool: &str, args: &Value);
     /// A tool call finished; `result` is its summary (or `{"error": ..}`).
@@ -181,6 +187,19 @@ pub trait HarnessIo: Send + Sync {
     fn read_line(&self, prompt: &str) -> Option<String>;
     /// Ask a blocking question and asynchronously wait for user feedback.
     fn request_feedback(&self, question: &str) -> IoFuture<'_, Option<String>>;
+    /// Begin a user-visible yield. Implementations without a resumable user
+    /// channel should return `false`.
+    fn begin_yield(&self, _message: &str) -> bool {
+        false
+    }
+    /// Resolves when the current model stream should be interrupted for yield.
+    fn yield_requested(&self) -> IoFuture<'_, ()> {
+        Box::pin(std::future::pending())
+    }
+    /// Wait for the user response that resumes a yielded agent.
+    fn wait_for_yield_response(&self) -> IoFuture<'_, Option<String>> {
+        Box::pin(async { None })
+    }
     /// Stop the active agent run because required input is unavailable.
     fn cancel_session(&self);
     /// Resolves when the active agent run has been cancelled.
@@ -218,6 +237,8 @@ impl HarnessIo for NullIo {
 pub struct CliIo {
     stdin: Arc<Mutex<std::io::Stdin>>,
     cancellation: SessionCancellation,
+    yield_signal: tokio::sync::Notify,
+    resume_after_yield: bool,
     usage: Mutex<UsageTotals>,
     #[cfg(feature = "render")]
     resource_pack: Option<std::sync::Arc<blocksmith_render::ResourcePack>>,
@@ -228,6 +249,8 @@ impl CliIo {
         CliIo {
             stdin: Arc::new(Mutex::new(std::io::stdin())),
             cancellation: SessionCancellation::default(),
+            yield_signal: tokio::sync::Notify::new(),
+            resume_after_yield: true,
             usage: Mutex::new(UsageTotals::default()),
             #[cfg(feature = "render")]
             resource_pack: None,
@@ -237,6 +260,10 @@ impl CliIo {
     #[cfg(feature = "render")]
     pub fn set_resource_pack(&mut self, pack: blocksmith_render::ResourcePack) {
         self.resource_pack = Some(std::sync::Arc::new(pack));
+    }
+
+    pub fn set_resume_after_yield(&mut self, resume: bool) {
+        self.resume_after_yield = resume;
     }
 }
 
@@ -310,6 +337,34 @@ impl HarnessIo for CliIo {
         })
     }
 
+    fn begin_yield(&self, message: &str) -> bool {
+        eprintln!("Agent yielded: {message}");
+        self.yield_signal.notify_one();
+        true
+    }
+
+    fn yield_requested(&self) -> IoFuture<'_, ()> {
+        Box::pin(self.yield_signal.notified())
+    }
+
+    fn wait_for_yield_response(&self) -> IoFuture<'_, Option<String>> {
+        if !self.resume_after_yield {
+            return Box::pin(async { Some(String::new()) });
+        }
+        eprintln!("Agent is waiting. Enter a response to continue, or leave it blank to finish and save the schematic.");
+        let stdin = self.stdin.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                eprint!("> ");
+                let _ = std::io::stderr().flush();
+                read_stdin_line(&stdin)
+            })
+            .await
+            .ok()
+            .flatten()
+        })
+    }
+
     fn cancel_session(&self) {
         self.cancellation.cancel();
     }
@@ -336,6 +391,17 @@ mod tests {
         let wait = cancellation.cancelled();
         cancellation.cancel();
         wait.await;
+    }
+
+    #[tokio::test]
+    async fn headless_cli_yield_finishes_without_reading_stdin() {
+        let mut cli = CliIo::new();
+        cli.set_resume_after_yield(false);
+        let io: Arc<dyn HarnessIo> = Arc::new(cli);
+
+        assert!(io.begin_yield("Ready."));
+        io.yield_requested().await;
+        assert_eq!(io.wait_for_yield_response().await, Some(String::new()));
     }
 
     #[test]

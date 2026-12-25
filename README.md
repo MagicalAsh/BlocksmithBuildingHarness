@@ -1,13 +1,13 @@
 # Minecraft Build Harness
 
-Minecraft Build Harness turns a written description into a Minecraft build. It asks an AI model to place blocks in a local 3D workspace, shows the work as it happens, and exports the result as a `.litematic` schematic.
+Minecraft Build Harness turns a written description into a Minecraft build. It asks an AI model to place blocks in a local 3D workspace, shows the work as it happens, and lets you save the current result as a `.litematic` schematic.
 
-The harness does **not** connect to or change a running Minecraft world. Open the exported schematic with a compatible Minecraft schematic tool or mod to use it in-game.
+The harness does **not** connect to or change a running Minecraft world. Open a downloaded schematic with a compatible Minecraft schematic tool or mod to use it in-game.
 
 ## What you need
 
 - Rust and Cargo installed so you can build the application from this repository.
-- Access to a chat model through an OpenAI-compatible API endpoint, plus the endpoint URL, API key, and model ID. The model service must support tool/function calls.
+- For model-driven CLI or browser builds, access to a chat model through an OpenAI-compatible API endpoint, plus the endpoint URL, API key, and model ID. The model service must support tool/function calls. MCP-only mode does not require model credentials.
 - For the optional browser preview: a browser with WebGPU enabled and a compatible graphics driver. The browser renderer also needs a one-time WebAssembly build described below.
 
 The examples below use PowerShell on Windows.
@@ -32,7 +32,7 @@ From the repository folder, start an interactive build:
 cargo run
 ```
 
-Enter a description when prompted. The command-line view reports the model's building actions and results. If the agent asks for clarification or pauses for direction, respond in the terminal. The run completes when the agent successfully exports the schematic.
+Enter a description when prompted. The command-line view reports the model's building actions and results. When the agent yields, it has finished its current turn set; enter a response to start another turn set, or leave the response blank to finish and save the schematic to `--output`.
 
 You can also provide the prompt directly:
 
@@ -40,13 +40,13 @@ You can also provide the prompt directly:
 cargo run -- "A small stone cottage with a peaked roof and a garden path"
 ```
 
-For a prompt-file run, create a text file containing the description and pass its path. This mode continues automatically until the run completes or reaches its round limit:
+For a prompt-file run, create a text file containing the description and pass its path. This headless mode automatically saves the current schematic at the first yield or stops with an error if it reaches its round limit first:
 
 ```powershell
 cargo run -- --prompt .\cottage-prompt.txt --output .\cottage.litematic
 ```
 
-The default output path is `build.litematic`. The output is written when the agent successfully completes its export; stopping early or reaching an error/limit may leave no completed output. See [Browser interface](#browser-interface) for how to download an in-progress snapshot instead.
+The default output path is `build.litematic`. The CLI application writes the snapshot after the user ends a yielded run; stopping early or reaching an error/limit may leave no output file. The model has no schematic export tool. See [Browser interface](#browser-interface) to download a snapshot at any time, including while an agent is yielded or still working.
 
 ### Command-line options
 
@@ -54,12 +54,14 @@ The default output path is `build.litematic`. The output is written when the age
 | --- | --- |
 | `--env-file <FILE>` | Load settings from this file instead of `.env`. |
 | `--prompt <FILE>` | Read the initial prompt from a file and run without ordinary between-round prompts. |
-| `--output <PATH>` | Choose the completed schematic's output path. Default: `build.litematic`. |
+| `--output <PATH>` | Choose where the CLI saves the schematic after the user ends a yielded run. Default: `build.litematic`. |
 | `--schematics <DIR>` | Choose the directory used when the agent pastes a schematic by name. Default: `schematics`. |
 | `--max-turns <N>` | Set the maximum model/tool turns per prompt round. Default: `100`. |
 | `--max-rounds <N>` | Set the prompt-round limit. Default: `20` for interactive runs and `6` with `--prompt`. |
-| `--resource-pack <ZIP>` | Select a Java resource-pack ZIP; requires `--features render` or `--features web`. |
+| `--resource-pack <ZIP>` | Select a Java resource-pack ZIP; requires `--features render`, `--features web`, or `--features 'mcp,render'`. |
 | `--web` | Start the browser interface; requires building with `--features web`. |
+| `--mcp` | Start the model-independent Streamable HTTP MCP server; requires building with `--features mcp`. |
+| `--mcp-address <IP:PORT>` | Set the MCP listener address independently of `WEB_PORT`; defaults to `127.0.0.1:8081`. Requires `--mcp`. |
 | `--help` | Print all available options. |
 
 For example, load a separate settings file and choose a different output:
@@ -80,7 +82,7 @@ Build the WebAssembly renderer once before starting the browser interface. Repea
 rustup target add wasm32-unknown-unknown
 cargo install wasm-bindgen-cli --version 0.2.130 --locked
 cargo build -p blocksmith-render-web --target wasm32-unknown-unknown --release
-wasm-bindgen --target web --out-name minecraft_render --out-dir crates\blocksmith-harness\web\renderer target\wasm32-unknown-unknown\release\blocksmith_render_web.wasm
+wasm-bindgen --target web --out-name minecraft_render --out-dir crates\blocksmith-server\web\renderer target\wasm32-unknown-unknown\release\blocksmith_render_web.wasm
 ```
 
 These commands create local renderer files; they are not a Minecraft resource pack.
@@ -98,15 +100,19 @@ $env:WEB_PORT = '8081'
 cargo run --features web -- --web
 ```
 
-The agent waits until you submit a prompt. Use the controls in the page to orbit (drag), pan (right-drag or Shift-drag), and zoom (scroll); focus the world view and use W/A/S/D to move, Shift to descend, and Space to ascend.
+Create a build session or join an existing session by its ID. The browser remembers up to 32 recently visited session IDs in local storage and refreshes their agent lists from the server; session groups in the selector let you return to an agent or open a build to start another agent. You can still use the ID field to join a session from another browser or device. Sessions exist only in server memory and disappear on restart or after 30 minutes idle by default. A running agent, including one waiting for feedback, keeps its session alive. Creating or joining a session, user commands, successful world operations, and agent termination refresh activity; viewing and polling do not.
 
-While a build is running, a submitted prompt queues direction for the next round. If the agent asks a question, submit your answer in the prompt box. **Stop agent** cancels the active run; a later build starts with a fresh world. Model and thinking settings are selected for new builds. Model suggestions may not be available from every provider, but you can enter a model ID manually or leave the field blank to use `MODEL` from your environment.
+Manage agents from multiple sessions with the selector: choosing an agent in another session joins that build and loads its conversation, while agents in the background continue running. Start multiple agents in one session to work on its shared world; each has separate feedback, queued directions, usage, errors, and stop control, and switching sessions does not reset or stop them. Tool calls serialize within a session, but its selected active layer and undo history are shared: another agent may change the layer or undo an edit. Separate sessions have separate harnesses and worlds. Model and thinking settings apply to each new agent. Model suggestions may not be available from every provider, but you can enter a model ID manually or leave the field blank to use `MODEL` from your environment.
+
+Session IDs identify builds, **not security boundaries**. The server binds to loopback only; there is no authentication or persistence. Do not expose it to untrusted networks. Defaults can be changed with `WEB_SESSION_IDLE_SECS` (1800), `WEB_MAX_SESSIONS` (32), and `WEB_MAX_AGENTS_PER_SESSION` (4); all must be positive integers.
+
+Use the controls in the page to orbit (drag), pan (right-drag or Shift-drag), and zoom (scroll); focus the world view and use W/A/S/D to move, Shift to descend, and Space to ascend.
 
 ### Continue from a schematic or save a snapshot
 
-To extend an existing build, upload a `.litematic` file (up to 16 MiB) before starting and describe the changes. The file must contain blocks that fit within the harness's world bounds. The uploaded build is used as a read-only base, and the completed export contains that build and the agent's additions. Continuing an uploaded build requires a model that accepts image input and a working graphics adapter on the server for the initial views.
+To extend an existing build, create a new empty session, upload a `.litematic` file (up to 16 MiB) before starting its first agent, and describe the changes. An established or active session cannot be replaced by an upload. The file must contain blocks that fit within the harness's world bounds. The uploaded build is used as a read-only base, and downloaded snapshots include that base and the agents' additions. Continuing an uploaded build requires a model that accepts image input and a working graphics adapter on the server for the initial views.
 
-**Download current schematic** saves a snapshot of the current preview, including a partial build. It is available after a stop or agent error, but it is not the same as a completed agent export: it does not mark the run complete or write the configured `--output` file. The agent still needs to finish successfully for its configured output to be written.
+**Download current schematic** saves a snapshot of the selected session's current composite world, including a partial build. It is available while an agent is building, after it yields, after a stop, or after an error; downloading does not stop or complete an agent run. Respond to a yielded agent in the prompt box to start another turn set, or start a separate agent in the same session. Web builds do not write model-managed schematic files; download the snapshot to keep a copy.
 
 ## Resource packs and rendering
 
@@ -114,7 +120,31 @@ The browser preview can use a Java Edition resource-pack `.zip` loaded with **Lo
 
 Without a pack, the preview uses flat-colour blocks. Even with a pack, it is a visual approximation and may differ from Minecraft; missing assets fall back to flat colours.
 
-The optional native `render` tool is disabled in the default build. To enable it for a command-line run, use `cargo run --features render`; it requires a working graphics adapter and a model that accepts image input. The browser interface already enables rendering and requires a WebGPU-capable browser; WebGL is not currently supported as a fallback.
+The optional native `render` tool is disabled in the default build. To enable it for a command-line run, use `cargo run --features render`; it requires a working graphics adapter and a model that accepts image input. The browser interface enables native rendering, but requests may fail when a suitable server GPU is unavailable. The browser preview requires WebGPU; WebGL is not currently supported as a fallback.
+
+## MCP server
+
+The optional MCP server uses stateful Streamable HTTP at `http://127.0.0.1:8081/mcp` by default. It is model-independent: MCP-only startup does not construct an agent and does not require `MODEL`, `OPENAI_BASE_URL`, or `OPENAI_API_KEY`.
+
+Build and start MCP by itself:
+
+```powershell
+cargo run --features mcp -- --mcp
+```
+
+To run it alongside the browser server, build both features and pass both flags. The browser remains loopback-only on `WEB_PORT` (default `8080`); MCP uses its separate listener:
+
+```powershell
+cargo run --features 'web,mcp' -- --web --mcp
+```
+
+In VS Code, open **Chat: Open Customizations**, choose **MCP Servers**, select **Add Server**, choose **HTTP**, and enter `http://127.0.0.1:8081/mcp` with a server name. The same endpoint can be configured through the VS Code MCP Servers UI. After connecting, call `create_build_session` to create a build or `join_session` with a saved session ID. Browser-created sessions can be joined from MCP, and MCP-created sessions can be opened in the browser in the same process. A newly connected MCP transport must call `join_session` again; a transport remains bound to one build and cannot switch builds.
+
+Builds are in-memory and isolated per build ID. They expire after 30 minutes without explicit create/join or successful tool activity by default; MCP initialization and tool discovery do not refresh build activity. MCP transports independently expire after 30 minutes idle, with a default maximum of 128 concurrent transport sessions. Build limits remain 32 sessions and 4 browser agents per build by default. Override build limits with `WEB_SESSION_IDLE_SECS`, `WEB_MAX_SESSIONS`, and `WEB_MAX_AGENTS_PER_SESSION`; MCP transport limits can be changed with `MCP_SESSION_IDLE_SECS` and `MCP_MAX_TRANSPORT_SESSIONS`. The default MCP request-body limit is 1 MiB.
+
+MCP access has **no authentication, authorization, TLS, or persistence**. Session IDs identify builds but are not credentials. The default listener is loopback-only; do not bind MCP to an untrusted network. For example, `--mcp-address 0.0.0.0:8081` exposes the unsecured MCP service to remote hosts and prints a prominent warning; it does not change the browser listener. Use MCP only on trusted networks. Browser schematic upload/download remains available, but MCP schematic import/export tools (including `paste` and `export_litematic`) are intentionally deferred; MCP also does not expose `request_feedback`.
+
+The MCP `render` tool is omitted unless rendering is compiled. Enable it with `cargo run --features 'mcp,render' -- --mcp`; it returns text and PNG image content and requires a working server-side graphics adapter. Rendering dimensions are limited to `16..=1024` per side and 786,432 pixels total. VS Code connection steps are documented here, but a manual VS Code connection smoke test has not been performed.
 
 ## Troubleshooting
 
@@ -122,7 +152,9 @@ The optional native `render` tool is disabled in the default build. To enable it
 - **Provider or model errors:** verify the endpoint URL, API key, and model ID with your provider. Tool calling and, for schematic continuation or the `render` tool, image input must be supported by the selected model/provider.
 - **Browser renderer not found:** run the WebAssembly build steps above, then restart the browser interface.
 - **Browser preview does not start:** use a browser and graphics driver that support WebGPU; WebGL fallback is unavailable.
-- **No completed output file:** check the terminal or browser build log for an error or round limit. A browser snapshot can preserve the current partial build, but does not complete the run.
+- **No CLI output file:** check the terminal log for an error or round limit. Interactive CLI runs save after a blank response to a yield; headless prompt-file runs save at the first yield. Browser builds are saved with **Download current schematic**.
+
+The `blocksmith-harness` library runs independently of the web server. `blocksmith-cli` supplies the command-line launcher, and `blocksmith-server` owns web hosting and in-memory sessions. The server's `mcp` feature uses `blocksmith-world-manager` directly and does not compile `blocksmith-harness`; its `web` feature enables the harness for model-driven agents. The `blocksmith-cli` package still depends directly on the harness for its standalone CLI mode, so building that binary with `mcp` does not remove its harness dependency.
 
 Model usage and cost information may be shown during a run. Cost figures are estimates and can differ from the amount billed by your provider.
 

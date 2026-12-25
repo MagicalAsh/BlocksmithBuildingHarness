@@ -44,7 +44,7 @@ fn find_tool<'a>(tools: &'a [rig::tool::DynamicTool], name: &str) -> &'a rig::to
 }
 
 #[tokio::test]
-async fn harness_tool_order_keeps_feedback_and_path_schemas_outside_shared_registry() {
+async fn harness_tool_order_exposes_yield_but_not_schematic_export() {
     let world = shared_world(World::new());
     let io: Arc<dyn blocksmith_harness::HarnessIo> = Arc::new(NullIo::default());
     let tools = all_tools(&world, &io);
@@ -55,6 +55,8 @@ async fn harness_tool_order_keeps_feedback_and_path_schemas_outside_shared_regis
 
     assert_eq!(names, tool_names());
     assert_eq!(names.first().map(String::as_str), Some("request_feedback"));
+    assert_eq!(names.get(1).map(String::as_str), Some("yield"));
+    assert!(!names.iter().any(|name| name == "export_litematic"));
     #[cfg(feature = "render")]
     assert!(names.iter().any(|name| name == "render"));
     #[cfg(not(feature = "render"))]
@@ -78,39 +80,6 @@ async fn paste_adapter_reads_configured_schematic_path_and_applies_bytes() {
         .unwrap();
     assert_eq!(world.lock().unwrap().count("stone").unwrap()["count"], 1);
     std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[tokio::test]
-async fn export_adapter_writes_file_and_marks_only_successful_path() {
-    let path = temp_path("out.litematic");
-    let world = shared_world(World::new());
-    world.lock().unwrap().place("stone", [1, 2, 3]).unwrap();
-    let io: Arc<dyn blocksmith_harness::HarnessIo> = Arc::new(NullIo::default());
-    let tools = all_tools(&world, &io);
-
-    find_tool(&tools, "export_litematic")
-        .run(json!({"path": path.to_string_lossy()}))
-        .await
-        .unwrap();
-    let bytes = std::fs::read(&path).unwrap();
-    assert!(!bytes.is_empty());
-    assert_eq!(world.lock().unwrap().exported_path(), Some(path.as_path()));
-    std::fs::remove_file(path).unwrap();
-}
-
-#[tokio::test]
-async fn failed_path_export_does_not_mark_world_exported() {
-    let path = PathBuf::from("Z:\\invalid-root\\output.litematic");
-    let world = shared_world(World::new());
-    world.lock().unwrap().place("stone", [0, 0, 0]).unwrap();
-    let io: Arc<dyn blocksmith_harness::HarnessIo> = Arc::new(NullIo::default());
-    let tools = all_tools(&world, &io);
-
-    assert!(find_tool(&tools, "export_litematic")
-        .run(json!({"path": path.to_string_lossy()}))
-        .await
-        .is_err());
-    assert!(world.lock().unwrap().exported_path().is_none());
 }
 
 #[test]

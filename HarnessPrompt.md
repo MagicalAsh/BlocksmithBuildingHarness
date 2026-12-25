@@ -135,10 +135,6 @@ not any individual layer.
   Transforms are applied first (relative to the schematic's local origin),
   then the schematic is translated so its min corner lands at `dest_pos`.
   Returns: `{"tool": "paste", "blocks_added": N, "bounds": [...]}`.
-- **`export_litematic(path)`** — Serialize the current world (the composite
-  of enabled layers) to a valid `.litematic` file (gzip-compressed NBT).
-  This is the deliverable format — the file must load in Minecraft via World
-  Edit / the Litematic mod.
 - **`validate()`** — Check every layer for blocks outside world bounds and
   invalid IDs. Returns `{ok, errors, warnings}`. Also emit a **warning** (not
   an error) if any `barrier` blocks remain in the composite — that
@@ -149,6 +145,18 @@ not any individual layer.
   the call touched (not a full world snapshot). Query tools and `undo`
   itself are not recorded. `undo` on an empty history returns an error,
   not a crash.
+
+## Session controls and schematic saving
+
+- **`yield(message)`** — Finish the current agentic turn set and wait for the
+  user's next instruction. After the user responds, continue from the same
+  world and conversation with a fresh turn budget. Use this after validating
+  the requested changes; the user can download a schematic snapshot from the
+  web interface. This is separate from `request_feedback(question)`, which is
+  only for a necessary ambiguity that blocks correct work.
+- Schematic files are saved by the application, not by a model tool. The
+  browser's download control snapshots the current composite world; the CLI
+  writes its configured output after the user ends a yielded run.
 
 ### Placement primitives
 
@@ -240,10 +248,6 @@ not any individual layer.
   Transforms are applied first (relative to the schematic's local origin),
   then the schematic is translated so its min corner lands at `dest_pos`.
   Returns: `{"tool": "paste", "blocks_added": N, "bounds": [...]}`.
-- **`export_litematic(path)`** — Serialize the current world (the composite
-  of enabled layers) to a valid `.litematic` file (gzip-compressed NBT).
-  This is the deliverable format — the file must load in Minecraft via World
-  Edit / the Litematic mod.
 - **`validate()`** — Check every layer for blocks outside world bounds and
   invalid IDs. Returns `{ok, errors, warnings}`. Also emit a **warning** (not
   an error) if any `barrier` blocks remain in the composite — that
@@ -415,8 +419,8 @@ exported files must be valid gzip NBT and paste back identically.
 2. Block ID list — the block enum in a machine-readable data file or
    language constant.
 3. Litematic support — either a thin wrapper around a chosen library, or a
-   self-contained NBT reader/writer module used by `export_litematic` and
-   `paste`.
+   self-contained NBT reader/writer module used by application snapshot
+   saving and `paste`.
 4. Tests — covering: fill bounds rejection, shell correctness (hollow
    interior), mirror symmetry, copy translation, move (source cleared,
    destination filled, overlap case), line and slope correctness (slope
@@ -432,7 +436,8 @@ exported files must be valid gzip NBT and paste back identically.
    litematic round-trip (export to a file → paste back into
    a fresh world → identical world state).
 5. `README.md` — how to run the tests and a short example session showing
-   the tool-call sequence for building a small house and exporting it.
+   the tool-call sequence for building a small house, yielding, and saving a
+   snapshot through the application.
 6. (Optional) Render module — a separate file implementing `render()` for
    vision-capable models. Only build this if you target VLMs; skip it
    otherwise. Keep it out of the main harness module either way.
@@ -453,7 +458,7 @@ fill("oak_planks", (-6, 5, -6), (6, 5, 6))  # roof
 replace_weighted({"cobblestone": 60, "mossy_cobblestone": 40},
                  (-6, 0, -6), (6, 0, 6), "stone", seed=7)  # weathered foundation
 validate()                                       # -> {"ok": true, "errors": []}
-export_litematic("house.litematic")              # playable in Minecraft
+yield("The house is ready for review.")          # user saves a snapshot
 ```
 
 ## Acceptance criteria
@@ -463,9 +468,9 @@ export_litematic("house.litematic")              # playable in Minecraft
 - No tool can produce an invalid world state: every mutation is bounds-checked
   and ID-checked before applying.
 - The example session above runs without errors and `validate()` returns ok.
-- `export_litematic` produces a file that is valid gzip NBT, and pasting it
-  back into a fresh world reproduces the identical block state (round-trip
-  test).
+- Application snapshot saving produces a file that is valid gzip NBT, and
+  pasting it back into a fresh world reproduces the identical block state
+  (round-trip test).
 - Code is readable and commented enough that a second agent could extend the
   primitive set later.
 

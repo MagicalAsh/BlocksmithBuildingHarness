@@ -35,6 +35,152 @@
   const resourcePackInput = document.querySelector('#resource-pack-file');
   const resourcePackStatus = document.querySelector('#resource-pack-status');
   const clearResourcePack = document.querySelector('#clear-resource-pack');
+  const sessionInput = document.querySelector('#session-id');
+  const copySessionButton = document.querySelector('#copy-session-id');
+  const sessionStatus = document.querySelector('#session-status');
+  const joinSessionButton = document.querySelector('#join-session');
+  const agentSelect = document.querySelector('#agent-select');
+  const directionsBox = document.querySelector('#directions');
+
+  const newSessionAction = '__new_session__';
+  const knownSessionsStorageKey = 'blocksmith.knownSessions';
+  const sessionRecords = new Map();
+  const knownSessionIds = [];
+  let sessionId = '';
+  let agentId = '';
+  let sessionGeneration = 0;
+  let agentGeneration = 0;
+  let sessionRequestSequence = 0;
+  let sessionPending = false;
+  let sessionExpired = false;
+  const sessionPath = id => `/api/sessions/${encodeURIComponent(id)}`;
+  const agentPath = (session, agent) => `${sessionPath(session)}/agents/${encodeURIComponent(agent)}`;
+  const agentSelection = (session, agent) => `agent:${encodeURIComponent(JSON.stringify([session, agent]))}`;
+  const sessionSelection = session => `session:${encodeURIComponent(session)}`;
+  const current = (session, agent) => session === sessionGeneration && agent === agentGeneration;
+
+  function getSessionRecord(id) {
+    let record = sessionRecords.get(id);
+    if (!record) {
+      record = { agents: [], expired: false, loaded: false, refreshSequence: 0 };
+      sessionRecords.set(id, record);
+    }
+    return record;
+  }
+
+  function saveKnownSessionIds() {
+    try {
+      window.localStorage.setItem(knownSessionsStorageKey, JSON.stringify(knownSessionIds));
+    } catch {
+      // Session switching remains available for this page when browser storage is disabled.
+    }
+  }
+
+  function rememberSession(id) {
+    const previousIndex = knownSessionIds.indexOf(id);
+    if (previousIndex >= 0) knownSessionIds.splice(previousIndex, 1);
+    knownSessionIds.push(id);
+    while (knownSessionIds.length > 32) {
+      const forgotten = knownSessionIds.shift();
+      if (forgotten !== sessionId) sessionRecords.delete(forgotten);
+    }
+    getSessionRecord(id);
+    saveKnownSessionIds();
+    renderAgentSelector();
+  }
+
+  function loadKnownSessions() {
+    try {
+      const stored = JSON.parse(window.localStorage.getItem(knownSessionsStorageKey) || '[]');
+      if (!Array.isArray(stored)) return;
+      for (const id of stored) {
+        if (typeof id === 'string' && id.trim() && !knownSessionIds.includes(id)) {
+          knownSessionIds.push(id);
+          getSessionRecord(id);
+        }
+      }
+      while (knownSessionIds.length > 32) {
+        const forgotten = knownSessionIds.shift();
+        sessionRecords.delete(forgotten);
+      }
+    } catch {
+      // A malformed or unavailable browser storage entry does not block the current session.
+    }
+  }
+
+  function updateSessionSummary(id, state) {
+    const record = getSessionRecord(id);
+    record.refreshSequence++;
+    record.loaded = true;
+    record.expired = false;
+    record.agents = Array.isArray(state.agents) ? state.agents : [];
+    renderAgentSelector();
+  }
+
+  function renderAgentSelector() {
+    const options = document.createDocumentFragment();
+    const newAgent = document.createElement('option');
+    newAgent.value = '';
+    newAgent.textContent = '+ New agent in this session';
+    options.append(newAgent);
+    const newSession = document.createElement('option');
+    newSession.value = newSessionAction;
+    newSession.textContent = '+ New session';
+    options.append(newSession);
+
+    for (const id of knownSessionIds) {
+      const record = getSessionRecord(id);
+      const group = document.createElement('optgroup');
+      const shortId = id.length > 12 ? `${id.slice(0, 8)}…${id.slice(-3)}` : id;
+      group.label = `Session ${shortId}${id === sessionId ? ' · current' : ''}${record.expired ? ' · expired' : ''}`;
+
+      if (id !== sessionId) {
+        const open = document.createElement('option');
+        open.value = sessionSelection(id);
+        open.textContent = record.expired ? 'Session expired' : 'Open this session';
+        open.disabled = record.expired;
+        group.append(open);
+      }
+      if (!record.agents.length) {
+        const empty = document.createElement('option');
+        empty.disabled = true;
+        empty.textContent = record.expired ? 'No active agents' : record.loaded ? 'No agents yet' : 'Checking agents…';
+        group.append(empty);
+      }
+      for (const agent of [...record.agents].sort((a, b) => a.agent_id.localeCompare(b.agent_id))) {
+        const option = document.createElement('option');
+        option.value = agentSelection(id, agent.agent_id);
+        option.textContent = `${agent.agent_id} · ${agent.phase}${agent.error ? ' · error' : ''}`;
+        option.disabled = record.expired;
+        group.append(option);
+      }
+      options.append(group);
+    }
+
+    agentSelect.replaceChildren(options);
+    agentSelect.value = agentId && sessionId ? agentSelection(sessionId, agentId) : '';
+  }
+
+  function decodeSelection(value) {
+    if (value.startsWith('agent:')) {
+      try {
+        const target = JSON.parse(decodeURIComponent(value.slice('agent:'.length)));
+        if (Array.isArray(target) && target.length === 2 && target.every(item => typeof item === 'string')) {
+          return { kind: 'agent', session: target[0], agent: target[1] };
+        }
+      } catch {
+        return null;
+      }
+    }
+    if (value.startsWith('session:')) {
+      try {
+        return { kind: 'session', session: decodeURIComponent(value.slice('session:'.length)) };
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
 
   const defaultTemperature = 0.2;
   const view = { target: [0, 5, 0], yaw: 44, pitch: -32, distance: 34 };
@@ -76,6 +222,20 @@
     return (error && error.message) || (typeof error === 'string' && error) || fallback;
   }
 
+  function updateSendButton() {
+    sendButton.disabled = sessionPending || !sessionId || sessionExpired || runStopping || promptBusy
+      || (Boolean(agentId) && !agentRunning);
+  }
+
+  function updateSessionControls() {
+    const disabled = sessionPending || promptBusy;
+    joinSessionButton.disabled = disabled;
+    sessionInput.disabled = disabled;
+    agentSelect.disabled = disabled;
+    copySessionButton.disabled = disabled || !sessionInput.value.trim();
+    updateSendButton();
+  }
+
   function activateInputTab(tab, focus = false) {
     for (const inputTab of inputTabs) {
       const selected = inputTab === tab;
@@ -98,7 +258,7 @@
   }
 
   function updateSchematicControls() {
-    const disabled = agentRunning || promptBusy;
+    const disabled = !sessionId || sessionExpired || Boolean(agentId) || promptBusy;
     uploadSchematic.disabled = disabled;
     clearSchematic.disabled = disabled;
   }
@@ -322,7 +482,9 @@
   async function checkResponse(response, fallback) {
     if (response.ok) return;
     const body = await response.json().catch(() => ({}));
-    throw new Error(body.error || `${fallback} (${response.status})`);
+    const error = new Error(body.error || `${fallback} (${response.status})`);
+    error.status = response.status;
+    throw error;
   }
 
   function queuePackChange(action) {
@@ -378,6 +540,7 @@
         method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: bytes,
       });
       await checkResponse(response, 'Resource pack upload failed');
+      if (sequence !== packSequence) return;
       module.set_resource_pack(bytes);
       updateResourcePack(file.name || 'Resource pack', sequence);
     });
@@ -389,13 +552,14 @@
         method: 'DELETE', headers: { 'X-Requested-With': 'MinecraftBuildHarness' },
       });
       await checkResponse(response, 'Resource pack removal failed');
+      if (sequence !== packSequence) return;
       module.clear_resource_pack();
       updateResourcePack('', sequence);
     });
   });
 
   function scheduleSceneFetch(delay = 0) {
-    if (schematicPreviewPending || schematicPreviewActive) return;
+    if (!sessionId || sessionExpired || schematicPreviewPending || schematicPreviewActive) return;
     if (sceneBusy) {
       scenePending = true;
       return;
@@ -405,14 +569,18 @@
   }
 
   async function fetchScene() {
-    if (sceneBusy || !renderer || schematicPreviewPending || schematicPreviewActive) return;
+    if (!sessionId || sessionExpired || sceneBusy || !renderer || schematicPreviewPending || schematicPreviewActive) return;
     sceneBusy = true;
     scenePending = false;
     const sequence = sceneFetchSequence;
+    const session = sessionGeneration;
+    const agent = agentGeneration;
+    const id = sessionId;
     try {
-      const response = await fetch('/api/scene', { cache: 'no-store' });
+      const response = await fetch(`${sessionPath(id)}/scene`, { cache: 'no-store' });
       await checkResponse(response, 'Scene request failed');
       const scene = await response.json();
+      if (!current(session, agent)) return;
       if (!Number.isSafeInteger(scene.revision) || !Array.isArray(scene.voxels)) {
         throw new Error('The server returned an invalid scene snapshot.');
       }
@@ -428,6 +596,7 @@
       }
       clearRenderError();
     } catch (error) {
+      if (!current(session, agent)) return;
       if (sequence === sceneFetchSequence && !schematicPreviewPending && !schematicPreviewActive) {
         setRenderError(errorText(error, 'The world snapshot could not be loaded.'));
         sceneRetryTimer = window.setTimeout(fetchScene, 1400);
@@ -435,6 +604,7 @@
         scenePending = true;
       }
     } finally {
+      if (!current(session, agent)) return;
       sceneBusy = false;
       if (scenePending) scheduleSceneFetch(80);
     }
@@ -664,16 +834,20 @@
   }
 
   async function toggleHighlight(eventId) {
+    if (!sessionId || !agentId) return;
     if (highlightedEvent === eventId) {
       clearHighlight();
       return;
     }
     const sequence = ++highlightSequence;
+    const session = sessionGeneration;
+    const agent = agentGeneration;
+    const path = agentPath(sessionId, agentId);
     highlightedEvent = eventId;
     if (renderer) renderer.set_highlights('[]');
     updateHighlightButtons();
     try {
-      const response = await fetch(`/api/events/${eventId}/affected`, { cache: 'no-store' });
+      const response = await fetch(`${path}/events/${encodeURIComponent(eventId)}/affected`, { cache: 'no-store' });
       await checkResponse(response, 'Could not load affected positions');
       const positions = await response.json();
       if (!Array.isArray(positions) || !positions.every(item => Array.isArray(item.pos) &&
@@ -681,10 +855,10 @@
         throw new Error('The server returned invalid affected positions.');
       }
       const module = await rendererReady;
-      if (sequence !== highlightSequence) return;
+      if (!current(session, agent) || sequence !== highlightSequence) return;
       module.set_highlights(JSON.stringify(positions.map(item => item.pos)));
     } catch (error) {
-      if (sequence !== highlightSequence) return;
+      if (!current(session, agent) || sequence !== highlightSequence) return;
       clearHighlight();
       setRenderError(errorText(error, 'Could not highlight affected positions.'));
     }
@@ -714,7 +888,6 @@
 
   function toolTipClasses(name, result) {
     if (result && isToolError(result.response)) return ['tip-red'];
-    if (name === 'export_litematic') return ['tip-export'];
     if (name === 'validate') return [`tip-${validationTipState(result)}`];
     if (name === 'undo') return ['tip-orange'];
     if (name.startsWith('layer_') || name === 'clear_layer' || name === 'copy_layer') return ['tip-layer'];
@@ -769,7 +942,7 @@
   }
 
   function showEvents(events) {
-    const signature = JSON.stringify(events.map(event => [event.id, event.kind, event.message, event.affected]));
+    const signature = JSON.stringify(events);
     if (signature === latestEventsSignature) return;
     latestEventsSignature = signature;
     if (highlightedEvent !== null && !events.some(event => event.id === highlightedEvent)) clearHighlight();
@@ -794,10 +967,23 @@
     if (wasAtBottom) eventsBox.scrollTop = eventsBox.scrollHeight;
   }
 
-  function displayState(state) {
+  function displaySessionState(state) {
     connection.classList.add('connected');
     connection.innerHTML = '<i></i> Connected';
     blockCount.textContent = state.block_count.toLocaleString();
+    download.classList.toggle('disabled', !state.download_ready);
+    download.setAttribute('aria-disabled', String(!state.download_ready));
+    updateSessionSummary(sessionId, state);
+    if (Number.isSafeInteger(state.pack_revision) && state.pack_revision !== serverPackRevision) {
+      loadServerDefaultPack(state.pack_revision);
+    }
+    if (state.revision > latestRevision) {
+      latestRevision = state.revision;
+      scheduleSceneFetch();
+    }
+  }
+
+  function displayAgentState(state) {
     const usage = state.usage;
     if (!usage || !usage.requests) {
       usageStatus.textContent = 'No model usage yet';
@@ -824,60 +1010,262 @@
     previousFeedbackQuestion = question;
     feedbackQuestion.hidden = !question;
     feedbackQuestion.textContent = question;
+    directionsBox.replaceChildren();
+    const directions = Array.isArray(state.directions) ? state.directions : [];
+    directionsBox.hidden = !directions.length;
+    if (directions.length) {
+      const heading = document.createElement('strong');
+      heading.textContent = 'Queued directions';
+      directionsBox.append(heading);
+      for (const direction of directions) {
+        const item = document.createElement('p');
+        item.textContent = direction;
+        directionsBox.append(item);
+      }
+    }
     runStopping = state.phase === 'stopping';
-    agentRunning = state.running;
+    const agentYielded = state.phase === 'yielded';
+    agentRunning = state.phase === 'running' || state.phase === 'starting' || agentYielded;
     updateSchematicControls();
-    stopButton.hidden = !state.running;
-    uploadSchematic.hidden = state.running;
+    stopButton.hidden = !agentRunning && !runStopping;
+    uploadSchematic.hidden = Boolean(agentId);
     stopButton.disabled = runStopping || stopBusy;
     stopButton.textContent = runStopping ? 'Stopping…' : 'Stop agent';
-    sendButton.disabled = runStopping || promptBusy;
+    updateSendButton();
     phasePill.className = `phase-pill ${state.phase}`;
-    const labels = { idle: 'Waiting', running: question ? 'Feedback needed' : 'Building', stopping: 'Stopping', stopped: 'Stopped', completed: 'Complete', error: 'Needs attention' };
-    phasePill.innerHTML = `<i></i> ${labels[state.phase] || state.phase}`;
+    const labels = { idle: 'Waiting', starting: 'Starting', running: question ? 'Feedback needed' : 'Building', yielded: 'Finished for now', stopping: 'Stopping', stopped: 'Stopped', completed: 'Complete', error: 'Needs attention' };
+    const dot = document.createElement('i');
+    phasePill.replaceChildren(dot, document.createTextNode(` ${labels[state.phase] || state.phase}`));
     promptLabel.textContent = question ? 'YOUR FEEDBACK'
+      : agentYielded ? 'YOUR RESPONSE TO CONTINUE'
       : schematicFile.files && schematicFile.files.length ? 'DESCRIBE YOUR COMPLETION' : 'DESCRIBE YOUR BUILD';
     sendLabel.textContent = question ? 'Send feedback'
-      : state.running ? 'Send direction'
-        : 'Start building';
-    download.classList.toggle('disabled', !state.download_ready);
-    download.setAttribute('aria-disabled', String(!state.download_ready));
-    if (state.completed) document.querySelector('#world-name').textContent = 'Build complete';
+      : agentYielded ? 'Continue agent' : agentRunning ? 'Send direction'
+        : agentId ? 'Agent finished' : 'Start agent in this session';
+    if (state.phase === 'completed') document.querySelector('#world-name').textContent = 'Build complete';
     else if (state.phase === 'stopping') document.querySelector('#world-name').textContent = 'Stopping agent';
     else if (state.phase === 'stopped') document.querySelector('#world-name').textContent = 'Build stopped';
+    else if (agentYielded) document.querySelector('#world-name').textContent = 'Agent finished for now';
     else if (question) document.querySelector('#world-name').textContent = 'Waiting for feedback';
-    else if (state.running) document.querySelector('#world-name').textContent = 'Agent at work';
+    else if (agentRunning) document.querySelector('#world-name').textContent = 'Agent at work';
     else document.querySelector('#world-name').textContent = 'Untitled build';
     if (state.error) {
       formError.textContent = state.error;
+      formError.dataset.kind = 'run';
     } else if (formError.dataset.kind === 'run') {
       formError.textContent = '';
       delete formError.dataset.kind;
     }
-    showEvents(state.events);
-    if (Number.isSafeInteger(state.pack_revision) && state.pack_revision !== serverPackRevision) {
-      loadServerDefaultPack(state.pack_revision);
-    }
-    if (state.revision > latestRevision) {
-      latestRevision = state.revision;
-      scheduleSceneFetch();
-    }
+    showEvents(state.events || []);
   }
 
   async function pollState() {
-    if (pollBusy) return;
+    if (!sessionId || sessionExpired || pollBusy) return;
     pollBusy = true;
+    const session = sessionGeneration;
+    const agent = agentGeneration;
+    const id = sessionId;
+    const selected = agentId;
     try {
-      const response = await fetch('/api/state', { cache: 'no-store' });
+      const response = await fetch(`${sessionPath(id)}/state`, { cache: 'no-store' });
+      if (response.status === 404 && current(session, agent)) {
+        sessionExpired = true;
+        const record = getSessionRecord(id);
+        record.expired = true;
+        record.loaded = true;
+        record.refreshSequence++;
+        renderAgentSelector();
+        sessionGeneration++;
+        pollBusy = false;
+        sceneBusy = false;
+        schematicPreviewSequence++;
+        sceneFetchSequence++;
+        clearTimeout(sceneRetryTimer);
+        clearHighlight();
+        sessionStatus.textContent = 'Session not found or expired. Create a new session or join another.';
+        sessionStatus.classList.add('error');
+        connection.classList.remove('connected');
+        connection.innerHTML = '<i></i> Session expired';
+        updateSessionControls();
+        stopButton.disabled = true;
+        download.classList.add('disabled');
+        download.setAttribute('aria-disabled', 'true');
+        updateSchematicControls();
+        return;
+      }
       await checkResponse(response, 'Status request failed');
-      displayState(await response.json());
+      const state = await response.json();
+      if (!current(session, agent)) return;
+      displaySessionState(state);
+      if (selected) {
+        const eventsResponse = await fetch(`${agentPath(id, selected)}/events`, { cache: 'no-store' });
+        await checkResponse(eventsResponse, 'Agent status request failed');
+        const events = await eventsResponse.json();
+        if (!current(session, agent)) return;
+        displayAgentState(events);
+      } else {
+        displayAgentState({ phase: 'idle', events: [], directions: [] });
+      }
     } catch (error) {
+      if (!current(session, agent)) return;
       connection.classList.remove('connected');
       connection.innerHTML = '<i></i> Reconnecting';
+      if (selected) formError.textContent = errorText(error, 'Could not load agent status.');
     } finally {
+      if (!current(session, agent)) return;
       pollBusy = false;
     }
   }
+
+  async function refreshKnownSessions() {
+    const ids = knownSessionIds.filter(id => id !== sessionId);
+    await Promise.all(ids.map(async id => {
+      const record = getSessionRecord(id);
+      const sequence = ++record.refreshSequence;
+      try {
+        const response = await fetch(`${sessionPath(id)}/state`, { cache: 'no-store' });
+        if (sequence !== record.refreshSequence) return;
+        if (response.status === 404) {
+          record.expired = true;
+          record.loaded = true;
+          renderAgentSelector();
+          return;
+        }
+        await checkResponse(response, 'Session status request failed');
+        const state = await response.json();
+        if (sequence === record.refreshSequence) updateSessionSummary(id, state);
+      } catch {
+        // Keep the last known summary so a temporary network failure does not hide agents.
+      }
+    }));
+  }
+
+  function selectAgent(id) {
+    agentGeneration++;
+    agentId = id;
+    pollBusy = false;
+    sceneBusy = false;
+    promptBusy = false;
+    stopBusy = false;
+    runStopping = false;
+    previousFeedbackQuestion = '';
+    latestEventsSignature = '';
+    clearHighlight();
+    schematicFile.value = '';
+    updateSchematicSelection();
+    restoreLiveScene();
+    promptBox.value = '';
+    formError.textContent = '';
+    delete formError.dataset.kind;
+    displayAgentState({ phase: 'idle', events: [], directions: [] });
+    renderAgentSelector();
+    updateSessionControls();
+    if (agentId) sendButton.disabled = true;
+    pollState();
+  }
+
+  async function openSession(id = '', targetAgent = null) {
+    if (sessionPending || promptBusy) return;
+    const previousSessionId = sessionId;
+    const previousAgentId = agentId;
+    const sequence = ++sessionRequestSequence;
+    sessionPending = true;
+    updateSessionControls();
+    sessionStatus.classList.remove('error');
+    sessionStatus.textContent = id ? 'Joining session…' : 'Creating session…';
+    try {
+      const response = await fetch(id ? `${sessionPath(id)}/join` : '/api/sessions', { method: 'POST' });
+      await checkResponse(response, 'Could not open session');
+      const body = await response.json();
+      if (sequence !== sessionRequestSequence) return;
+      if (typeof body.session_id !== 'string' || !body.session_id) throw new Error('Invalid session ID returned by server.');
+      sessionGeneration++;
+      sessionId = body.session_id;
+      sessionExpired = false;
+      rememberSession(sessionId);
+      sessionInput.value = sessionId;
+      sessionStatus.textContent = `Session ${sessionId} · Share this ID to collaborate. Choose a session group below to return to its agents.`;
+      const selectedAgent = targetAgent === null && sessionId === previousSessionId ? previousAgentId : (targetAgent || '');
+      agentId = '';
+      latestRevision = -1;
+      sceneRevision = -1;
+      blockCount.textContent = '0';
+      download.href = `${sessionPath(sessionId)}/download`;
+      download.classList.add('disabled');
+      download.setAttribute('aria-disabled', 'true');
+      renderMessage.classList.remove('hidden');
+      if (renderer) renderer.set_scene(JSON.stringify({ voxels: [] }));
+      clearRenderError();
+      const url = new URL(window.location.href);
+      url.searchParams.set('session', sessionId);
+      window.history.replaceState(null, '', url);
+      selectAgent(selectedAgent);
+      refreshKnownSessions();
+    } catch (error) {
+      if (sequence !== sessionRequestSequence) return;
+      if (id && error.status === 404) {
+        const record = getSessionRecord(id);
+        record.expired = true;
+        record.loaded = true;
+        record.refreshSequence++;
+      }
+      renderAgentSelector();
+      sessionStatus.classList.add('error');
+      const message = error.status === 404
+        ? 'Session not found or expired. Check the ID or create a new session.'
+        : errorText(error, 'Could not open session.');
+      sessionStatus.textContent = sessionId && !sessionExpired ? `${message} Still in session ${sessionId}.` : message;
+    } finally {
+      if (sequence === sessionRequestSequence) {
+        sessionPending = false;
+        updateSessionControls();
+      }
+    }
+  }
+
+  joinSessionButton.addEventListener('click', () => {
+    const id = sessionInput.value.trim();
+    if (id) openSession(id);
+    else {
+      sessionStatus.classList.add('error');
+      sessionStatus.textContent = 'Enter a session ID to join.';
+    }
+  });
+  agentSelect.addEventListener('change', () => {
+    const value = agentSelect.value;
+    if (value === newSessionAction) {
+      renderAgentSelector();
+      openSession();
+      return;
+    }
+    const target = decodeSelection(value);
+    if (!target) {
+      selectAgent('');
+    } else if (target.kind === 'session') {
+      openSession(target.session);
+    } else if (target.session === sessionId) {
+      selectAgent(target.agent);
+    } else {
+      openSession(target.session, target.agent);
+    }
+  });
+  copySessionButton.addEventListener('click', async () => {
+    const id = sessionInput.value.trim();
+    if (!id || !navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+      sessionStatus.classList.add('error');
+      sessionStatus.textContent = 'Clipboard access is unavailable. Select the session ID and copy it manually.';
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(id);
+      sessionStatus.classList.remove('error');
+      sessionStatus.textContent = 'Session ID copied to clipboard.';
+    } catch {
+      sessionStatus.classList.add('error');
+      sessionStatus.textContent = 'Could not copy the session ID. Select it and copy it manually.';
+    }
+  });
+  sessionInput.addEventListener('input', updateSessionControls);
 
   for (const [index, tab] of inputTabs.entries()) {
     tab.addEventListener('click', () => activateInputTab(tab));
@@ -915,7 +1303,7 @@
 
   form.addEventListener('submit', async event => {
     event.preventDefault();
-    if (runStopping) return;
+    if (!sessionId || sessionPending || sessionExpired || promptBusy || runStopping || (agentId && !agentRunning)) return;
     formError.textContent = '';
     const prompt = promptBox.value.trim();
     if (!prompt) {
@@ -925,7 +1313,8 @@
       return;
     }
     const selectedSchematic = schematicFile.files && schematicFile.files[0];
-    const startingCompletion = !agentRunning && Boolean(selectedSchematic);
+    const starting = !agentId;
+    const startingCompletion = starting && Boolean(selectedSchematic);
     if (startingCompletion && imageInputSupported.checked === false && !imageInputSupported.indeterminate) {
       formError.textContent = 'The selected model does not support image input. Choose a vision-capable model in Model settings.';
       activateInputTab(inputTabs[1]);
@@ -946,8 +1335,12 @@
       }
     }
     promptBusy = true;
-    sendButton.disabled = true;
+    updateSessionControls();
     updateSchematicControls();
+    const session = sessionGeneration;
+    const agent = agentGeneration;
+    const id = sessionId;
+    const selected = agentId;
     try {
       let response;
       if (startingCompletion) {
@@ -957,9 +1350,9 @@
         data.append('temperature', temperature.disabled ? '' : String(Number(temperature.value)));
         data.append('model', modelInput.value.trim());
         data.append('schematic', selectedSchematic, selectedSchematic.name);
-        response = await fetch('/api/completion', { method: 'POST', body: data });
+        response = await fetch(`${sessionPath(id)}/completion`, { method: 'POST', body: data });
       } else {
-        response = await fetch('/api/prompt', {
+        response = await fetch(starting ? `${sessionPath(id)}/agents` : `${agentPath(id, selected)}/prompt`, {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             prompt,
@@ -971,41 +1364,61 @@
       }
       await checkResponse(response, 'Could not send prompt');
       const body = await response.json().catch(() => ({}));
+      if (!current(session, agent)) return;
+      if (starting && (typeof body.agent_id !== 'string' || !body.agent_id)) throw new Error('Invalid agent ID returned by server.');
       promptBox.value = '';
       if (startingCompletion) {
         schematicFile.value = '';
         updateSchematicSelection();
         previewSchematic(null);
       }
-      formError.textContent = body.message || '';
-      formError.dataset.kind = 'run';
-      await pollState();
+      if (starting) {
+        const record = getSessionRecord(id);
+        if (!record.agents.some(agent => agent.agent_id === body.agent_id)) {
+          record.agents.push({ agent_id: body.agent_id, phase: 'starting', error: null });
+        }
+        record.loaded = true;
+        renderAgentSelector();
+        selectAgent(body.agent_id);
+      } else {
+        formError.textContent = body.message || '';
+        formError.dataset.kind = 'run';
+        await pollState();
+      }
     } catch (error) {
+      if (!current(session, agent)) return;
       formError.textContent = error.message || 'Could not send prompt.';
     } finally {
+      if (!current(session, agent)) return;
       promptBusy = false;
-      sendButton.disabled = runStopping;
+      updateSessionControls();
       updateSchematicControls();
     }
   });
 
   stopButton.addEventListener('click', async () => {
-    if (stopBusy || runStopping) return;
+    if (!sessionId || !agentId || sessionExpired || stopBusy || runStopping) return;
     stopBusy = true;
     stopButton.disabled = true;
     formError.textContent = '';
+    const session = sessionGeneration;
+    const agent = agentGeneration;
+    const path = agentPath(sessionId, agentId);
     try {
-      const response = await fetch('/api/stop', {
+      const response = await fetch(`${path}/stop`, {
         method: 'POST', headers: { 'X-Requested-With': 'MinecraftBuildHarness' },
       });
       await checkResponse(response, 'Could not stop the agent');
       const body = await response.json().catch(() => ({}));
+      if (!current(session, agent)) return;
       formError.textContent = body.message || 'Stopping the agent.';
       formError.dataset.kind = 'run';
       await pollState();
     } catch (error) {
+      if (!current(session, agent)) return;
       formError.textContent = error.message || 'Could not stop the agent.';
     } finally {
+      if (!current(session, agent)) return;
       stopBusy = false;
       stopButton.disabled = runStopping;
     }
@@ -1081,6 +1494,17 @@
 
   requestModelCapabilities();
   loadModels();
-  pollState();
+  displayAgentState({ phase: 'idle', events: [], directions: [] });
+  updateSessionControls();
+  loadKnownSessions();
+  renderAgentSelector();
+  const savedSession = new URL(window.location.href).searchParams.get('session');
+  if (savedSession) {
+    sessionInput.value = savedSession;
+    openSession(savedSession);
+  } else {
+    refreshKnownSessions();
+  }
   window.setInterval(pollState, 1100);
+  window.setInterval(refreshKnownSessions, 5000);
 })();
