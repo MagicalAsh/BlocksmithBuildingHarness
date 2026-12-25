@@ -171,7 +171,7 @@ fn system_prompt_with_render(schematics_dir: &str, render_available: bool) -> St
          - When multiple tool calls are independent and all arguments are known, call them together in one response to avoid unnecessary round trips. Wait for results before any call that depends on a prior result or world change; keep feedback, inspect/fix cycles, and validation in their required sequence.\n\
          - Block arguments accept Minecraft ids with or without the minecraft: namespace, such as stone or oak_stairs[facing=north,half=bottom]. \
            State properties are syntax-checked, but their allowed values are not validated. The harness never fills omitted properties; successful block-mutation results and validate warn when a state omits property names listed by the curated catalog. \
-           Warnings are advisory and catalog metadata may be incomplete; supply all listed properties when a block's state matters. Complete properties do not guarantee preview rendering if resource-pack assets are missing. \
+           Warnings are advisory and catalog metadata may be incomplete; supply all listed properties when a block's state matters. For an outward-facing entrance, set a door's facing direction toward the interior. Complete properties do not guarantee preview rendering if resource-pack assets are missing. \
          - Use search_blocks(pattern, limit, cursor) to discover catalog IDs with '*' and '?' globs, then describe_block(id) to look up curated property values. \
            These inspect the reference catalog, not placed blocks; find(block, region) searches the current composite world. Catalog variants are reference data, not exhaustive placement validation.\n\
          - Block ids include stone, cobblestone, mossy_cobblestone, \

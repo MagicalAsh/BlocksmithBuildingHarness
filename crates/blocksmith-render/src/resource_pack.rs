@@ -252,7 +252,8 @@ impl ResourcePack {
                             *point = rotate_about(*point, origin, axis, angle, rescale);
                         }
                         *point = rotate_about(*point, [8.0; 3], 'x', x as f32, false);
-                        *point = rotate_about(*point, [8.0; 3], 'y', y as f32, false);
+                        *point =
+                            rotate_about(*point, [8.0; 3], 'y', blockstate_y_rotation(y), false);
                     }
                     let base = if uvlock {
                         let locked_direction = rotate_face(direction, x, y)?;
@@ -647,6 +648,10 @@ fn rotate_about(
     std::array::from_fn(|i| rotated[i] + origin[i])
 }
 
+fn blockstate_y_rotation(y: u16) -> f32 {
+    -(y as f32)
+}
+
 fn default_uv(direction: &str, from: [f32; 3], to: [f32; 3]) -> [f32; 4] {
     let [x1, y1, z1] = from;
     let [x2, y2, z2] = to;
@@ -671,7 +676,7 @@ fn rotate_face(direction: &str, x: u16, y: u16) -> Option<&'static str> {
         _ => return None,
     };
     let normal = rotate_about(normal, [0.0; 3], 'x', x as f32, false);
-    let normal = rotate_about(normal, [0.0; 3], 'y', y as f32, false);
+    let normal = rotate_about(normal, [0.0; 3], 'y', blockstate_y_rotation(y), false);
     let normal = normal.map(|component| component.round() as i32);
     match normal {
         [0, -1, 0] => Some("down"),
@@ -782,6 +787,26 @@ mod tests {
         assert!((a - b).abs() < 0.00001, "{a} != {b}");
     }
 
+    fn bounds(model: &BlockModel) -> ([f32; 3], [f32; 3]) {
+        let mut min = [f32::INFINITY; 3];
+        let mut max = [f32::NEG_INFINITY; 3];
+        for point in model.faces.iter().flat_map(|face| face.positions) {
+            for axis in 0..3 {
+                min[axis] = min[axis].min(point[axis]);
+                max[axis] = max[axis].max(point[axis]);
+            }
+        }
+        (min, max)
+    }
+
+    fn assert_bounds(model: &BlockModel, expected_min: [f32; 3], expected_max: [f32; 3]) {
+        let (min, max) = bounds(model);
+        for axis in 0..3 {
+            close(min[axis], expected_min[axis]);
+            close(max[axis], expected_max[axis]);
+        }
+    }
+
     #[test]
     fn inheritance_default_variant_and_texture() {
         let image = png(2, 2);
@@ -823,6 +848,57 @@ mod tests {
     }
 
     #[test]
+    fn door_blockstate_y_rotation_matches_all_cardinal_facings() {
+        let image = png(1, 1);
+        let data = zip(&[
+            ("assets/minecraft/blockstates/door.json", br#"{"variants":{"facing=north,open=false":{"model":"block/door","y":0},"facing=east,open=false":{"model":"block/door","y":90},"facing=south,open=false":{"model":"block/door","y":180},"facing=west,open=false":{"model":"block/door","y":270},"facing=north,open=true":{"model":"block/door","y":90}}}"#),
+            ("assets/minecraft/models/block/door.json", br##"{"textures":{"all":"block/test"},"elements":[{"from":[0,0,0],"to":[3,16,16],"faces":{"down":{"texture":"#all"},"up":{"texture":"#all"},"north":{"texture":"#all"},"south":{"texture":"#all"},"west":{"texture":"#all"},"east":{"texture":"#all"}}}]}"##),
+            ("assets/minecraft/textures/block/test.png", &image),
+        ]);
+        let pack = ResourcePack::from_zip(&data).unwrap();
+
+        let north = pack.model("door[facing=north,open=false]").unwrap();
+        assert_bounds(&north, [-0.5, -0.5, -0.5], [-0.3125, 0.5, 0.5]);
+        let east = pack.model("door[facing=east,open=false]").unwrap();
+        assert_bounds(&east, [-0.5, -0.5, -0.5], [0.5, 0.5, -0.3125]);
+        let south = pack.model("door[facing=south,open=false]").unwrap();
+        assert_bounds(&south, [0.3125, -0.5, -0.5], [0.5, 0.5, 0.5]);
+        let west = pack.model("door[facing=west,open=false]").unwrap();
+        assert_bounds(&west, [-0.5, -0.5, 0.3125], [0.5, 0.5, 0.5]);
+
+        let open = pack.model("door[facing=north,open=true]").unwrap();
+        assert_bounds(&open, [-0.5, -0.5, -0.5], [0.5, 0.5, -0.3125]);
+    }
+
+    #[test]
+    fn vanilla_door_blockstate_rotations_match_all_cardinal_facings() {
+        let image = png(1, 1);
+        let data = zip(&[
+            ("assets/minecraft/blockstates/oak_door.json", br#"{"variants":{"facing=east,half=lower,hinge=left,open=false":{"model":"block/door"},"facing=north,half=lower,hinge=left,open=false":{"model":"block/door","y":270},"facing=south,half=lower,hinge=left,open=false":{"model":"block/door","y":90},"facing=west,half=lower,hinge=left,open=false":{"model":"block/door","y":180}}}"#),
+            ("assets/minecraft/models/block/door.json", br##"{"textures":{"bottom":"block/test"},"elements":[{"from":[0,0,0],"to":[3,16,16],"faces":{"down":{"texture":"#bottom","uv":[16,13,0,16],"rotation":90},"north":{"texture":"#bottom","uv":[3,0,0,16]},"south":{"texture":"#bottom","uv":[0,0,3,16]},"west":{"texture":"#bottom","uv":[0,0,16,16]},"east":{"texture":"#bottom","uv":[16,0,0,16]}}}]}"##),
+            ("assets/minecraft/textures/block/test.png", &image),
+        ]);
+        let pack = ResourcePack::from_zip(&data).unwrap();
+
+        let east = pack
+            .model("oak_door[facing=east,half=lower,hinge=left,open=false,powered=false]")
+            .unwrap();
+        assert_bounds(&east, [-0.5, -0.5, -0.5], [-0.3125, 0.5, 0.5]);
+        let north = pack
+            .model("oak_door[facing=north,half=lower,hinge=left,open=false,powered=false]")
+            .unwrap();
+        assert_bounds(&north, [-0.5, -0.5, 0.3125], [0.5, 0.5, 0.5]);
+        let south = pack
+            .model("oak_door[facing=south,half=lower,hinge=left,open=false,powered=false]")
+            .unwrap();
+        assert_bounds(&south, [-0.5, -0.5, -0.5], [0.5, 0.5, -0.3125]);
+        let west = pack
+            .model("oak_door[facing=west,half=lower,hinge=left,open=false,powered=false]")
+            .unwrap();
+        assert_bounds(&west, [0.3125, -0.5, -0.5], [0.5, 0.5, 0.5]);
+    }
+
+    #[test]
     fn uvlocked_y_rotation_resolves_and_keeps_top_uvs_world_aligned() {
         let image = png(1, 1);
         let data = zip(&[
@@ -833,7 +909,7 @@ mod tests {
         let pack = ResourcePack::from_zip(&data).unwrap();
 
         let face = &pack.model("locked").unwrap().faces[0];
-        assert_eq!(face.uvs, [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]);
+        assert_eq!(face.uvs, [[1.0, 0.0], [0.0, 0.0], [0.0, 1.0], [1.0, 1.0]]);
     }
 
     #[test]
@@ -880,8 +956,8 @@ mod tests {
         let model = pack.model("test[axis=x]").unwrap();
         assert_eq!(model.faces.len(), 12);
         let north = &model.faces[8];
-        close(north.positions[0][0], -0.5);
-        close(north.positions[0][2], 0.5);
+        close(north.positions[0][0], 0.5);
+        close(north.positions[0][2], -0.5);
         assert_eq!(pack.model("test[axis=y]").unwrap().faces.len(), 6);
     }
 
