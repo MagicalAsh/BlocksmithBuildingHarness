@@ -1,11 +1,14 @@
+import io
 import json
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlparse
 
-from generate_blocks import DEFAULT_OUTPUT, build_catalog, serialize_catalog
+from generate_blocks import DEFAULT_OUTPUT, build_catalog, find_summary_commit, main, serialize_catalog
 
 
 GENERATOR = Path(__file__).with_name("generate_blocks.py")
@@ -72,6 +75,96 @@ class BuildCatalogTests(unittest.TestCase):
 
         self.assertEqual(catalog[0]["variants"], {"shape": ["new"]})
 
+    def test_build_catalog_includes_all_source_ids_and_preserves_catalog_only_ids(self):
+        source = {
+            "stone_bricks": [{}, {}],
+            "shared_block": [{"shape": ["primary"]}, {"shape": "primary"}],
+        }
+        supplemental = {
+            "supplemental_block": [{}, {}],
+            "shared_block": [{"shape": ["supplement"]}, {"shape": "supplement"}],
+        }
+
+        catalog = build_catalog(
+            ["legacy_block"],
+            source,
+            supplemental,
+            catalog_variants={"legacy_block": {}},
+        )
+
+        self.assertEqual([entry["id"] for entry in catalog], [
+            "legacy_block",
+            "shared_block",
+            "stone_bricks",
+            "supplemental_block",
+        ])
+        self.assertEqual(catalog[1]["variants"], {"shape": ["primary"]})
+        self.assertEqual(catalog[2]["variants"], {})
+
+    def test_build_catalog_rejects_invalid_discovered_ids(self):
+        with self.assertRaisesRegex(ValueError, "invalid bare block id: 'bad-id'"):
+            build_catalog([], {"bad-id": [{}, {}]})
+
+    def test_find_summary_commit_paginates_and_matches_the_exact_version(self):
+        first_page = [
+            {"sha": f"other-{index}", "commit": {"message": f"🚀 Update summary for unrelated-{index}"}}
+            for index in range(100)
+        ]
+        second_page = [
+            {"sha": "partial-match", "commit": {"message": "🚀 Update summary for 1.21.40"}},
+            {"sha": "selected-commit", "commit": {"message": "🚀 Update summary for 1.21.4\nCommit details"}},
+        ]
+
+        with patch(
+            "generate_blocks.urllib.request.urlopen",
+            side_effect=[
+                io.BytesIO(json.dumps(first_page).encode("utf-8")),
+                io.BytesIO(json.dumps(second_page).encode("utf-8")),
+            ],
+        ) as urlopen:
+            self.assertEqual(find_summary_commit("1.21.4"), "selected-commit")
+
+        pages = [parse_qs(urlparse(call.args[0].full_url).query)["page"][0] for call in urlopen.call_args_list]
+        self.assertEqual(pages, ["1", "2"])
+
+    def test_find_summary_commit_rejects_missing_versions(self):
+        commits = [{"sha": "other", "commit": {"message": "🚀 Update summary for 1.21.40"}}]
+
+        with patch(
+            "generate_blocks.urllib.request.urlopen",
+            return_value=io.BytesIO(json.dumps(commits).encode("utf-8")),
+        ):
+            with self.assertRaisesRegex(ValueError, "no mcmeta summary commit found.*1.21.4"):
+                find_summary_commit("1.21.4")
+
+    def test_cli_mc_version_generates_only_the_selected_summary(self):
+        source = {"version_only_block": [{}, {}], "another_version_block": [{}, {}]}
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "blocks.json"
+            arguments = [str(GENERATOR), "--mc-version", "1.21.4", "--output", str(output)]
+            with (
+                patch.object(sys, "argv", arguments),
+                patch("generate_blocks.find_summary_commit", return_value="selected-commit"),
+                patch("generate_blocks.fetch_source", return_value=source) as fetch_source,
+            ):
+                self.assertEqual(main(), 0)
+
+            generated = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(
+                [entry["id"] for entry in generated],
+                ["another_version_block", "version_only_block"],
+            )
+            self.assertEqual(
+                fetch_source.call_args.args[0],
+                "https://raw.githubusercontent.com/misode/mcmeta/selected-commit/blocks/data.json",
+            )
+
+    def test_cli_mc_version_rejects_source_overrides(self):
+        result = self.run_generator("--mc-version", "1.21.4", "--source", "unused.json")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--mc-version cannot be combined with --source", result.stderr)
+
     def run_generator(self, *args):
         return subprocess.run(
             [sys.executable, str(GENERATOR), *(str(arg) for arg in args)],
@@ -92,6 +185,7 @@ class BuildCatalogTests(unittest.TestCase):
                         {"facing": "north"},
                     ],
                     "stone": [{}, {}],
+                    "stone_bricks": [{}, {}],
                 }
             ),
             encoding="utf-8",
@@ -112,15 +206,19 @@ class BuildCatalogTests(unittest.TestCase):
 
             self.assertEqual(result.returncode, 0, result.stderr)
             generated = json.loads(catalog.read_text(encoding="utf-8"))
-            self.assertEqual([entry["id"] for entry in generated], ["legacy", "oak_stairs", "stone"])
+            self.assertEqual(
+                [entry["id"] for entry in generated],
+                ["legacy", "oak_stairs", "stone", "stone_bricks"],
+            )
             self.assertEqual(generated[0]["variants"], {"type": ["top"]})
             self.assertEqual(generated[1]["variants"]["facing"], ["north", "east"])
             self.assertEqual(generated[2], {"id": "stone", "variants": {}})
+            self.assertEqual(generated[3], {"id": "stone_bricks", "variants": {}})
 
             check = self.run_generator(*args, "--catalog", catalog, "--output", catalog, "--check")
 
             self.assertEqual(check.returncode, 0, check.stderr)
-            self.assertIn("Verified 3 blocks", check.stdout)
+            self.assertIn("Verified 4 blocks", check.stdout)
 
     def test_cli_supports_an_alternate_output_and_detects_stale_output(self):
         with tempfile.TemporaryDirectory() as directory:

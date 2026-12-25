@@ -668,6 +668,7 @@ mod tests {
             "oak_log",
             "cobblestone",
             "mossy_cobblestone",
+            "stone_bricks",
             "glass",
             "barrier",
             "white_wool",

@@ -12,6 +12,11 @@ SOURCE_URL = (
     "https://raw.githubusercontent.com/misode/mcmeta/"
     f"{SOURCE_COMMIT}/blocks/data.json"
 )
+SUMMARY_COMMITS_URL = "https://api.github.com/repos/misode/mcmeta/commits"
+SUMMARY_BRANCH = "summary"
+SUMMARY_PAGE_SIZE = 100
+RAW_SOURCE_BASE_URL = "https://raw.githubusercontent.com/misode/mcmeta"
+SUMMARY_COMMIT_SUBJECT = re.compile(r"^[^\w]*Update summary for (?P<version>\S+)$")
 SUPPLEMENT_COMMIT = "c976eb3b2cfcb9f205171527dec46b266afa3ac9"
 SUPPLEMENT_URL = (
     "https://raw.githubusercontent.com/misode/mcmeta/"
@@ -91,13 +96,21 @@ def build_catalog(block_ids, source, supplemental=None, catalog_variants=None):
     if len(block_ids) != len(set(block_ids)):
         raise ValueError("curated block ID list contains duplicates")
 
+    all_block_ids = set(block_ids) | set(source) | set(supplemental)
+    for block_id in all_block_ids:
+        validate_id(block_id)
+
     available = {**supplemental, **source}
-    missing = sorted(block_id for block_id in block_ids if block_id not in available and catalog_variants.get(block_id) is None)
+    missing = sorted(
+        block_id
+        for block_id in all_block_ids
+        if block_id not in available and catalog_variants.get(block_id) is None
+    )
     if missing:
         raise ValueError("curated IDs missing from pinned mcmeta sources and catalog variants: " + ", ".join(missing))
 
     catalog = []
-    for block_id in sorted(block_ids):
+    for block_id in sorted(all_block_ids):
         if block_id in available:
             variants = variants_from_entry(block_id, available[block_id])
         else:
@@ -114,33 +127,83 @@ def fetch_source(url):
         return json.load(response)
 
 
+def find_summary_commit(version):
+    if not version or version.strip() != version:
+        raise ValueError("Minecraft version must be a non-empty value without surrounding whitespace")
+
+    page = 1
+    while True:
+        url = f"{SUMMARY_COMMITS_URL}?sha={SUMMARY_BRANCH}&per_page={SUMMARY_PAGE_SIZE}&page={page}"
+        request = urllib.request.Request(
+            url,
+            headers={"User-Agent": "MinecraftBuildHarness catalog generator"},
+        )
+        with urllib.request.urlopen(request, timeout=30) as response:
+            commits = json.load(response)
+        if not isinstance(commits, list):
+            raise ValueError("GitHub summary commit response must be a JSON array")
+
+        for entry in commits:
+            if not isinstance(entry, dict) or not isinstance(entry.get("commit"), dict):
+                raise ValueError("GitHub summary commit response contains an invalid entry")
+            commit = entry["commit"]
+            message = commit.get("message")
+            sha = entry.get("sha")
+            if not isinstance(message, str) or not isinstance(sha, str):
+                raise ValueError("GitHub summary commit response contains an invalid message or SHA")
+            lines = message.splitlines()
+            if not lines:
+                raise ValueError("GitHub summary commit response contains an empty message")
+            subject = lines[0]
+            match = SUMMARY_COMMIT_SUBJECT.fullmatch(subject)
+            if match and match.group("version") == version:
+                return sha
+
+        if len(commits) < SUMMARY_PAGE_SIZE:
+            break
+        page += 1
+
+    raise ValueError(f"no mcmeta summary commit found for Minecraft version {version!r}")
+
+
 def serialize_catalog(catalog):
     return json.dumps(catalog, indent=2, ensure_ascii=False) + "\n"
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--mc-version",
+        help="generate from the mcmeta summary-branch commit for this exact Minecraft version",
+    )
     parser.add_argument("--source", type=Path, help="use a local mcmeta blocks/data.json instead of downloading it")
     parser.add_argument("--supplement", type=Path, help="use a local later-version mcmeta blocks/data.json")
     parser.add_argument(
         "--catalog",
         type=Path,
-        default=DEFAULT_OUTPUT,
-        help="read curated block IDs and fallback variants from this catalog (defaults to blocks.json)",
+        help="retain IDs and fallback variants from this catalog (defaults to blocks.json; unavailable with --mc-version)",
     )
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--check", action="store_true", help="fail if the output file is not current")
     args = parser.parse_args()
 
     try:
-        entries = read_catalog(args.catalog)
-        source = json.loads(args.source.read_text(encoding="utf-8")) if args.source else fetch_source(SOURCE_URL)
-        supplemental = (
-            json.loads(args.supplement.read_text(encoding="utf-8"))
-            if args.supplement
-            else fetch_source(SUPPLEMENT_URL)
-        )
-        catalog = build_catalog(list(entries), source, supplemental, entries)
+        if args.mc_version is not None:
+            if args.source or args.supplement or args.catalog:
+                raise ValueError("--mc-version cannot be combined with --source, --supplement, or --catalog")
+            commit = find_summary_commit(args.mc_version)
+            source_url = f"{RAW_SOURCE_BASE_URL}/{commit}/blocks/data.json"
+            catalog = build_catalog([], fetch_source(source_url))
+        else:
+            catalog_path = args.catalog or DEFAULT_OUTPUT
+            entries = read_catalog(catalog_path)
+            source = json.loads(args.source.read_text(encoding="utf-8")) if args.source else fetch_source(SOURCE_URL)
+            supplemental = (
+                json.loads(args.supplement.read_text(encoding="utf-8"))
+                if args.supplement
+                else fetch_source(SUPPLEMENT_URL)
+            )
+            catalog = build_catalog(list(entries), source, supplemental, entries)
         output = serialize_catalog(catalog)
         if args.check:
             if args.output.read_text(encoding="utf-8") != output:
