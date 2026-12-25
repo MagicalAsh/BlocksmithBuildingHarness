@@ -3,12 +3,16 @@
   <component name="NewModuleRootManager" inherit-compiler-output="true">
     <exclude-output />
     <content url="file://$MODULE_DIR$">
+      <sourceFolder url="file://$MODULE_DIR$/crates/blocksmith-cli/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/blocksmith-cli/tests" isTestSource="true" />
       <sourceFolder url="file://$MODULE_DIR$/crates/blocksmith-harness/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/crates/blocksmith-harness/tests" isTestSource="true" />
       <sourceFolder url="file://$MODULE_DIR$/crates/blocksmith-render-web/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/crates/blocksmith-render/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/blocksmith-server/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/crates/blocksmith-world-manager/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/crates/blocksmith-world-manager/tests" isTestSource="true" />
+      <excludeFolder url="file://$MODULE_DIR$/crates/blocksmith-harness/target" />
       <excludeFolder url="file://$MODULE_DIR$/target" />
     </content>
     <orderEntry type="inheritedJdk" />
