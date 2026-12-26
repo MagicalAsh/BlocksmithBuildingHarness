@@ -63,13 +63,13 @@ Options:
   --max-rounds <N>    Prompt rounds before giving up (default: 20 interactive, 6 headless)
   --web               Start the localhost browser UI (build with --features web)
   --mcp               Start the Streamable HTTP MCP server (build with --features mcp)
-  --mcp-address <IP:PORT> MCP listen address (default: 127.0.0.1:8081; MCP only)
-  --server-config <FILE> Load server settings from FILE (default: optional ./server.toml)
+  --mcp-address <IP:PORT> MCP listen address (default: 127.0.0.1:8081; requires MCP enabled)
+  --server-config <FILE> Load settings from FILE; may enable web/MCP (default: optional ./server.toml)
   --write-config <FILE> Write documented default server settings to FILE, then exit
   -h, --help          Show this help
 
-Environment: OPENAI_BASE_URL, OPENAI_API_KEY, MODEL, DEFAULT_RESOURCE_PACK
-             (loaded from .env if present, or from --env-file FILE).
+Environment: OPENAI_BASE_URL, OPENAI_API_KEY, MODEL, DEFAULT_RESOURCE_PACK, WEB_PORT
+             (from inherited environment, --env-file/.env, or [env] in server config).
 ";
 
 fn parse_args(args: &[String]) -> Result<Cli, String> {
@@ -142,12 +142,6 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
     if cli.prompt_file.is_some() && cli.prompt_text.is_some() {
         return Err("pass either --prompt FILE or prompt text, not both".to_string());
     }
-    if cli.mcp_address.is_some() && !cli.mcp {
-        return Err("--mcp-address requires --mcp".to_string());
-    }
-    if cli.server_config.is_some() && !cli.web && !cli.mcp {
-        return Err("--server-config requires --web or --mcp".to_string());
-    }
     if cli.max_rounds == 0 {
         cli.max_rounds = if cli.prompt_file.is_some() { 6 } else { 20 };
     }
@@ -202,9 +196,8 @@ fn load_resource_pack(path: &Path) -> Result<blocksmith_render::ResourcePack, St
     blocksmith_render::ResourcePack::from_zip(&bytes)
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    match run().await {
+fn main() -> ExitCode {
+    match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("error: {message}");
@@ -213,7 +206,7 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run() -> Result<(), String> {
+fn run() -> Result<(), String> {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let cli = match parse_args(&raw) {
         Ok(cli) => cli,
@@ -238,20 +231,41 @@ async fn run() -> Result<(), String> {
         let _ = dotenvy::dotenv();
     }
 
+    let server_config = blocksmith_server::config::ServerConfig::load(
+        cli.server_config.as_deref(),
+        cli.mcp_address,
+    )?;
+    server_config.apply_environment_defaults();
+    let web_enabled = cli.web || server_config.web_enabled;
+    let mcp_enabled = cli.mcp || server_config.mcp_enabled;
+    if cli.mcp_address.is_some() && !mcp_enabled {
+        return Err("--mcp-address requires --mcp or server.mcp_enabled".to_string());
+    }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("cannot start async runtime: {error}"))?;
+    runtime.block_on(run_async(cli, server_config, web_enabled, mcp_enabled))
+}
+
+async fn run_async(
+    cli: Cli,
+    server_config: blocksmith_server::config::ServerConfig,
+    web_enabled: bool,
+    mcp_enabled: bool,
+) -> Result<(), String> {
+    let _policy = server_config.policy;
     let resource_pack_path = resolve_resource_pack_path(
         cli.resource_pack.clone(),
         std::env::var_os("DEFAULT_RESOURCE_PACK"),
         std::env::var_os("WEB_RESOURCE_PACK"),
     );
 
-    if cli.web && cli.mcp {
+    if web_enabled && mcp_enabled {
         #[cfg(all(feature = "web", feature = "mcp"))]
         {
-            let policy = blocksmith_server::config::ServerPolicy::load(
-                cli.server_config.as_deref(),
-                cli.mcp_address,
-            )?;
-            return run_web_and_mcp(&cli, resource_pack_path, policy).await;
+            return run_web_and_mcp(&cli, resource_pack_path, _policy).await;
         }
         #[cfg(not(all(feature = "web", feature = "mcp")))]
         {
@@ -261,12 +275,10 @@ async fn run() -> Result<(), String> {
         }
     }
 
-    if cli.web {
+    if web_enabled {
         #[cfg(feature = "web")]
         {
-            let policy =
-                blocksmith_server::config::ServerPolicy::load(cli.server_config.as_deref(), None)?;
-            return run_web_server(&cli, resource_pack_path, policy).await;
+            return run_web_server(&cli, resource_pack_path, _policy).await;
         }
         #[cfg(not(feature = "web"))]
         {
@@ -274,14 +286,10 @@ async fn run() -> Result<(), String> {
         }
     }
 
-    if cli.mcp {
+    if mcp_enabled {
         #[cfg(feature = "mcp")]
         {
-            let policy = blocksmith_server::config::ServerPolicy::load(
-                cli.server_config.as_deref(),
-                cli.mcp_address,
-            )?;
-            return run_mcp_server(resource_pack_path, policy).await;
+            return run_mcp_server(resource_pack_path, _policy).await;
         }
         #[cfg(not(feature = "mcp"))]
         {
@@ -603,19 +611,23 @@ mod tests {
     }
 
     #[test]
-    fn mcp_address_requires_mcp_flag_and_valid_socket_address() {
+    fn mcp_address_is_parsed_independently_and_validated_as_a_socket_address() {
         assert_eq!(
-            parse_args(&args(&["--mcp-address", "127.0.0.1:8081"])).unwrap_err(),
-            "--mcp-address requires --mcp"
+            parse_args(&args(&["--mcp-address", "127.0.0.1:8081"]))
+                .unwrap()
+                .mcp_address,
+            Some("127.0.0.1:8081".parse().unwrap())
         );
         assert!(parse_args(&args(&["--mcp", "--mcp-address", "not-an-address"])).is_err());
     }
 
     #[test]
-    fn server_config_path_requires_a_server_mode_and_is_parsed() {
+    fn server_config_path_is_parsed_without_a_listener_flag() {
         assert_eq!(
-            parse_args(&args(&["--server-config", "server.toml"])).unwrap_err(),
-            "--server-config requires --web or --mcp"
+            parse_args(&args(&["--server-config", "server.toml"]))
+                .unwrap()
+                .server_config,
+            Some(PathBuf::from("server.toml"))
         );
         assert_eq!(
             parse_args(&args(&["--web", "--server-config", "custom.toml"]))

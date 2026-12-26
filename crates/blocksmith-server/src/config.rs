@@ -45,6 +45,87 @@ pub struct ServerPolicy {
     pub mcp: McpPolicy,
 }
 
+/// Startup settings that accompany the shared, validated server policy.
+/// Environment values are intentionally kept private so credentials are not
+/// exposed by formatting this type.
+pub struct ServerConfig {
+    pub policy: ServerPolicy,
+    pub web_enabled: bool,
+    pub mcp_enabled: bool,
+    environment: Vec<(String, String)>,
+}
+
+impl ServerConfig {
+    /// Loads the selected file and resolves its settings against the current environment.
+    pub fn load(
+        config_path: Option<&Path>,
+        mcp_listen_addr_override: Option<SocketAddr>,
+    ) -> Result<Self, String> {
+        let contents = match config_path {
+            Some(path) => Some(fs::read_to_string(path).map_err(|error| {
+                format!("cannot read server config {}: {error}", path.display())
+            })?),
+            None => match fs::read_to_string(DEFAULT_CONFIG_FILE) {
+                Ok(contents) => Some(contents),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => {
+                    return Err(format!(
+                        "cannot read server config {DEFAULT_CONFIG_FILE}: {error}"
+                    ));
+                }
+            },
+        };
+        let file = match contents {
+            Some(contents) => toml::from_str(&contents).map_err(|error| {
+                let path = config_path
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| DEFAULT_CONFIG_FILE.to_string());
+                format!("invalid server config {path}: {error}")
+            })?,
+            None => FileSettings::default(),
+        };
+        Self::resolve(
+            file,
+            |key| std::env::var(key).ok(),
+            mcp_listen_addr_override,
+        )
+    }
+
+    /// Applies configured environment defaults without overwriting inherited or dotenv values.
+    pub fn apply_environment_defaults(&self) {
+        for (key, value) in &self.environment {
+            if std::env::var_os(key).is_none() {
+                std::env::set_var(key, value);
+            }
+        }
+    }
+
+    fn resolve(
+        mut file: FileSettings,
+        environment: impl Fn(&str) -> Option<String>,
+        mcp_listen_addr_override: Option<SocketAddr>,
+    ) -> Result<Self, String> {
+        let listeners = file.server.take().unwrap_or_default();
+        let web_enabled = listeners.web_enabled.unwrap_or(false);
+        let mcp_enabled = listeners.mcp_enabled.unwrap_or(false);
+        let configured_environment = file
+            .env
+            .take()
+            .unwrap_or_default()
+            .into_values()
+            .into_iter()
+            .filter(|(key, _)| environment(key).is_none())
+            .collect();
+        let policy = ServerPolicy::resolve(file, &environment, mcp_listen_addr_override)?;
+        Ok(Self {
+            policy,
+            web_enabled,
+            mcp_enabled,
+            environment: configured_environment,
+        })
+    }
+}
+
 impl Default for ServerPolicy {
     fn default() -> Self {
         Self {
@@ -78,34 +159,7 @@ impl ServerPolicy {
         config_path: Option<&Path>,
         mcp_listen_addr_override: Option<SocketAddr>,
     ) -> Result<Self, String> {
-        let contents = match config_path {
-            Some(path) => Some(fs::read_to_string(path).map_err(|error| {
-                format!("cannot read server config {}: {error}", path.display())
-            })?),
-            None => match fs::read_to_string(DEFAULT_CONFIG_FILE) {
-                Ok(contents) => Some(contents),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(error) => {
-                    return Err(format!(
-                        "cannot read server config {DEFAULT_CONFIG_FILE}: {error}"
-                    ));
-                }
-            },
-        };
-        let file = match contents {
-            Some(contents) => toml::from_str(&contents).map_err(|error| {
-                let path = config_path
-                    .map(|path| path.display().to_string())
-                    .unwrap_or_else(|| DEFAULT_CONFIG_FILE.to_string());
-                format!("invalid server config {path}: {error}")
-            })?,
-            None => FileSettings::default(),
-        };
-        Self::resolve(
-            file,
-            |key| std::env::var(key).ok(),
-            mcp_listen_addr_override,
-        )
+        ServerConfig::load(config_path, mcp_listen_addr_override).map(|config| config.policy)
     }
 
     pub fn session_registry_config(&self) -> SessionRegistryConfig {
@@ -354,11 +408,50 @@ fn apply_env_duration(
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct FileSettings {
+    server: Option<ListenerSettings>,
+    env: Option<EnvironmentSettings>,
     tools: Option<ToolsSettings>,
     world: Option<WorldSettings>,
     render: Option<RenderSettings>,
     sessions: Option<SessionSettings>,
     mcp: Option<McpSettings>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ListenerSettings {
+    web_enabled: Option<bool>,
+    mcp_enabled: Option<bool>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct EnvironmentSettings {
+    #[serde(rename = "OPENAI_BASE_URL")]
+    openai_base_url: Option<String>,
+    #[serde(rename = "OPENAI_API_KEY")]
+    openai_api_key: Option<String>,
+    #[serde(rename = "MODEL")]
+    model: Option<String>,
+    #[serde(rename = "DEFAULT_RESOURCE_PACK")]
+    default_resource_pack: Option<String>,
+    #[serde(rename = "WEB_PORT")]
+    web_port: Option<String>,
+}
+
+impl EnvironmentSettings {
+    fn into_values(self) -> Vec<(String, String)> {
+        [
+            ("OPENAI_BASE_URL", self.openai_base_url),
+            ("OPENAI_API_KEY", self.openai_api_key),
+            ("MODEL", self.model),
+            ("DEFAULT_RESOURCE_PACK", self.default_resource_pack),
+            ("WEB_PORT", self.web_port),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| value.map(|value| (key.to_string(), value)))
+        .collect()
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -419,6 +512,19 @@ mod tests {
         )
     }
 
+    fn resolve_config_toml(
+        contents: &str,
+        environment: HashMap<&str, &str>,
+        cli_address: Option<SocketAddr>,
+    ) -> Result<ServerConfig, String> {
+        let file: FileSettings = toml::from_str(contents).map_err(|error| error.to_string())?;
+        ServerConfig::resolve(
+            file,
+            |key| environment.get(key).map(|value| (*value).to_string()),
+            cli_address,
+        )
+    }
+
     #[test]
     fn defaults_match_current_server_behavior() {
         let policy = resolve_toml("", HashMap::new(), None).unwrap();
@@ -446,8 +552,50 @@ mod tests {
     fn documented_example_parses_to_compatibility_defaults() {
         let file: FileSettings =
             toml::from_str(include_str!("../../../server.example.toml")).unwrap();
-        let policy = ServerPolicy::resolve(file, |_| None, None).unwrap();
-        assert_eq!(policy, ServerPolicy::default());
+        let config = ServerConfig::resolve(file, |_| None, None).unwrap();
+        assert_eq!(config.policy, ServerPolicy::default());
+        assert!(!config.web_enabled);
+        assert!(!config.mcp_enabled);
+        assert!(config.environment.is_empty());
+    }
+
+    #[test]
+    fn listeners_default_to_disabled_and_environment_values_are_optional() {
+        let config = resolve_config_toml("", HashMap::new(), None).unwrap();
+
+        assert!(!config.web_enabled);
+        assert!(!config.mcp_enabled);
+        assert!(config.environment.is_empty());
+    }
+
+    #[test]
+    fn listener_toggles_and_environment_values_are_loaded_with_environment_precedence() {
+        let environment = HashMap::from([("MODEL", "inherited-model")]);
+        let config = resolve_config_toml(
+            "[server]\nweb_enabled = true\nmcp_enabled = true\n[env]\nMODEL = 'file-model'\nOPENAI_API_KEY = 'file-secret'\nWEB_PORT = '9090'\n",
+            environment,
+            None,
+        )
+        .unwrap();
+
+        assert!(config.web_enabled);
+        assert!(config.mcp_enabled);
+        assert_eq!(
+            config.environment,
+            vec![
+                ("OPENAI_API_KEY".to_string(), "file-secret".to_string()),
+                ("WEB_PORT".to_string(), "9090".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn unknown_environment_parameters_are_rejected() {
+        let error =
+            resolve_config_toml("[env]\nUNSUPPORTED_VALUE = 'value'\n", HashMap::new(), None)
+                .err()
+                .unwrap();
+        assert!(error.contains("unknown field"));
     }
 
     #[test]

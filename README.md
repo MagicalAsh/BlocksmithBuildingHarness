@@ -22,7 +22,7 @@ OPENAI_API_KEY=REPLACE_WITH_YOUR_API_KEY
 MODEL=REPLACE_WITH_MODEL_ID
 ```
 
-Replace the example values before running the program. Keep your API key private. The application loads `.env` automatically; you can use a different file with `--env-file`.
+Replace the example values before running the program. Keep your API key private. The application loads `.env` automatically; you can use a different file with `--env-file`. Alternatively, put these settings in `[env]` in `server.toml` as described below.
 
 ## Build with the command line
 
@@ -52,7 +52,7 @@ The default output path is `build.litematic`. The CLI application writes the sna
 
 | Option | What it does |
 | --- | --- |
-| `--env-file <FILE>` | Load settings from this file instead of `.env`. |
+| `--env-file <FILE>` | Load environment settings from this file instead of `.env`; its values take precedence over `[env]` in the server config. |
 | `--prompt <FILE>` | Read the initial prompt from a file and run without ordinary between-round prompts. |
 | `--output <PATH>` | Choose where the CLI saves the schematic after the user ends a yielded run. Default: `build.litematic`. |
 | `--schematics <DIR>` | Choose the directory used when the agent pastes a schematic by name. Default: `schematics`. |
@@ -61,8 +61,8 @@ The default output path is `build.litematic`. The CLI application writes the sna
 | `--resource-pack <ZIP>` | Select a Java resource-pack ZIP; requires `--features render`, `--features web`, or `--features 'mcp,render'`. |
 | `--web` | Start the browser interface; requires building with `--features web`. |
 | `--mcp` | Start the model-independent Streamable HTTP MCP server; requires building with `--features mcp`. |
-| `--mcp-address <IP:PORT>` | Set the MCP listener address independently of `WEB_PORT`; defaults to `127.0.0.1:8081`. Requires `--mcp`. |
-| `--server-config <FILE>` | Load shared server policy from a TOML file; requires `--web` or `--mcp`. Without it, an optional `server.toml` in the working directory is used. |
+| `--mcp-address <IP:PORT>` | Set the MCP listener address independently of `WEB_PORT`; defaults to `127.0.0.1:8081`. Requires `--mcp` or `server.mcp_enabled = true`. |
+| `--server-config <FILE>` | Load shared server settings from a TOML file, including listener enablement and environment defaults. Without it, an optional `server.toml` in the working directory is used. |
 | `--write-config <FILE>` | Write a documented default server configuration to a new file and exit; does not require server features and never overwrites an existing file. |
 | `--help` | Print all available options. |
 
@@ -82,7 +82,13 @@ This command exits after writing the file; it does not load `.env` or start a se
 
 ### Shared server properties
 
-You can generate `server.toml` with `--write-config`, copy [`server.example.toml`](server.example.toml), or specify another file with `--server-config`. With no explicit path, a missing `server.toml` is optional and the current defaults are used; a specified file that is missing or unreadable, malformed TOML, unknown properties, or invalid values stop startup with an error. Settings are loaded once at startup and shared by browser and MCP sessions; restart the server to apply changes. Resolution order is explicit `--mcp-address`, existing environment overrides, file values, then defaults. Credentials remain in `.env` and are not server properties.
+You can generate `server.toml` with `--write-config`, copy [`server.example.toml`](server.example.toml), or specify another file with `--server-config`. With no explicit path, a missing `server.toml` is optional and current defaults are used; a specified file that is missing or unreadable, malformed TOML, unknown properties, or invalid values stop startup with an error. Settings are loaded once at startup and shared by browser and MCP sessions; restart the server to apply changes. Existing environment values (including the selected `--env-file` or `.env`) take precedence over `[env]` in the TOML file, which in turn supplies values not otherwise set. Explicit `--mcp-address` takes precedence over `MCP_LISTEN_ADDR` and `mcp.listen_addr`.
+
+Set `server.web_enabled` and/or `server.mcp_enabled` to `true` to start the corresponding listeners without passing `--web` or `--mcp`; both are `false` by default. CLI flags can still enable listeners, and the executable must include the corresponding Cargo feature. For example, after putting the desired settings and provider credentials in `server.toml`, start both configured listeners with:
+
+```powershell
+cargo run --features 'web,mcp' -- --server-config .\server.toml
+```
 
 The file supports these settings (all values shown in the example are the defaults):
 
@@ -92,12 +98,14 @@ The file supports these settings (all values shown in the example are the defaul
 - `render.tool_max_width` and `render.tool_max_height`: positive maximum dimensions for native/harness and MCP render tools, defaulting to `960` by `540`. `render.web_max_pixels` separately limits browser render requests and defaults to `786432` pixels. Fixed completion images and rendering availability are unchanged.
 - `sessions.max_sessions`, `sessions.max_agents_per_session`, and `sessions.idle_timeout_secs`: shared session capacity and idle lifetime; defaults are `32`, `4`, and `1800` seconds.
 - `mcp.listen_addr`, `mcp.max_transport_sessions`, `mcp.idle_timeout_secs`, and `mcp.max_request_body_bytes`: MCP listener and transport settings; defaults are `127.0.0.1:8081`, `128`, `1800` seconds, and `1048576` bytes. The request body ceiling cannot exceed 1 MiB.
+- `server.web_enabled` and `server.mcp_enabled`: whether the respective listeners start from file configuration; both default to `false`.
+- `[env]` supports `MODEL`, `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `DEFAULT_RESOURCE_PACK`, and `WEB_PORT`. These values fill in environment variables not already supplied by the process or dotenv file. This lets one TOML file provide model credentials, a default resource pack, and the browser port. Treat a file containing an API key as a secret: restrict its filesystem permissions and do not commit it; the generated example contains no credentials.
 
-The existing environment overrides `WEB_MAX_SESSIONS`, `WEB_MAX_AGENTS_PER_SESSION`, `WEB_SESSION_IDLE_SECS`, `MCP_LISTEN_ADDR`, `MCP_MAX_TRANSPORT_SESSIONS`, and `MCP_SESSION_IDLE_SECS` take precedence over their file values. An explicit `--mcp-address` takes precedence over `MCP_LISTEN_ADDR`. Session and transport counts/timeouts, operation caps, and render caps must be positive. Increasing operation or render limits can increase server CPU, memory, or GPU usage.
+The existing environment overrides `WEB_MAX_SESSIONS`, `WEB_MAX_AGENTS_PER_SESSION`, `WEB_SESSION_IDLE_SECS`, `MCP_LISTEN_ADDR`, `MCP_MAX_TRANSPORT_SESSIONS`, and `MCP_SESSION_IDLE_SECS` take precedence over their corresponding file settings. Session and transport counts/timeouts, operation caps, and render caps must be positive. Increasing operation or render limits can increase server CPU, memory, or GPU usage.
 
 ## Browser interface
 
-The browser interface includes a build log and a 3D preview. It is served on this computer only at `http://127.0.0.1:8080/` by default; set `WEB_PORT` before launching to use another local port.
+The browser interface includes a build log and a 3D preview. It is served on this computer only at `http://127.0.0.1:8080/` by default; set `WEB_PORT` in the environment or `[env]` in the server config to use another local port.
 
 ### Browser renderer assets
 
@@ -161,7 +169,7 @@ Build and start MCP by itself:
 cargo run --features mcp -- --mcp
 ```
 
-To run it alongside the browser server, build both features and pass both flags. The browser remains loopback-only on `WEB_PORT` (default `8080`); MCP uses its separate listener:
+To run it alongside the browser server, build both features and pass both flags, or enable both listeners in the server config. The browser remains loopback-only on `WEB_PORT` (default `8080`); MCP uses its separate listener:
 
 ```powershell
 cargo run --features 'web,mcp' -- --web --mcp
@@ -177,7 +185,7 @@ The MCP `render` tool is omitted unless rendering is compiled. Enable it with `c
 
 ## Troubleshooting
 
-- **Missing model configuration:** check that `OPENAI_BASE_URL`, `OPENAI_API_KEY`, and `MODEL` are set in `.env` or the file passed to `--env-file`.
+- **Missing model configuration:** check that `OPENAI_BASE_URL`, `OPENAI_API_KEY`, and `MODEL` are set in `.env`, the file passed to `--env-file`, or `[env]` in the selected server config.
 - **Provider or model errors:** verify the endpoint URL, API key, and model ID with your provider. Tool calling and, for schematic continuation or the `render` tool, image input must be supported by the selected model/provider.
 - **Browser renderer build fails:** confirm the WebAssembly target and matching `wasm-bindgen-cli` are installed on the build machine, then retry the web-feature build.
 - **Browser preview does not start:** use a browser and graphics driver that support WebGPU; WebGL fallback is unavailable.

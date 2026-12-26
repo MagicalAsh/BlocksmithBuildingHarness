@@ -2,6 +2,12 @@
 # copy this file to server.toml or pass its path with --server-config.
 # Settings are read once at server startup; restart the server to apply changes.
 
+[server]
+# Start the browser interface when this build includes the `web` feature.
+web_enabled = false
+# Start the MCP endpoint when this build includes the `mcp` feature.
+mcp_enabled = false
+
 [tools]
 # Optional world and render tool names to hide from discovery and reject if
 # called directly. An empty list keeps the current availability. MCP
@@ -43,3 +49,14 @@ max_transport_sessions = 128
 idle_timeout_secs = 1800
 # Maximum MCP request body size, in bytes; this cannot exceed 1 MiB.
 max_request_body_bytes = 1048576
+
+[env]
+# Optional provider/model settings. Values in the inherited environment or
+# selected --env-file/.env take precedence over these file values.
+# MODEL = "your-model-id"
+# OPENAI_BASE_URL = "https://your-provider.example/v1"
+# OPENAI_API_KEY = "your-api-key"
+# Default Java resource pack used when --resource-pack is not specified.
+# DEFAULT_RESOURCE_PACK = "path/to/resource-pack.zip"
+# Browser listener port (default: 8080).
+# WEB_PORT = "8080"

@@ -9,13 +9,13 @@ path = "src/main.rs"
 
 [features]
 default = []
-render = ["dep:blocksmith-render", "blocksmith-harness/render", "blocksmith-server?/render"]
-web = ["render", "dep:blocksmith-server", "blocksmith-server/web"]
-mcp = ["dep:blocksmith-server", "blocksmith-server/mcp"]
+render = ["dep:blocksmith-render", "blocksmith-harness/render", "blocksmith-server/render"]
+web = ["render", "blocksmith-server/web"]
+mcp = ["blocksmith-server/mcp"]
 
 [dependencies]
 blocksmith-harness = { path = "../blocksmith-harness" }
-blocksmith-server = { path = "../blocksmith-server", optional = true }
+blocksmith-server = { path = "../blocksmith-server" }
 blocksmith-render = { path = "../blocksmith-render", optional = true, default-features = false, features = ["png-capture"] }
 dotenvy = "0.15.7"
 rig = { version = "0.47.2", default-features = false, features = ["agent", "derive", "reqwest", "rustls"] }
