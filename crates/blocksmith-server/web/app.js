@@ -1053,6 +1053,7 @@
     heading.append(dot, label);
     const message = document.createElement('p');
     message.className = 'event-message';
+    if (event.kind === 'thinking') message.tabIndex = 0;
     message.textContent = event.message;
     article.append(heading, message);
     return article;
