@@ -315,14 +315,14 @@ fn make_yield_tool(io: &Arc<dyn HarnessIo>) -> DynamicTool {
     let io = io.clone();
     DynamicTool::new_with_context(
         ToolName::new("yield").expect("static tool names are valid"),
-        "Finish this agentic turn set and wait for the user's next instruction. Call this only after validating the current build. The user can download the current schematic from the web interface.",
+        "Finish this agentic turn set and wait for the user's next instruction. Call this only after validating the current build. In the message, give the user a short, plain-language summary of the result; do not mention the size of the changes or validation. The user can download the current schematic from the web interface.",
         json!({
             "type": "object",
             "properties": {
                 "message": {
                     "type": "string",
                     "maxLength": MAX_FEEDBACK_BYTES,
-                    "description": "A brief completion message for the user"
+                    "description": "One short, non-technical summary of the result for the user. Omit change size, implementation details, and validation or test results."
                 }
             }
         }),
