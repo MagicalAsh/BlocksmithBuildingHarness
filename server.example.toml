@@ -15,8 +15,9 @@ mcp_enabled = false
 disabled = []
 
 [world]
-# Inclusive [x, y, z] corners; every coordinate must stay within -64..=319.
-# The corners' differences plus one set the maximum width, height, and depth.
+# Inclusive [x, y, z] corners. Y must stay within -64..=319; X and Z may use
+# any i32 coordinates. The corners' differences plus one set width/height/depth.
+# These bounds define the only region models may read or modify.
 min = [-64, 0, -64]
 max = [64, 32, 64]
 # Maximum blocks modified by a fill-style operation in one call.

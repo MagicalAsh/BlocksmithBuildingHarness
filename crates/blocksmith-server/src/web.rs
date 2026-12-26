@@ -2308,7 +2308,7 @@ async fn download_handler(State(state): State<WebState>) -> Result<Response, Api
         ));
     }
     let bytes = tokio::task::spawn_blocking(move || {
-        let (layout, _) = SnapshotLayout::from_blocks(blocks)
+        let (layout, _) = SnapshotLayout::try_from_blocks(blocks)?
             .ok_or_else(|| "cannot download an empty world".to_string())?;
         write_litematic_bytes("build", &layout)
     })
@@ -2631,7 +2631,7 @@ async fn session_download(
         ));
     }
     let bytes = tokio::task::spawn_blocking(move || {
-        let (layout, _) = SnapshotLayout::from_blocks(blocks)
+        let (layout, _) = SnapshotLayout::try_from_blocks(blocks)?
             .ok_or_else(|| "cannot download an empty world".to_string())?;
         write_litematic_bytes("build", &layout)
     })

@@ -528,8 +528,8 @@ mod tests {
     #[test]
     fn coordinator_retains_policy_and_uses_its_session_capacity() {
         let mut policy = ServerPolicy::default();
-        policy.world_min = [0, 0, 0];
-        policy.world_max = [4, 5, 6];
+        policy.world_min = [-1_000_000, 0, -1_000_000];
+        policy.world_max = [1_000_000, 5, 1_000_000];
         policy.max_fill_blocks = 11;
         policy.max_shape_blocks = 7;
         policy.sessions.max_sessions = 1;
@@ -537,8 +537,14 @@ mod tests {
         policy.sessions.idle_timeout = Duration::from_secs(45);
         let coordinator = ServerCoordinator::from_policy(policy.clone()).unwrap();
         assert_eq!(coordinator.policy(), &policy);
-        let world = coordinator.new_world().unwrap();
-        assert_eq!(world.world_bounds(), [0, 0, 0, 4, 5, 6]);
+        let mut world = coordinator.new_world().unwrap();
+        assert_eq!(
+            world.world_bounds(),
+            [-1_000_000, 0, -1_000_000, 1_000_000, 5, 1_000_000]
+        );
+        world.place("stone", [900_000, 5, -900_000]).unwrap();
+        assert!(world.place("stone", [1_000_001, 5, 0]).is_err());
+        assert!(world.place("stone", [0, 6, 0]).is_err());
         assert_eq!(world.max_fill_blocks(), 11);
         assert_eq!(world.max_shape_blocks(), 7);
         coordinator.create(world).unwrap();

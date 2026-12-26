@@ -402,7 +402,8 @@ fn save_snapshot(
         .lock()
         .map_err(|error| format!("cannot lock the build world: {error}"))?
         .composite();
-    let (layout, _) = SnapshotLayout::from_blocks(blocks)
+    let (layout, _) = SnapshotLayout::try_from_blocks(blocks)
+        .map_err(|error| error.to_string())?
         .ok_or_else(|| "cannot save an empty world".to_string())?;
     let bytes = write_litematic_bytes("build", &layout)?;
     if let Some(parent) = path

@@ -93,7 +93,7 @@ cargo run --features 'web,mcp' -- --server-config .\server.toml
 The file supports these settings (all values shown in the example are the defaults):
 
 - `tools.disabled`: names of optional world/render tools to hide and reject. An empty or omitted list preserves current availability. MCP session-control tools and the agent's `yield` and `request_feedback` controls cannot be disabled this way; existing adapter-specific restrictions still apply.
-- `world.min` and `world.max`: inclusive `[x, y, z]` corners, defaulting to `[-64, 0, -64]` and `[64, 32, 64]`. Each coordinate component must remain in the existing `-64..=319` grammar range.
+- `world.min` and `world.max`: inclusive `[x, y, z]` corners, defaulting to `[-64, 0, -64]` and `[64, 32, 64]`. Y remains within `-64..=319`; X and Z may use the full i32 range. The configured region limits where models can read and modify, even when it is very large.
 - `world.max_fill_blocks` and `world.max_shape_blocks`: separate positive block-count limits for fill operations and derived shapes, each defaulting to `4096`.
 - `render.tool_max_width` and `render.tool_max_height`: positive maximum dimensions for native/harness and MCP render tools, defaulting to `960` by `540`. `render.web_max_pixels` separately limits browser render requests and defaults to `786432` pixels. Fixed completion images and rendering availability are unchanged.
 - `sessions.max_sessions`, `sessions.max_agents_per_session`, and `sessions.idle_timeout_secs`: shared session capacity and idle lifetime; defaults are `32`, `4`, and `1800` seconds.

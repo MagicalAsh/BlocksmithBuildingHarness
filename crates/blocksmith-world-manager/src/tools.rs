@@ -681,7 +681,9 @@ pub fn world_tools_with_limits(max_fill_blocks: i64, max_shape_blocks: i64) -> V
             }
             let composite = w.composite();
             let blocks = composite.len();
-            let Some((layout, bounds)) = SnapshotLayout::from_blocks(composite) else {
+            let Some((layout, bounds)) =
+                SnapshotLayout::try_from_blocks(composite).map_err(bad)?
+            else {
                 return Err(bad("cannot export an empty world; place some blocks first"));
             };
             let bytes = write_litematic_bytes(&name, &layout).map_err(bad)?;

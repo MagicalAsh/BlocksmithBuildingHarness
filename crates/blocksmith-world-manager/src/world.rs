@@ -93,11 +93,12 @@ impl Default for WorldPolicy {
 impl WorldPolicy {
     pub fn validate(&self) -> Result<()> {
         for axis in 0..3 {
-            if !(COORD_MIN..=COORD_MAX).contains(&self.bounds_min[axis])
-                || !(COORD_MIN..=COORD_MAX).contains(&self.bounds_max[axis])
+            if axis == 1
+                && (!(COORD_MIN..=COORD_MAX).contains(&self.bounds_min[axis])
+                    || !(COORD_MIN..=COORD_MAX).contains(&self.bounds_max[axis]))
             {
                 return err(format!(
-                    "world bounds on axis {axis} must be within {COORD_MIN}..={COORD_MAX}"
+                    "world bounds on the y axis must be within {COORD_MIN}..={COORD_MAX}"
                 ));
             }
             if self.bounds_min[axis] > self.bounds_max[axis] {
@@ -105,10 +106,15 @@ impl WorldPolicy {
                     "world minimum must not exceed maximum on axis {axis}"
                 ));
             }
-            i64::from(self.bounds_max[axis])
+            let dimension = i64::from(self.bounds_max[axis])
                 .checked_sub(i64::from(self.bounds_min[axis]))
                 .and_then(|difference| difference.checked_add(1))
                 .ok_or_else(|| HarnessError(format!("world dimension on axis {axis} overflows")))?;
+            usize::try_from(dimension).map_err(|_| {
+                HarnessError(format!(
+                    "world dimension on axis {axis} exceeds this platform"
+                ))
+            })?;
         }
         if self.max_fill_blocks <= 0 {
             return err("world.max_fill_blocks must be greater than zero");
@@ -342,12 +348,31 @@ impl World {
             return err("name must not be empty");
         }
         let (min, max, _) = self.check_region(from, to, None)?;
+        let mut size = [0; 3];
+        for axis in 0..3 {
+            size[axis] =
+                i32::try_from(i64::from(max[axis]) - i64::from(min[axis]) + 1).map_err(|_| {
+                    HarnessError("saved region size exceeds supported dimensions".into())
+                })?;
+        }
         let blocks = self
             .composite()
             .into_iter()
             .filter(|(pos, _)| in_region(*pos, min, max))
-            .map(|(pos, block)| ([pos[0] - min[0], pos[1] - min[1], pos[2] - min[2]], block))
-            .collect::<HashMap<_, _>>();
+            .map(|(pos, block)| {
+                Ok((
+                    position_from_i64(
+                        [
+                            i64::from(pos[0]) - i64::from(min[0]),
+                            i64::from(pos[1]) - i64::from(min[1]),
+                            i64::from(pos[2]) - i64::from(min[2]),
+                        ],
+                        "saved schematic offset",
+                    )?,
+                    block,
+                ))
+            })
+            .collect::<Result<HashMap<_, _>>>()?;
         if blocks.is_empty() {
             return err("cannot save an empty region");
         }
@@ -360,11 +385,7 @@ impl World {
         self.saved_schematics.insert(
             name.to_string(),
             SavedSchematic {
-                size: [
-                    max[0] - min[0] + 1,
-                    max[1] - min[1] + 1,
-                    max[2] - min[2] + 1,
-                ],
+                size,
                 revision,
                 blocks,
             },
@@ -408,12 +429,20 @@ impl World {
             .blocks
             .iter()
             .map(|(local, block)| {
-                (
-                    [dest[0] + local[0], dest[1] + local[1], dest[2] + local[2]],
+                Ok((
+                    translate_pos(
+                        dest,
+                        [
+                            i64::from(local[0]),
+                            i64::from(local[1]),
+                            i64::from(local[2]),
+                        ],
+                        "loaded schematic",
+                    )?,
                     Some(block.clone()),
-                )
+                ))
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
         let stats = self.apply_writes(idx, writes);
         Ok(self.summary("load", stats, idx))
     }
@@ -522,13 +551,11 @@ impl World {
     // -- validation helpers -------------------------------------------------
 
     fn check_coord_range(&self, pos: Pos, what: &str) -> Result<()> {
-        for (i, &c) in pos.iter().enumerate() {
-            if c < COORD_MIN || c > COORD_MAX {
-                return err(format!(
-                    "{what} coordinate {} = {c} is outside the valid range [{COORD_MIN}, {COORD_MAX}]",
-                    ["x", "y", "z"][i]
-                ));
-            }
+        let y = pos[1];
+        if !(COORD_MIN..=COORD_MAX).contains(&y) {
+            return err(format!(
+                "{what} coordinate y = {y} is outside the valid range [{COORD_MIN}, {COORD_MAX}]"
+            ));
         }
         Ok(())
     }
@@ -587,16 +614,20 @@ impl World {
 
     /// Validate and normalise a region. When `cap` is set, reject volumes
     /// above it with a "split the call" message.
-    fn check_region(&self, from: Pos, to: Pos, cap: Option<i64>) -> Result<(Pos, Pos, i64)> {
+    fn check_region(&self, from: Pos, to: Pos, cap: Option<i64>) -> Result<(Pos, Pos, u128)> {
         self.check_pos(from, "from_pos")?;
         self.check_pos(to, "to_pos")?;
         let min = [from[0].min(to[0]), from[1].min(to[1]), from[2].min(to[2])];
         let max = [from[0].max(to[0]), from[1].max(to[1]), from[2].max(to[2])];
-        let volume = (max[0] - min[0] + 1) as i64
-            * (max[1] - min[1] + 1) as i64
-            * (max[2] - min[2] + 1) as i64;
+        let mut volume = 1u128;
+        for axis in 0..3 {
+            let dimension = (i64::from(max[axis]) - i64::from(min[axis]) + 1) as u128;
+            volume = volume
+                .checked_mul(dimension)
+                .ok_or_else(|| HarnessError("region volume exceeds the supported range".into()))?;
+        }
         if let Some(cap) = cap {
-            if volume > cap {
+            if volume > cap as u128 {
                 return err(format!(
                     "region volume {volume} exceeds fill block limit ({cap}); split the call into smaller regions"
                 ));
@@ -1103,7 +1134,12 @@ impl World {
         } else {
             None
         };
-        let (min, max, _) = self.check_region(from, to, None)?;
+        let region_cap = if only_matching {
+            None
+        } else {
+            Some(self.max_fill_blocks)
+        };
+        let (min, max, _) = self.check_region(from, to, region_cap)?;
         let idx = self.writable_active_idx()?;
         let writes: Vec<(Pos, Option<String>)> = match &target_canonical {
             Some(target) => self.layers[idx]
@@ -1244,12 +1280,14 @@ impl World {
         let writes: Vec<(Pos, Option<String>)> = region_positions(min, max)
             .into_iter()
             .filter(|p| {
-                let in_wall_band = p[0] - min[0] < t
-                    || max[0] - p[0] < t
-                    || p[2] - min[2] < t
-                    || max[2] - p[2] < t;
+                let in_wall_band = i64::from(p[0]) - i64::from(min[0]) < i64::from(t)
+                    || i64::from(max[0]) - i64::from(p[0]) < i64::from(t)
+                    || i64::from(p[2]) - i64::from(min[2]) < i64::from(t)
+                    || i64::from(max[2]) - i64::from(p[2]) < i64::from(t);
                 if tool == "shell" {
-                    in_wall_band || p[1] - min[1] < t || max[1] - p[1] < t
+                    in_wall_band
+                        || i64::from(p[1]) - i64::from(min[1]) < i64::from(t)
+                        || i64::from(max[1]) - i64::from(p[1]) < i64::from(t)
                 } else {
                     // hollow_shell: walls only, every height
                     in_wall_band
@@ -1267,12 +1305,15 @@ impl World {
         let canonical = normalize_block(block).map_err(HarnessError)?;
         self.check_pos(from, "from_pos")?;
         self.check_pos(to, "to_pos")?;
-        let steps = (0..3).map(|a| (to[a] - from[a]).abs()).max().unwrap_or(0);
-        if steps as i64 + 1 > self.max_fill_blocks {
+        let steps = (0..3)
+            .map(|axis| (i64::from(to[axis]) - i64::from(from[axis])).abs())
+            .max()
+            .unwrap_or(0);
+        let line_length = steps + 1;
+        if line_length > self.max_fill_blocks {
             return err(format!(
                 "line length {} exceeds fill block limit ({}); split the call",
-                steps + 1,
-                self.max_fill_blocks
+                line_length, self.max_fill_blocks
             ));
         }
         let idx = self.writable_active_idx()?;
@@ -1281,14 +1322,11 @@ impl World {
             let pos = if steps == 0 {
                 from
             } else {
-                [
-                    (from[0] as f64 + (to[0] - from[0]) as f64 * i as f64 / steps as f64).round()
-                        as i32,
-                    (from[1] as f64 + (to[1] - from[1]) as f64 * i as f64 / steps as f64).round()
-                        as i32,
-                    (from[2] as f64 + (to[2] - from[2]) as f64 * i as f64 / steps as f64).round()
-                        as i32,
-                ]
+                std::array::from_fn(|axis| {
+                    let start = i64::from(from[axis]);
+                    let delta = i64::from(to[axis]) - start;
+                    (start as f64 + delta as f64 * i as f64 / steps as f64).round() as i32
+                })
             };
             writes.push((pos, Some(canonical.clone())));
         }
@@ -1366,7 +1404,7 @@ impl World {
         let points = shape_points(center, outer_radius, |r| {
             let d2 = dot3(r, r);
             d2 >= lo2 && d2 <= hi2
-        });
+        })?;
         self.apply_shape("ball", canonical, points)
     }
 
@@ -1389,7 +1427,7 @@ impl World {
         let points = shape_points(center, height + radius, |r| {
             let (_, perp_num) = axial_and_perp(r, axis);
             perp_num <= radius as i64 * radius as i64 * axis.len2
-        })
+        })?
         .into_iter()
         .filter(|p| in_axial_range(*p, center, axis, height))
         .collect();
@@ -1429,7 +1467,7 @@ impl World {
                 base_radius as i64 * layer / (height - 1) as i64
             };
             perp_num <= layer_radius * layer_radius * axis.len2
-        })
+        })?
         .into_iter()
         .filter(|p| in_axial_range(*p, center, axis, height))
         .collect();
@@ -1457,7 +1495,7 @@ impl World {
         self.check_pos(center, "center")?;
         let points = shape_points(center, major_radius + minor_radius, |r| {
             torus_contains(r, axis, major_radius as i64, minor_radius as i64)
-        });
+        })?;
         self.apply_shape("torus", canonical, points)
     }
 
@@ -1509,24 +1547,25 @@ impl World {
         let (min, max, _) = self.check_region(source.0, source.1, None)?;
         self.check_pos(dest, "dest_pos")?;
         let idx = self.writable_active_idx()?;
-        let offset = [dest[0] - min[0], dest[1] - min[1], dest[2] - min[2]];
+        let offset = std::array::from_fn(|axis| i64::from(dest[axis]) - i64::from(min[axis]));
         let captured: Vec<(Pos, String)> = self.layers[idx]
             .blocks
             .iter()
             .filter(|(p, _)| in_region(**p, min, max))
             .map(|(p, b)| (*p, b.clone()))
             .collect();
-        for (pos, _) in &captured {
-            let d = [pos[0] + offset[0], pos[1] + offset[1], pos[2] + offset[2]];
-            self.check_in_world(d)?;
-        }
+        let destinations = captured
+            .iter()
+            .map(|(pos, _)| {
+                let d = translate_pos(*pos, offset, "move")?;
+                self.check_in_world(d)?;
+                Ok(d)
+            })
+            .collect::<Result<Vec<_>>>()?;
         let mut writes: Vec<(Pos, Option<String>)> =
             captured.iter().map(|(p, _)| (*p, None)).collect();
-        for (pos, block) in captured {
-            writes.push((
-                [pos[0] + offset[0], pos[1] + offset[1], pos[2] + offset[2]],
-                Some(block),
-            ));
+        for ((_, block), d) in captured.into_iter().zip(destinations) {
+            writes.push((d, Some(block)));
         }
         let stats = self.apply_writes(idx, writes);
         Ok(self.summary_active("move", stats))
@@ -1538,11 +1577,11 @@ impl World {
         let (min, max, _) = self.check_region(source.0, source.1, None)?;
         self.check_pos(dest, "dest_pos")?;
         let idx = self.writable_active_idx()?;
-        let offset = [dest[0] - min[0], dest[1] - min[1], dest[2] - min[2]];
+        let offset = std::array::from_fn(|axis| i64::from(dest[axis]) - i64::from(min[axis]));
         let mut out = Vec::new();
         for (pos, block) in &self.layers[idx].blocks {
             if in_region(*pos, min, max) {
-                let d = [pos[0] + offset[0], pos[1] + offset[1], pos[2] + offset[2]];
+                let d = translate_pos(*pos, offset, "copy")?;
                 self.check_in_world(d)?;
                 out.push((d, block.clone()));
             }
@@ -1554,17 +1593,16 @@ impl World {
     /// axis-aligned plane at `plane_pos` (originals are kept). Any mirrored
     /// block landing outside the world rejects the whole call.
     pub fn mirror(&mut self, axis: Axis, plane_pos: i32) -> Result<Value> {
-        if !(COORD_MIN..=COORD_MAX).contains(&plane_pos) {
-            return err(format!(
-                "plane_pos {plane_pos} is outside the valid range [{COORD_MIN}, {COORD_MAX}]"
-            ));
+        if axis == Axis::Y {
+            self.check_coord_range([0, plane_pos, 0], "plane_pos")?;
         }
         let idx = self.writable_active_idx()?;
         let a = axis.index();
         let mut writes = Vec::new();
         for (pos, block) in &self.layers[idx].blocks {
-            let mut d = *pos;
-            d[a] = 2 * plane_pos - pos[a];
+            let mut reflected = pos.map(i64::from);
+            reflected[a] = 2 * i64::from(plane_pos) - i64::from(pos[a]);
+            let d = position_from_i64(reflected, "mirrored")?;
             self.check_in_world(d).map_err(|_| {
                 HarnessError(format!(
                     "mirroring block at {} across plane {plane_pos} would leave world bounds at {}",
@@ -1605,23 +1643,20 @@ impl World {
             originals.iter().map(|(p, _)| (*p, None)).collect();
         for (pos, block) in &originals {
             let rel = [
-                pos[0] as i64 - pivot[0] as i64,
-                pos[1] as i64 - pivot[1] as i64,
-                pos[2] as i64 - pivot[2] as i64,
+                i64::from(pos[0]) - i64::from(pivot[0]),
+                i64::from(pos[1]) - i64::from(pivot[1]),
+                i64::from(pos[2]) - i64::from(pivot[2]),
             ];
             let r = rotate_point(rel, axis, degrees);
-            let d = [
-                (pivot[0] as i64 + r[0]) as i32,
-                (pivot[1] as i64 + r[1]) as i32,
-                (pivot[2] as i64 + r[2]) as i32,
-            ];
-            self.check_in_world(d).map_err(|_| {
-                HarnessError(format!(
-                    "rotating block at {} would leave world bounds at {}",
-                    fmt_pos(*pos),
-                    fmt_pos(d)
-                ))
-            })?;
+            let d = position_from_i64(
+                [
+                    i64::from(pivot[0]) + r[0],
+                    i64::from(pivot[1]) + r[1],
+                    i64::from(pivot[2]) + r[2],
+                ],
+                "rotated",
+            )?;
+            self.check_in_world(d)?;
             let transformed = transform_block_state(block, None, Some(axis.index()), degrees)
                 .map_err(|error| {
                     HarnessError(format!(
@@ -1713,7 +1748,15 @@ impl World {
         let blocks = transform_blocks(blocks, mirror, rotate_degrees).map_err(HarnessError)?;
         let mut writes = Vec::with_capacity(blocks.len());
         for (local, block) in blocks {
-            let d = [dest[0] + local[0], dest[1] + local[1], dest[2] + local[2]];
+            let d = translate_pos(
+                dest,
+                [
+                    i64::from(local[0]),
+                    i64::from(local[1]),
+                    i64::from(local[2]),
+                ],
+                "paste",
+            )?;
             self.check_in_world(d).map_err(|_| {
                 HarnessError(format!(
                     "pasting {} from {source} would place a block outside world bounds at {}",
@@ -1834,8 +1877,11 @@ impl World {
             return err("cannot export an empty world; place some blocks first");
         }
         let block_count = composite.len();
-        let (layout, occ) =
-            SnapshotLayout::from_blocks(composite).expect("non-empty composite has bounds");
+        let (layout, occ) = SnapshotLayout::try_from_blocks(composite)
+            .map_err(HarnessError)?
+            .ok_or_else(|| {
+                HarnessError("cannot export an empty world; place some blocks first".into())
+            })?;
         let name = Path::new(path)
             .file_stem()
             .and_then(|s| s.to_str())
@@ -1910,6 +1956,31 @@ impl World {
     pub fn undo_depth(&self) -> usize {
         self.undo.len()
     }
+}
+
+fn position_from_i64(pos: [i64; 3], operation: &str) -> Result<Pos> {
+    let mut result = [0; 3];
+    for axis in 0..3 {
+        result[axis] = i32::try_from(pos[axis]).map_err(|_| {
+            HarnessError(format!(
+                "{operation} coordinate {} = {} is outside the i32 range",
+                ["x", "y", "z"][axis],
+                pos[axis]
+            ))
+        })?;
+    }
+    Ok(result)
+}
+
+fn translate_pos(pos: Pos, offset: [i64; 3], operation: &str) -> Result<Pos> {
+    position_from_i64(
+        [
+            i64::from(pos[0]) + offset[0],
+            i64::from(pos[1]) + offset[1],
+            i64::from(pos[2]) + offset[2],
+        ],
+        operation,
+    )
 }
 
 fn fmt_pos(pos: Pos) -> String {
@@ -2100,19 +2171,24 @@ fn torus_contains(r: [i64; 3], axis: AxisVec, major: i64, minor: i64) -> bool {
 
 /// Enumerate lattice points in the cube `center ± extent` satisfying
 /// `pred` (called with the offset from `center`).
-fn shape_points(center: Pos, extent: i32, pred: impl Fn([i64; 3]) -> bool) -> Vec<Pos> {
+fn shape_points(center: Pos, extent: i32, pred: impl Fn([i64; 3]) -> bool) -> Result<Vec<Pos>> {
     let mut out = Vec::new();
-    for y in center[1] - extent..=center[1] + extent {
-        for z in center[2] - extent..=center[2] + extent {
-            for x in center[0] - extent..=center[0] + extent {
-                let p = [x, y, z];
-                if pred(rel_pos(p, center)) {
-                    out.push(p);
+    let extent = i64::from(extent);
+    for y in i64::from(center[1]) - extent..=i64::from(center[1]) + extent {
+        for z in i64::from(center[2]) - extent..=i64::from(center[2]) + extent {
+            for x in i64::from(center[0]) - extent..=i64::from(center[0]) + extent {
+                let offset = [
+                    x - i64::from(center[0]),
+                    y - i64::from(center[1]),
+                    z - i64::from(center[2]),
+                ];
+                if pred(offset) {
+                    out.push(position_from_i64([x, y, z], "shape")?);
                 }
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Integer square root (floor) by Newton's method — no floating point.

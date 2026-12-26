@@ -297,9 +297,12 @@ impl ServerPolicy {
 
     pub fn validate(&self) -> Result<(), String> {
         for (axis, (min, max)) in self.world_min.iter().zip(self.world_max).enumerate() {
-            if !(COORD_MIN..=COORD_MAX).contains(min) || !(COORD_MIN..=COORD_MAX).contains(&max) {
+            if axis == 1
+                && (!(COORD_MIN..=COORD_MAX).contains(min)
+                    || !(COORD_MIN..=COORD_MAX).contains(&max))
+            {
                 return Err(format!(
-                    "world bounds on axis {axis} must be within {COORD_MIN}..={COORD_MAX}"
+                    "world bounds on the y axis must be within {COORD_MIN}..={COORD_MAX}"
                 ));
             }
             let dimension = i64::from(max)
@@ -311,6 +314,8 @@ impl ServerPolicy {
                     "world.min must not exceed world.max on axis {axis}"
                 ));
             }
+            usize::try_from(dimension)
+                .map_err(|_| format!("world dimension on axis {axis} exceeds this platform"))?;
         }
         if self.max_fill_blocks <= 0 {
             return Err("world.max_fill_blocks must be greater than zero".into());
@@ -663,9 +668,9 @@ mod tests {
         .unwrap_err()
         .contains("must not exceed"));
         assert!(
-            resolve_toml("[world]\nmin = [-65, 0, 0]\n", HashMap::new(), None)
+            resolve_toml("[world]\nmin = [0, -65, 0]\n", HashMap::new(), None)
                 .unwrap_err()
-                .contains("within -64..=319")
+                .contains("y axis")
         );
         assert!(
             resolve_toml("[world]\nmax_fill_blocks = 0\n", HashMap::new(), None)
@@ -679,6 +684,23 @@ mod tests {
         )
         .unwrap_err()
         .contains("1 MiB"));
+    }
+
+    #[test]
+    fn horizontal_world_bounds_accept_i32_extremes() {
+        let policy = resolve_toml(
+            "[world]\nmin = [-2147483648, 0, -2147483648]\nmax = [2147483647, 32, 2147483647]\n",
+            HashMap::new(),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(policy.world_min, [i32::MIN, 0, i32::MIN]);
+        assert_eq!(policy.world_max, [i32::MAX, 32, i32::MAX]);
+        assert_eq!(
+            policy.world_dimensions(),
+            [4_294_967_296, 33, 4_294_967_296]
+        );
     }
 
     #[test]

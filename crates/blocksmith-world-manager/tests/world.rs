@@ -2,7 +2,7 @@
 //! deliverables checklist.
 
 use blocksmith_world_manager::litematic_io::RegionSelector;
-use blocksmith_world_manager::world::{Axis, Pos, World, MAX_FILL};
+use blocksmith_world_manager::world::{Axis, Pos, World, WorldPolicy, MAX_FILL};
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,6 +34,51 @@ fn fill_rejects_bounds_volume_and_bad_ids_without_mutating() {
     let v = w.fill("stone", [3, 0, 3], [0, 0, 0]).unwrap();
     assert_eq!(v["blocks_added"], 16);
     assert_eq!(w.composite().len(), 16);
+}
+
+#[test]
+fn large_horizontal_worlds_enforce_the_configured_region_and_vertical_range() {
+    let policy = WorldPolicy {
+        bounds_min: [-1_000_000, 0, -1_000_000],
+        bounds_max: [1_000_000, 32, 1_000_000],
+        ..WorldPolicy::default()
+    };
+    let mut world = World::with_policy(policy).unwrap();
+
+    world.place("stone", [900_000, 10, -900_000]).unwrap();
+    assert!(world.place("stone", [1_000_001, 10, 0]).is_err());
+    assert!(world.place("stone", [0, 33, 0]).is_err());
+    assert_eq!(world.composite().len(), 1);
+}
+
+#[test]
+fn i32_horizontal_extremes_are_checked_without_partial_mutation() {
+    let policy = WorldPolicy {
+        bounds_min: [i32::MIN, 0, i32::MIN],
+        bounds_max: [i32::MAX, 32, i32::MAX],
+        ..WorldPolicy::default()
+    };
+    let mut world = World::with_policy(policy).unwrap();
+    world.place("stone", [i32::MIN, 5, 0]).unwrap();
+    world.place("stone", [i32::MAX, 5, 0]).unwrap();
+
+    let fill_error = world
+        .fill("dirt", [i32::MIN, 5, 0], [i32::MAX, 5, 0])
+        .unwrap_err();
+    assert!(fill_error.0.contains("fill block limit"), "{fill_error}");
+    let line_error = world
+        .line("dirt", [i32::MIN, 5, 0], [i32::MAX, 5, 0])
+        .unwrap_err();
+    assert!(line_error.0.contains("fill block limit"), "{line_error}");
+    let replace_error = world
+        .replace("dirt", [i32::MIN, 5, 0], [i32::MAX, 5, 0], false, None)
+        .unwrap_err();
+    assert!(
+        replace_error.0.contains("fill block limit"),
+        "{replace_error}"
+    );
+    assert!(world.ball("dirt", [i32::MAX - 1, 5, 0], 0, 2).is_err());
+    assert_eq!(world.composite().len(), 2);
 }
 
 #[test]

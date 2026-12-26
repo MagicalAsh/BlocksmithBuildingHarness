@@ -63,9 +63,21 @@ impl SnapshotLayout {
         }
     }
 
+    /// Builds a snapshot when its inclusive bounds fit the schematic format.
+    /// Returns `None` for an empty block map or unrepresentable dimensions;
+    /// use [`Self::try_from_blocks`] when the failure reason matters.
     pub fn from_blocks(blocks: HashMap<Pos, String>) -> Option<(Self, [i32; 6])> {
+        Self::try_from_blocks(blocks).ok().flatten()
+    }
+
+    /// Builds a snapshot and reports dimensions that exceed the file format.
+    pub fn try_from_blocks(
+        blocks: HashMap<Pos, String>,
+    ) -> Result<Option<(Self, [i32; 6])>, String> {
         let mut positions = blocks.keys();
-        let first = *positions.next()?;
+        let Some(first) = positions.next().copied() else {
+            return Ok(None);
+        };
         let mut min = first;
         let mut max = first;
         for pos in positions {
@@ -75,12 +87,14 @@ impl SnapshotLayout {
             }
         }
         let bounds = [min[0], min[1], min[2], max[0], max[1], max[2]];
-        let size = [
-            max[0] - min[0] + 1,
-            max[1] - min[1] + 1,
-            max[2] - min[2] + 1,
-        ];
-        Some((Self::new(min, size, blocks), bounds))
+        let mut size = [0; 3];
+        for axis in 0..3 {
+            size[axis] =
+                i32::try_from(i64::from(max[axis]) - i64::from(min[axis]) + 1).map_err(|_| {
+                    format!("schematic dimension on axis {axis} exceeds the format limit")
+                })?;
+        }
+        Ok(Some((Self::new(min, size, blocks), bounds)))
     }
 }
 
@@ -153,13 +167,20 @@ pub fn write_litematic_bytes(name: &str, layout: &SnapshotLayout) -> Result<Vec<
 
 /// The world-space start corner of a parsed region, honouring a declared
 /// negative size (the region extends back from its `Position`).
-fn region_start(position: BlockPos, declared: BlockPos) -> Pos {
-    let axis = |p: i32, s: i32| if s >= 0 { p } else { p + s + 1 };
-    [
-        axis(position.x, declared.x),
-        axis(position.y, declared.y),
-        axis(position.z, declared.z),
-    ]
+fn region_start(position: BlockPos, declared: BlockPos) -> Result<Pos, String> {
+    let axis = |p: i32, s: i32| {
+        let start = if s >= 0 {
+            i64::from(p)
+        } else {
+            i64::from(p) + i64::from(s) + 1
+        };
+        i32::try_from(start).map_err(|_| "schematic region start exceeds the i32 range")
+    };
+    Ok([
+        axis(position.x, declared.x)?,
+        axis(position.y, declared.y)?,
+        axis(position.z, declared.z)?,
+    ])
 }
 
 /// Read every non-air block of the selected regions of a `.litematic` file.
@@ -227,7 +248,7 @@ fn read_blocks_bytes(
     let starts: Vec<Pos> = selected
         .iter()
         .map(|&i| region_start(doc.regions[i].position, doc.regions[i].declared_size()))
-        .collect();
+        .collect::<Result<_, _>>()?;
     let doc_min: Pos = [
         starts.iter().map(|s| s[0]).min().unwrap_or(0),
         starts.iter().map(|s| s[1]).min().unwrap_or(0),
@@ -274,14 +295,21 @@ fn read_blocks_bytes(
                     let canonical = normalize_block(&state_text).map_err(|e| {
                         format!("schematic {} region '{}': {e}", path.display(), region.name)
                     })?;
-                    out.push((
-                        [
-                            start[0] + x as i32 - doc_min[0],
-                            start[1] + y as i32 - doc_min[1],
-                            start[2] + z as i32 - doc_min[2],
-                        ],
-                        canonical,
-                    ));
+                    let mut local = [0; 3];
+                    for axis in 0..3 {
+                        local[axis] = i32::try_from(
+                            i64::from(start[axis]) + [x, y, z][axis] as i64
+                                - i64::from(doc_min[axis]),
+                        )
+                        .map_err(|_| {
+                            format!(
+                                "schematic {} region '{}' exceeds the supported coordinate range",
+                                path.display(),
+                                region.name
+                            )
+                        })?;
+                    }
+                    out.push((local, canonical));
                 }
             }
         }
@@ -308,24 +336,26 @@ pub fn transform_blocks(
             max[a] = max[a].max(p[a]);
         }
     }
+    let size = max.map(|dimension| i64::from(dimension) + 1);
     let mut out: Vec<(Pos, String)> = Vec::with_capacity(blocks.len());
-    for (mut p, id) in blocks {
+    for (p, id) in blocks {
+        let mut p = p.map(i64::from);
         if let Some(axis) = mirror {
             let a = axis.index();
-            p[a] = max[a] - p[a];
+            p[a] = i64::from(max[a]) - p[a];
         }
-        out.push((p, id));
-    }
-    if rotate_degrees != 0 {
-        let (sx, sz) = (max[0] + 1, max[2] + 1);
-        for (pos, _) in &mut out {
-            *pos = match rotate_degrees {
-                90 => [sz - 1 - pos[2], pos[1], pos[0]],
-                180 => [sx - 1 - pos[0], pos[1], sz - 1 - pos[2]],
-                270 => [pos[2], pos[1], sx - 1 - pos[0]],
-                _ => *pos,
-            };
+        let transformed = match rotate_degrees {
+            90 => [size[2] - 1 - p[2], p[1], p[0]],
+            180 => [size[0] - 1 - p[0], p[1], size[2] - 1 - p[2]],
+            270 => [p[2], p[1], size[0] - 1 - p[0]],
+            _ => p,
+        };
+        let mut transformed_pos = [0; 3];
+        for axis in 0..3 {
+            transformed_pos[axis] = i32::try_from(transformed[axis])
+                .map_err(|_| "transformed schematic coordinate exceeds the i32 range")?;
         }
+        out.push((transformed_pos, id));
     }
     let mut min: Pos = [i32::MAX; 3];
     for (p, _) in &out {
@@ -341,7 +371,12 @@ pub fn transform_blocks(
                 Some(Axis::Y.index()),
                 -rotate_degrees,
             )?;
-            Ok(([p[0] - min[0], p[1] - min[1], p[2] - min[2]], state))
+            let mut local = [0; 3];
+            for axis in 0..3 {
+                local[axis] = i32::try_from(i64::from(p[axis]) - i64::from(min[axis]))
+                    .map_err(|_| "transformed schematic dimension exceeds the i32 range")?;
+            }
+            Ok((local, state))
         })
         .collect()
 }
@@ -402,5 +437,17 @@ mod tests {
     fn paste_rejects_unsupported_directional_values() {
         let state = normalize_block("oak_stairs[facing=sideways]").unwrap();
         assert!(transform_blocks(vec![([0, 0, 0], state)], Some(Axis::X), 0).is_err());
+    }
+
+    #[test]
+    fn schematic_layout_rejects_dimensions_outside_format_limit() {
+        let blocks = HashMap::from([
+            ([i32::MIN, 0, 0], "minecraft:stone".to_string()),
+            ([i32::MAX, 0, 0], "minecraft:dirt".to_string()),
+        ]);
+        assert!(matches!(
+            SnapshotLayout::try_from_blocks(blocks),
+            Err(error) if error.contains("format limit")
+        ));
     }
 }
