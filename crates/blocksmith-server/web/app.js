@@ -1045,6 +1045,9 @@
   function addEvent(event) {
     const article = document.createElement('article');
     article.className = `event ${event.kind}${event.discarded ? ' thinking-discarded' : ''}`;
+    if (event.kind === 'thinking' && event.id !== undefined && event.id !== null) {
+      article.dataset.eventId = String(event.id);
+    }
     const heading = document.createElement('div');
     heading.className = 'event-top';
     const dot = document.createElement('i');
@@ -1261,16 +1264,37 @@
     if (signature === latestEventsSignature) return;
     latestEventsSignature = signature;
     if (highlightedEvent !== null && !events.some(event => event.id === highlightedEvent)) clearHighlight();
+    const thinkingPositions = new Map();
+    for (const article of eventsBox.querySelectorAll('.event.thinking[data-event-id]')) {
+      const message = article.querySelector('.event-message');
+      if (!message) continue;
+      thinkingPositions.set(article.dataset.eventId, {
+        scrollTop: message.scrollTop,
+        focused: message === document.activeElement,
+      });
+    }
     const expanded = new Set([...eventsBox.querySelectorAll('details.tool-card[open]')]
       .map(card => card.dataset.cardKey));
+    const previousScrollTop = eventsBox.scrollTop;
     const wasAtBottom = eventsBox.scrollHeight - eventsBox.scrollTop - eventsBox.clientHeight < 20;
+    function restoreScrollPosition() {
+      eventsBox.scrollTop = wasAtBottom ? eventsBox.scrollHeight : previousScrollTop;
+      for (const article of eventsBox.querySelectorAll('.event.thinking[data-event-id]')) {
+        const previous = thinkingPositions.get(article.dataset.eventId);
+        if (!previous) continue;
+        const message = article.querySelector('.event-message');
+        if (!message) continue;
+        message.scrollTop = previous.scrollTop;
+        if (previous.focused) message.focus({ preventScroll: true });
+      }
+    }
     eventsBox.replaceChildren();
     if (!events.length) {
       const empty = document.createElement('div');
       empty.className = 'empty-log';
       empty.innerHTML = '<span class="empty-icon">✳</span><p>Your build story<br>will unfold here.</p>';
       eventsBox.append(empty);
-      if (wasAtBottom) eventsBox.scrollTop = eventsBox.scrollHeight;
+      restoreScrollPosition();
       return;
     }
     for (const card of buildEventCards(events)) {
@@ -1279,7 +1303,7 @@
       eventsBox.append(element);
     }
     updateHighlightButtons();
-    if (wasAtBottom) eventsBox.scrollTop = eventsBox.scrollHeight;
+    restoreScrollPosition();
   }
 
   function displaySessionState(state) {
