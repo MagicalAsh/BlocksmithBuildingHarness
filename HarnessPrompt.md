@@ -135,6 +135,12 @@ not any individual layer.
   Transforms are applied first (relative to the schematic's local origin),
   then the schematic is translated so its min corner lands at `dest_pos`.
   Returns: `{"tool": "paste", "blocks_added": N, "bounds": [...]}`.
+- **`save(name, from_pos, to_pos)`** — Save the enabled-layer composite inside
+  an inclusive region to a named schematic available only in the current
+  session. Saving an existing name replaces it; empty regions are rejected.
+- **`load(name, dest_pos)`** — Place a named schematic saved in this session
+  into the active layer, aligning the saved region's min corner with
+  `dest_pos`. Loading does not consume the saved schematic, so it can be reused.
 - **`validate()`** — Check every layer for blocks outside world bounds and
   invalid IDs. Returns `{ok, errors, warnings}`. Also emit a **warning** (not
   an error) if any `barrier` blocks remain in the composite — that
@@ -154,9 +160,10 @@ not any individual layer.
   the requested changes; the user can download a schematic snapshot from the
   web interface. This is separate from `request_feedback(question)`, which is
   only for a necessary ambiguity that blocks correct work.
-- Schematic files are saved by the application, not by a model tool. The
-  browser's download control snapshots the current composite world; the CLI
-  writes its configured output after the user ends a yielded run.
+- Use `save` and `load` for named, session-local sub-schematics when reusing a
+  region is helpful. These entries are not files and are discarded when the
+  session ends. The browser's download control snapshots the current composite
+  world; the CLI writes its configured output after the user ends a yielded run.
 
 ### Placement primitives
 
@@ -248,6 +255,12 @@ not any individual layer.
   Transforms are applied first (relative to the schematic's local origin),
   then the schematic is translated so its min corner lands at `dest_pos`.
   Returns: `{"tool": "paste", "blocks_added": N, "bounds": [...]}`.
+- **`save(name, from_pos, to_pos)`** — Save the enabled-layer composite inside
+  an inclusive region to a named schematic available only in the current
+  session. Saving an existing name replaces it; empty regions are rejected.
+- **`load(name, dest_pos)`** — Place a named schematic saved in this session
+  into the active layer, aligning the saved region's min corner with
+  `dest_pos`. Loading does not consume the saved schematic, so it can be reused.
 - **`validate()`** — Check every layer for blocks outside world bounds and
   invalid IDs. Returns `{ok, errors, warnings}`. Also emit a **warning** (not
   an error) if any `barrier` blocks remain in the composite — that

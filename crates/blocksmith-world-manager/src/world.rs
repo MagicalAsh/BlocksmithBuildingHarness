@@ -157,6 +157,11 @@ struct UndoEntry {
     kind: UndoKind,
 }
 
+struct SavedSchematic {
+    size: Pos,
+    blocks: HashMap<Pos, String>,
+}
+
 /// Counts and state warnings from one applied write set.
 #[derive(Debug, Default)]
 struct Stats {
@@ -187,6 +192,7 @@ pub struct World {
     active: String,
     undo: VecDeque<UndoEntry>,
     schematics_dir: PathBuf,
+    saved_schematics: HashMap<String, SavedSchematic>,
     exported_path: Option<PathBuf>,
     position_capture: Option<PositionCapture>,
 }
@@ -213,6 +219,7 @@ impl World {
             active: "default".to_string(),
             undo: VecDeque::new(),
             schematics_dir: PathBuf::from("schematics"),
+            saved_schematics: HashMap::new(),
             exported_path: None,
             position_capture: None,
         }
@@ -225,6 +232,83 @@ impl World {
 
     pub fn schematics_dir(&self) -> &Path {
         &self.schematics_dir
+    }
+
+    /// Save a composite region to this world's session-local schematic pool.
+    pub fn save_region(&mut self, name: &str, from: Pos, to: Pos) -> Result<Value> {
+        let name = name.trim();
+        if name.is_empty() {
+            return err("name must not be empty");
+        }
+        let (min, max, _) = self.check_region(from, to, None)?;
+        let blocks = self
+            .composite()
+            .into_iter()
+            .filter(|(pos, _)| in_region(*pos, min, max))
+            .map(|(pos, block)| ([pos[0] - min[0], pos[1] - min[1], pos[2] - min[2]], block))
+            .collect::<HashMap<_, _>>();
+        if blocks.is_empty() {
+            return err("cannot save an empty region");
+        }
+
+        let count = blocks.len();
+        self.saved_schematics.insert(
+            name.to_string(),
+            SavedSchematic {
+                size: [
+                    max[0] - min[0] + 1,
+                    max[1] - min[1] + 1,
+                    max[2] - min[2] + 1,
+                ],
+                blocks,
+            },
+        );
+        Ok(json!({
+            "tool": "save",
+            "name": name,
+            "blocks": count,
+            "bounds": [min[0], min[1], min[2], max[0], max[1], max[2]],
+        }))
+    }
+
+    /// Load a saved session-local schematic, placing its region minimum at `dest`.
+    pub fn load_region(&mut self, name: &str, dest: Pos) -> Result<Value> {
+        let name = name.trim();
+        if name.is_empty() {
+            return err("name must not be empty");
+        }
+        let schematic = self.saved_schematics.get(name).ok_or_else(|| {
+            HarnessError(format!(
+                "saved schematic '{name}' does not exist in this session"
+            ))
+        })?;
+        let idx = self.writable_active_idx()?;
+        self.check_pos(dest, "dest_pos")?;
+        let max = [
+            i64::from(dest[0]) + i64::from(schematic.size[0]) - 1,
+            i64::from(dest[1]) + i64::from(schematic.size[1]) - 1,
+            i64::from(dest[2]) + i64::from(schematic.size[2]) - 1,
+        ];
+        if max
+            .iter()
+            .any(|coordinate| i32::try_from(*coordinate).is_err())
+        {
+            return err("loaded region exceeds coordinate range");
+        }
+        let max = max.map(|coordinate| coordinate as i32);
+        self.check_pos(max, "loaded region max")?;
+        let writes = schematic
+            .blocks
+            .iter()
+            .map(|(local, block)| {
+                (
+                    [dest[0] + local[0], dest[1] + local[1], dest[2] + local[2]],
+                    Some(block.clone()),
+                )
+            })
+            .collect();
+        let stats = self.apply_writes(idx, writes);
+        Ok(self.summary("load", stats, idx))
     }
 
     /// Add a validated, immutable schematic as the bottom layer.
@@ -294,9 +378,17 @@ impl World {
 
     /// The composite block map (enabled layers, bottom-to-top, later wins).
     pub fn composite(&self) -> HashMap<Pos, String> {
+        self.composite_excluding_layers(&HashSet::new())
+    }
+
+    /// The enabled-layer composite with viewer-hidden layers omitted.
+    pub fn composite_excluding_layers(
+        &self,
+        hidden_layers: &HashSet<String>,
+    ) -> HashMap<Pos, String> {
         let mut out = HashMap::new();
         for layer in &self.layers {
-            if layer.enabled {
+            if layer.enabled && !hidden_layers.contains(&layer.name) {
                 out.extend(layer.blocks.iter().map(|(p, b)| (*p, b.clone())));
             }
         }

@@ -3,7 +3,7 @@
 
 use blocksmith_world_manager::litematic_io::RegionSelector;
 use blocksmith_world_manager::world::{Axis, Pos, World, MAX_FILL};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -315,6 +315,37 @@ fn layers_composite_disable_and_write_rules() {
     assert!(w.layer_set_enabled("default", false).is_err());
     w.layer_select("default").unwrap();
     w.place("glass", [1, 0, 0]).unwrap();
+}
+
+#[test]
+fn hidden_layers_are_view_only_while_disabled_layers_leave_the_composite() {
+    let mut w = World::new();
+    w.place("dirt", [0, 0, 0]).unwrap();
+    w.layer_create("l1").unwrap();
+    w.layer_select("l1").unwrap();
+    w.place("stone", [0, 0, 0]).unwrap();
+    w.place("glass", [1, 0, 0]).unwrap();
+
+    let hidden = HashSet::from(["l1".to_string()]);
+    let hidden_composite = w.composite_excluding_layers(&hidden);
+    assert_eq!(hidden_composite.len(), 1);
+    assert_eq!(
+        hidden_composite.get(&[0, 0, 0]),
+        Some(&"minecraft:dirt".to_string())
+    );
+    assert_eq!(w.composite().len(), 2, "hiding must not change the build");
+    assert_eq!(w.layer_list()["layers"][1]["enabled"], true);
+
+    w.layer_set_enabled("l1", false).unwrap();
+    assert_eq!(
+        w.composite().len(),
+        1,
+        "disabling removes the layer from the build"
+    );
+    assert_eq!(
+        w.composite().get(&[0, 0, 0]),
+        Some(&"minecraft:dirt".to_string())
+    );
 }
 
 #[test]

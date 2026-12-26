@@ -41,11 +41,15 @@
   const joinSessionButton = document.querySelector('#join-session');
   const agentSelect = document.querySelector('#agent-select');
   const directionsBox = document.querySelector('#directions');
+  const activityTabs = [...document.querySelectorAll('.activity-tab')];
+  const layerList = document.querySelector('#layer-list');
+  const layersStatus = document.querySelector('#layers-status');
 
   const newSessionAction = '__new_session__';
   const knownSessionsStorageKey = 'blocksmith.knownSessions';
   const sessionRecords = new Map();
   const knownSessionIds = [];
+  const hiddenLayersBySession = new Map();
   let sessionId = '';
   let agentId = '';
   let sessionGeneration = 0;
@@ -217,6 +221,9 @@
   let capabilitySequence = 0;
   let capabilityTimer = 0;
   let agentRunning = false;
+  let latestLayerState = null;
+  let latestLayerStateSignature = '';
+  let layerMutationBusy = false;
 
   function errorText(error, fallback) {
     return (error && error.message) || (typeof error === 'string' && error) || fallback;
@@ -244,6 +251,125 @@
       document.getElementById(inputTab.getAttribute('aria-controls')).hidden = !selected;
     }
     if (focus) tab.focus();
+  }
+
+  function activateActivityTab(tab, focus = false) {
+    for (const activityTab of activityTabs) {
+      const selected = activityTab === tab;
+      activityTab.setAttribute('aria-selected', String(selected));
+      activityTab.tabIndex = selected ? 0 : -1;
+      document.getElementById(activityTab.getAttribute('aria-controls')).hidden = !selected;
+    }
+    if (focus) tab.focus();
+  }
+
+  function hiddenLayersFor(id) {
+    let hidden = hiddenLayersBySession.get(id);
+    if (!hidden) {
+      hidden = new Set();
+      hiddenLayersBySession.set(id, hidden);
+    }
+    return hidden;
+  }
+
+  function renderLayers(state, force = false, statusText = null, statusError = false) {
+    const signature = JSON.stringify(state || null);
+    latestLayerState = state;
+    if (!force && signature === latestLayerStateSignature) return;
+    latestLayerStateSignature = signature;
+    layerList.replaceChildren();
+    const layers = state && Array.isArray(state.layers) ? state.layers : [];
+    if (!sessionId) {
+      layersStatus.textContent = 'Join a session to manage layers.';
+      layersStatus.classList.remove('error');
+      return;
+    }
+    if (!layers.length) {
+      layersStatus.textContent = 'No layers in this build yet.';
+      layersStatus.classList.remove('error');
+      return;
+    }
+
+    layersStatus.textContent = statusText || 'Visibility changes apply only to your view.';
+    layersStatus.classList.toggle('error', statusError);
+    const hidden = hiddenLayersFor(sessionId);
+    const layerNames = new Set(layers.map(layer => layer.name));
+    for (const name of hidden) {
+      if (!layerNames.has(name)) hidden.delete(name);
+    }
+    for (const layer of layers) {
+      const row = document.createElement('div');
+      row.className = 'layer-row';
+      const name = document.createElement('span');
+      name.className = 'layer-name';
+      name.textContent = layer.name;
+      const metadata = document.createElement('span');
+      metadata.className = 'layer-meta';
+      const count = Number.isSafeInteger(layer.blocks) ? layer.blocks.toLocaleString() : '0';
+      metadata.textContent = `${count} blocks${state.active_layer === layer.name ? ' · Active' : ''}`;
+
+      const visibleLabel = document.createElement('label');
+      visibleLabel.className = 'layer-toggle';
+      const visible = document.createElement('input');
+      visible.type = 'checkbox';
+      visible.checked = !hidden.has(layer.name);
+      visible.setAttribute('aria-label', `${layer.name} visible`);
+      visible.addEventListener('change', () => {
+        if (visible.checked) hidden.delete(layer.name);
+        else hidden.add(layer.name);
+        sceneFetchSequence++;
+        sceneRevision = -1;
+        scheduleSceneFetch();
+      });
+      visibleLabel.append(visible, document.createTextNode('Visible'));
+
+      const enabledLabel = document.createElement('label');
+      enabledLabel.className = 'layer-toggle';
+      const enabled = document.createElement('input');
+      enabled.type = 'checkbox';
+      enabled.checked = layer.enabled === true;
+      enabled.disabled = layerMutationBusy || layer.name === 'default' || layer.read_only === true;
+      enabled.setAttribute('aria-label', `${layer.name} enabled`);
+      enabled.addEventListener('change', () => setLayerEnabled(layer.name, enabled.checked));
+      enabledLabel.append(enabled, document.createTextNode('Enabled'));
+
+      row.append(name, metadata, visibleLabel, enabledLabel);
+      layerList.append(row);
+    }
+  }
+
+  async function setLayerEnabled(name, enabled) {
+    if (!sessionId || sessionExpired || layerMutationBusy) return;
+    const id = sessionId;
+    const session = sessionGeneration;
+    layerMutationBusy = true;
+    let statusText = `${name} ${enabled ? 'enabled' : 'disabled'}.`;
+    let statusError = false;
+    renderLayers(latestLayerState, true, 'Updating layer…');
+    try {
+      const response = await fetch(`${sessionPath(id)}/layers/${encodeURIComponent(name)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled }),
+      });
+      await checkResponse(response, 'Could not update layer');
+      const body = await response.json();
+      if (session !== sessionGeneration || id !== sessionId) return;
+      renderLayers(body.layers, true);
+      if (Number.isSafeInteger(body.revision)) latestRevision = Math.max(latestRevision, body.revision);
+      sceneFetchSequence++;
+      sceneRevision = -1;
+      scheduleSceneFetch();
+    } catch (error) {
+      if (session !== sessionGeneration || id !== sessionId) return;
+      statusText = errorText(error, 'Could not update layer.');
+      statusError = true;
+    } finally {
+      layerMutationBusy = false;
+      if (session === sessionGeneration && id === sessionId) {
+        renderLayers(latestLayerState, true, statusText, statusError);
+      }
+    }
   }
 
   function updateSchematicSelection() {
@@ -577,7 +703,11 @@
     const agent = agentGeneration;
     const id = sessionId;
     try {
-      const response = await fetch(`${sessionPath(id)}/scene`, { cache: 'no-store' });
+      const query = new URLSearchParams();
+      const hidden = [...hiddenLayersFor(id)];
+      if (hidden.length) query.set('hidden_layers', hidden.join(','));
+      const suffix = query.size ? `?${query}` : '';
+      const response = await fetch(`${sessionPath(id)}/scene${suffix}`, { cache: 'no-store' });
       await checkResponse(response, 'Scene request failed');
       const scene = await response.json();
       if (!current(session, agent)) return;
@@ -973,6 +1103,7 @@
     blockCount.textContent = state.block_count.toLocaleString();
     download.classList.toggle('disabled', !state.download_ready);
     download.setAttribute('aria-disabled', String(!state.download_ready));
+    renderLayers(state.layers);
     updateSessionSummary(sessionId, state);
     if (Number.isSafeInteger(state.pack_revision) && state.pack_revision !== serverPackRevision) {
       loadServerDefaultPack(state.pack_revision);
@@ -1025,15 +1156,16 @@
     }
     runStopping = state.phase === 'stopping';
     const agentYielded = state.phase === 'yielded';
-    agentRunning = state.phase === 'running' || state.phase === 'starting' || agentYielded;
+    const agentBusy = state.phase === 'running' || state.phase === 'starting';
+    agentRunning = agentBusy || agentYielded;
     updateSchematicControls();
-    stopButton.hidden = !agentRunning && !runStopping;
+    stopButton.hidden = !agentBusy && !runStopping;
     uploadSchematic.hidden = Boolean(agentId);
     stopButton.disabled = runStopping || stopBusy;
     stopButton.textContent = runStopping ? 'Stopping…' : 'Stop agent';
     updateSendButton();
     phasePill.className = `phase-pill ${state.phase}`;
-    const labels = { idle: 'Waiting', starting: 'Starting', running: question ? 'Feedback needed' : 'Building', yielded: 'Finished for now', stopping: 'Stopping', stopped: 'Stopped', completed: 'Complete', error: 'Needs attention' };
+    const labels = { idle: 'Waiting', starting: 'Starting', running: question ? 'Feedback needed' : 'Building', yielded: 'Paused · awaiting input', stopping: 'Stopping', stopped: 'Stopped', completed: 'Complete', error: 'Needs attention' };
     const dot = document.createElement('i');
     phasePill.replaceChildren(dot, document.createTextNode(` ${labels[state.phase] || state.phase}`));
     promptLabel.textContent = question ? 'YOUR FEEDBACK'
@@ -1045,7 +1177,7 @@
     if (state.phase === 'completed') document.querySelector('#world-name').textContent = 'Build complete';
     else if (state.phase === 'stopping') document.querySelector('#world-name').textContent = 'Stopping agent';
     else if (state.phase === 'stopped') document.querySelector('#world-name').textContent = 'Build stopped';
-    else if (agentYielded) document.querySelector('#world-name').textContent = 'Agent finished for now';
+    else if (agentYielded) document.querySelector('#world-name').textContent = 'Agent paused, ready for input';
     else if (question) document.querySelector('#world-name').textContent = 'Waiting for feedback';
     else if (agentRunning) document.querySelector('#world-name').textContent = 'Agent at work';
     else document.querySelector('#world-name').textContent = 'Untitled build';
@@ -1070,6 +1202,7 @@
       const response = await fetch(`${sessionPath(id)}/state`, { cache: 'no-store' });
       if (response.status === 404 && current(session, agent)) {
         sessionExpired = true;
+        renderLayers(null, true);
         const record = getSessionRecord(id);
         record.expired = true;
         record.loaded = true;
@@ -1182,6 +1315,9 @@
       sessionGeneration++;
       sessionId = body.session_id;
       sessionExpired = false;
+      latestLayerState = null;
+      latestLayerStateSignature = '';
+      renderLayers(null, true);
       rememberSession(sessionId);
       sessionInput.value = sessionId;
       sessionStatus.textContent = `Session ${sessionId} · Share this ID to collaborate. Choose a session group below to return to its agents.`;
@@ -1279,6 +1415,21 @@
       else return;
       event.preventDefault();
       activateInputTab(inputTabs[nextIndex], true);
+    });
+  }
+
+  for (const [index, tab] of activityTabs.entries()) {
+    tab.addEventListener('click', () => activateActivityTab(tab));
+    tab.addEventListener('keydown', event => {
+      if (event.altKey || event.ctrlKey || event.metaKey) return;
+      let nextIndex;
+      if (event.key === 'ArrowRight') nextIndex = (index + 1) % activityTabs.length;
+      else if (event.key === 'ArrowLeft') nextIndex = (index + activityTabs.length - 1) % activityTabs.length;
+      else if (event.key === 'Home') nextIndex = 0;
+      else if (event.key === 'End') nextIndex = activityTabs.length - 1;
+      else return;
+      event.preventDefault();
+      activateActivityTab(activityTabs[nextIndex], true);
     });
   }
 

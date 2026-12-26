@@ -27,6 +27,8 @@ fn shared_registry_has_ordered_protocol_independent_tools_only() {
     let names = tools.iter().map(|tool| tool.name()).collect::<Vec<_>>();
 
     assert_eq!(names, world_tool_names());
+    assert!(names.contains(&"save"));
+    assert!(names.contains(&"load"));
     assert!(!names.contains(&"render"));
     assert!(!names.contains(&"request_feedback"));
     let paste_schema = tool("paste").schema().clone();
@@ -148,4 +150,60 @@ fn invalid_export_name_does_not_create_export_result() {
 
     assert!(result.result.is_err());
     assert!(world.exported_path().is_none());
+}
+
+#[test]
+fn named_schematics_snapshot_regions_can_be_loaded_repeatedly_and_are_world_scoped() {
+    let mut world = World::new();
+    world.place("stone", [10, 0, 10]).unwrap();
+    world.place("glass", [11, 1, 11]).unwrap();
+    world.place("dirt", [12, 0, 10]).unwrap();
+
+    let saved = tool("save").execute(
+        &mut world,
+        &json!({"name": "small_build", "from_pos": [10, 0, 10], "to_pos": [11, 1, 11]}),
+        None,
+    );
+    assert_eq!(saved.result.unwrap()["blocks"], 2);
+
+    world.place("dirt", [10, 0, 10]).unwrap();
+    for (name, dest) in [("small_build", [20, 2, 20]), ("small_build", [30, 4, 30])] {
+        assert!(tool("load")
+            .execute(&mut world, &json!({"name": name, "dest_pos": dest}), None,)
+            .result
+            .is_ok());
+    }
+
+    assert_eq!(world.composite_at([20, 2, 20]), Some("minecraft:stone"));
+    assert_eq!(world.composite_at([21, 3, 21]), Some("minecraft:glass"));
+    assert_eq!(world.composite_at([30, 4, 30]), Some("minecraft:stone"));
+    assert_eq!(world.composite_at([31, 5, 31]), Some("minecraft:glass"));
+
+    let before = world.count("stone").unwrap()["count"].as_u64().unwrap();
+    let out_of_bounds = tool("load").execute(
+        &mut world,
+        &json!({"name": "small_build", "dest_pos": [64, 31, 64]}),
+        None,
+    );
+    assert!(out_of_bounds.result.is_err());
+    assert_eq!(
+        world.count("stone").unwrap()["count"].as_u64().unwrap(),
+        before
+    );
+    assert_eq!(world.composite_at([64, 31, 64]), None);
+
+    let mut another_world = World::new();
+    let empty_save = tool("save").execute(
+        &mut another_world,
+        &json!({"name": "empty", "from_pos": [0, 0, 0], "to_pos": [0, 0, 0]}),
+        None,
+    );
+    assert!(empty_save.result.is_err());
+    let missing = tool("load").execute(
+        &mut another_world,
+        &json!({"name": "small_build", "dest_pos": [0, 0, 0]}),
+        None,
+    );
+    assert!(missing.result.is_err());
+    assert_eq!(another_world.count("stone").unwrap()["count"], 0);
 }

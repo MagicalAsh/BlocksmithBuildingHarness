@@ -185,9 +185,9 @@ fn system_prompt_with_render(schematics_dir: &str, render_available: bool) -> St
          - If the read-only user_provided layer is present, it is the user's original build at the bottom of the stack; never select, alter, disable, clear, or delete it. Make all changes in an editable layer.\n\
          - The first user message may include front and elevated views of the original build; inspect both as visual context before making changes.\n\
          - Weighted fills are deterministic per seed; use barrier as filler then replace_weighted to texture a shape.\n\
-         - paste reads .litematic files from the '{schematics_dir}' directory.\n\
+         - paste reads .litematic files from the '{schematics_dir}' directory. Use save(name, from_pos, to_pos) to snapshot an enabled-layer composite region into this session's private schematic pool, then load(name, dest_pos) to place it into the active layer; saved entries can be reused and do not persist across sessions.\n\
          {render_line}- Inspect your work with inspect/bounds/count/find, fix problems (undo reverts one mutation), and call validate before finishing.\n\
-         When you have completed the requested changes for now, call yield as your final tool call with a brief message to the user. This ends the current agentic turn set and waits for the user's next instruction; after they respond, continue from the existing shared world. Do not save a schematic explicitly: the user downloads the current schematic with the web interface's download button.",
+         When you have completed the requested changes for now, call yield as your final tool call with a brief message to the user. This ends the current agentic turn set and waits for the user's next instruction; after they respond, continue from the existing shared world. Use save/load only for reusing sub-regions during this session; the user downloads the current composite schematic with the web interface's download button.",
         mnx = DEFAULT_BOUNDS_MIN[0],
         mxx = DEFAULT_BOUNDS_MAX[0],
         mny = DEFAULT_BOUNDS_MIN[1],
@@ -858,6 +858,8 @@ mod tests {
         assert!(p.contains("inspect the current composite world and existing layers"));
         assert!(p.contains("do not assume the world is empty"));
         assert!(p.contains("front and elevated views"));
+        assert!(p.contains("private schematic pool"));
+        assert!(p.contains("do not persist across sessions"));
         assert!(!p.contains("render(camera_pos, yaw, pitch)"));
     }
 

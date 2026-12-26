@@ -601,6 +601,41 @@ pub fn world_tools() -> Vec<WorldTool> {
         |w, a| w.clear(pos_at(a, "from_pos")?, pos_at(a, "to_pos")?),
     ));
 
+    tools.push(make_tool(
+        "save",
+        "Save the enabled-layer composite inside an inclusive region to a named schematic in this session. Saving the same name replaces that entry.",
+        obj(
+            {
+                let mut p = region_props();
+                p.as_object_mut()
+                    .unwrap()
+                    .insert("name".into(), json!({"type": "string", "description": "Name to use with load"}));
+                p
+            },
+            &["name", "from_pos", "to_pos"],
+        ),
+        |w, a| {
+            w.save_region(
+                &str_at(a, "name")?,
+                pos_at(a, "from_pos")?,
+                pos_at(a, "to_pos")?,
+            )
+        },
+    ));
+
+    tools.push(make_tool(
+        "load",
+        "Load a named schematic saved in this session into the active layer. The saved region's min corner lands at dest_pos; a saved schematic can be loaded repeatedly.",
+        obj(
+            json!({
+                "name": {"type": "string", "description": "Name passed to save"},
+                "dest_pos": pos_schema("Destination for the saved region's min corner [x,y,z]"),
+            }),
+            &["name", "dest_pos"],
+        ),
+        |w, a| w.load_region(&str_at(a, "name")?, pos_at(a, "dest_pos")?),
+    ));
+
     tools.push(make_tool("paste",
         "Insert an in-memory .litematic sub-schematic into the active layer. schematic_base64 is the standard base64 encoding of the file bytes. Optional mirror (x/y/z) and rotate (0/90/180/270 about vertical) apply within the schematic's local box first; then its min corner lands at dest_pos. region selects one region by name (string) or zero-based index (integer); omit for all regions.",
         obj(json!({
@@ -704,6 +739,8 @@ pub fn world_tool_names() -> Vec<&'static str> {
         "mirror",
         "rotate",
         "clear",
+        "save",
+        "load",
         "paste",
         "export_litematic",
         "validate",

@@ -41,11 +41,19 @@
 
       <section class="activity" aria-label="Agent conversation">
         <div class="activity-heading">
-          <span class="section-label">BUILD LOG</span>
+          <div class="activity-tabs" role="tablist" aria-label="Build panel">
+            <button id="build-log-tab" class="activity-tab" type="button" role="tab" aria-selected="true" aria-controls="events" tabindex="0">Build log</button>
+            <button id="layers-tab" class="activity-tab" type="button" role="tab" aria-selected="false" aria-controls="layers-panel" tabindex="-1">Layers</button>
+          </div>
           <span id="connection" class="connection"><i></i> Connecting</span>
         </div>
-        <div id="events" class="events" aria-live="polite">
+        <div id="events" class="events" role="tabpanel" aria-labelledby="build-log-tab" tabindex="0" aria-live="polite">
           <div class="empty-log"><span class="empty-icon">✳</span><p>Your build story<br>will unfold here.</p></div>
+        </div>
+        <div id="layers-panel" class="layers-panel" role="tabpanel" aria-labelledby="layers-tab" tabindex="0" hidden>
+          <p class="layers-description">Hide layers to change only this view. Disable layers to remove them from the build.</p>
+          <p id="layers-status" class="layers-status" role="status" aria-live="polite">Join a session to manage layers.</p>
+          <div id="layer-list" class="layer-list"></div>
         </div>
       </section>
 
