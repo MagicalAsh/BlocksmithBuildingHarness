@@ -533,6 +533,7 @@ async fn run_session_inner(
             .stream();
         let mut saw_stream_item = false;
         let mut yielded = false;
+        let mut stream_error = None;
         let streamed_response = loop {
             let next_item = tokio::select! {
                 biased;
@@ -567,13 +568,12 @@ async fn run_session_inner(
                     break None;
                 }
                 Some(Err(error)) => {
-                    return completed_or_error(completion, format!("model run failed: {error}"));
+                    stream_error = Some(format!("model run failed: {error}"));
+                    break None;
                 }
                 None => {
-                    return completed_or_error(
-                        completion,
-                        "model stream ended without a final response".to_string(),
-                    );
+                    stream_error = Some("model stream ended without a final response".to_string());
+                    break None;
                 }
             }
         };
@@ -598,6 +598,18 @@ async fn run_session_inner(
                     continue;
                 }
                 Some(_) | None => return Ok(PathBuf::from(&config.export_path)),
+            }
+        }
+        if let Some(error) = stream_error {
+            drop(stream);
+            match pause_after_model_error(io, completion, &mut history, &prompt, &error).await {
+                ModelErrorPause::Continue(next_prompt) => {
+                    prompt = next_prompt;
+                    round = 0;
+                    continue;
+                }
+                ModelErrorPause::Completed(path) => return Ok(path),
+                ModelErrorPause::Failed => return completed_or_error(completion, error),
             }
         }
         let response = match streamed_response {
@@ -641,7 +653,20 @@ async fn run_session_inner(
                 let response = match result {
                     Ok(response) => response,
                     Err(error) => {
-                        return completed_or_error(completion, format!("model run failed: {error}"))
+                        let error = format!("model run failed: {error}");
+                        match pause_after_model_error(io, completion, &mut history, &prompt, &error)
+                            .await
+                        {
+                            ModelErrorPause::Continue(next_prompt) => {
+                                prompt = next_prompt;
+                                round = 0;
+                                continue;
+                            }
+                            ModelErrorPause::Completed(path) => return Ok(path),
+                            ModelErrorPause::Failed => {
+                                return completed_or_error(completion, error)
+                            }
+                        }
                     }
                 };
                 reasoning.on_final_content(&response.content, io);
@@ -698,6 +723,43 @@ async fn wait_for_export(completion: Option<&AgentCompletion>) -> PathBuf {
     match completion {
         Some(completion) => completion.wait_for_export().await,
         None => std::future::pending().await,
+    }
+}
+
+enum ModelErrorPause {
+    Continue(rig::message::Message),
+    Completed(PathBuf),
+    Failed,
+}
+
+async fn pause_after_model_error(
+    io: &dyn HarnessIo,
+    completion: Option<&AgentCompletion>,
+    history: &mut Vec<rig::message::Message>,
+    failed_prompt: &rig::message::Message,
+    error: &str,
+) -> ModelErrorPause {
+    if !io.begin_error_pause(error) {
+        return ModelErrorPause::Failed;
+    }
+
+    history.push(failed_prompt.clone());
+    let response = tokio::select! {
+        biased;
+        path = wait_for_export(completion) => return ModelErrorPause::Completed(path),
+        response = io.wait_for_yield_response() => response,
+        _ = io.session_cancelled() => None,
+    };
+    match response {
+        Some(response) if !response.trim().is_empty() => ModelErrorPause::Continue(
+            initial_user_message(
+                &format!(
+                    "The previous model run failed: {error}\nThe user wants you to continue the existing build from its current state and follow this instruction:\n{response}"
+                ),
+                None,
+            ),
+        ),
+        Some(_) | None => ModelErrorPause::Failed,
     }
 }
 
@@ -796,6 +858,94 @@ mod tests {
         fn on_success(&self, _tool: &str, _world: &World) {}
 
         fn on_activity(&self, _tool: &str) {}
+    }
+
+    struct ModelErrorIo {
+        resumable: bool,
+        response: Option<String>,
+        error: Mutex<Option<String>>,
+    }
+
+    impl HarnessIo for ModelErrorIo {
+        fn on_tool_call(&self, _tool: &str, _args: &Value) {}
+
+        fn on_tool_result(&self, _tool: &str, _result: &Value) {}
+
+        fn on_assistant_text(&self, _text: &str) {}
+
+        fn read_line(&self, _prompt: &str) -> Option<String> {
+            None
+        }
+
+        fn request_feedback(&self, _question: &str) -> IoFuture<'_, Option<String>> {
+            Box::pin(async { None })
+        }
+
+        fn begin_error_pause(&self, error: &str) -> bool {
+            *self.error.lock().unwrap() = Some(error.to_string());
+            self.resumable
+        }
+
+        fn wait_for_yield_response(&self) -> IoFuture<'_, Option<String>> {
+            let response = self.response.clone();
+            Box::pin(async move { response })
+        }
+
+        fn cancel_session(&self) {}
+
+        fn session_cancelled(&self) -> IoFuture<'_, ()> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    #[tokio::test]
+    async fn model_error_pause_preserves_prompt_and_accepts_a_continuation() {
+        let io = ModelErrorIo {
+            resumable: true,
+            response: Some("add a roof".to_string()),
+            error: Mutex::new(None),
+        };
+        let mut history = vec![initial_user_message("original task", None)];
+        let failed_prompt = initial_user_message("current task", None);
+
+        let result = pause_after_model_error(
+            &io,
+            None,
+            &mut history,
+            &failed_prompt,
+            "model run failed: provider unavailable",
+        )
+        .await;
+
+        assert_eq!(history.len(), 2);
+        assert!(matches!(result, ModelErrorPause::Continue(_)));
+        assert_eq!(
+            io.error.lock().unwrap().as_deref(),
+            Some("model run failed: provider unavailable")
+        );
+    }
+
+    #[tokio::test]
+    async fn model_error_pause_keeps_the_failure_for_non_resumable_io() {
+        let io = ModelErrorIo {
+            resumable: false,
+            response: Some("retry".to_string()),
+            error: Mutex::new(None),
+        };
+        let mut history = vec![initial_user_message("original task", None)];
+        let failed_prompt = initial_user_message("current task", None);
+
+        let result = pause_after_model_error(
+            &io,
+            None,
+            &mut history,
+            &failed_prompt,
+            "model run failed: provider unavailable",
+        )
+        .await;
+
+        assert!(matches!(result, ModelErrorPause::Failed));
+        assert_eq!(history.len(), 1);
     }
 
     #[test]

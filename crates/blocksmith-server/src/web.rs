@@ -224,7 +224,7 @@ struct WebIo {
     directions: Mutex<VecDeque<String>>,
     feedback: Mutex<Option<PendingFeedback>>,
     yield_input: Mutex<Option<PendingYield>>,
-    yield_signal: Notify,
+    yield_signal: Mutex<Arc<Notify>>,
     next_feedback_id: AtomicU64,
     cancellation: SessionCancellation,
     agent_record: Mutex<Option<Weak<AgentRecord>>>,
@@ -289,7 +289,7 @@ impl WebIo {
             directions: Mutex::new(VecDeque::new()),
             feedback: Mutex::new(None),
             yield_input: Mutex::new(None),
-            yield_signal: Notify::new(),
+            yield_signal: Mutex::new(Arc::new(Notify::new())),
             next_feedback_id: AtomicU64::new(1),
             cancellation: SessionCancellation::default(),
             agent_record: Mutex::new(None),
@@ -352,6 +352,20 @@ impl WebIo {
         {
             record.pause();
         }
+    }
+
+    fn notify_yield(&self) {
+        self.yield_signal
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .notify_one();
+    }
+
+    fn clear_yield_signal(&self) {
+        *self
+            .yield_signal
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::new(Notify::new());
     }
 
     fn expire(&self) {
@@ -492,6 +506,7 @@ impl WebIo {
             {
                 let mut data = self.data.lock().unwrap_or_else(PoisonError::into_inner);
                 data.phase = "running".to_string();
+                data.error = None;
                 drop(data);
                 drop(yield_input);
                 self.record("user", prompt, false);
@@ -570,7 +585,33 @@ impl WebIo {
         self.set_phase("yielded", None);
         self.record("status", format!("Agent yielded: {message}"), false);
         self.pause_agent();
-        self.yield_signal.notify_one();
+        self.notify_yield();
+        true
+    }
+
+    fn begin_error_pause(&self, message: &str) -> bool {
+        self.clear_yield_signal();
+        let (sender, receiver) = oneshot::channel();
+        let mut pending = self
+            .yield_input
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if pending.is_some() {
+            return false;
+        }
+        *pending = Some(PendingYield {
+            sender: Some(sender),
+            receiver: Some(receiver),
+        });
+        drop(pending);
+        self.set_phase("yielded", Some(message.to_string()));
+        self.record("error", message, false);
+        self.record(
+            "status",
+            "Agent paused after a model failure; waiting for input.",
+            false,
+        );
+        self.pause_agent();
         true
     }
 
@@ -591,7 +632,7 @@ impl WebIo {
         self.set_phase("yielded", None);
         self.record("status", "Agent paused by user.", false);
         self.pause_agent();
-        self.yield_signal.notify_one();
+        self.notify_yield();
         true
     }
 
@@ -689,8 +730,17 @@ impl HarnessIo for WebIo {
         WebIo::begin_yield(self, message)
     }
 
+    fn begin_error_pause(&self, message: &str) -> bool {
+        WebIo::begin_error_pause(self, message)
+    }
+
     fn yield_requested(&self) -> IoFuture<'_, ()> {
-        Box::pin(self.yield_signal.notified())
+        let signal = self
+            .yield_signal
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        Box::pin(async move { signal.notified().await })
     }
 
     fn wait_for_yield_response(&self) -> IoFuture<'_, Option<String>> {
@@ -3505,6 +3555,11 @@ mod tests {
     }
 
     #[derive(Clone)]
+    struct MockErrorRecoveryConfig {
+        requests: Arc<Mutex<Vec<serde_json::Value>>>,
+    }
+
+    #[derive(Clone)]
     struct MockToolResponse {
         name: String,
         arguments: String,
@@ -3590,6 +3645,65 @@ mod tests {
             "usage": config.usage
         }))
         .into_response()
+    }
+
+    async fn mock_error_recovery_completion(
+        State(config): State<Arc<MockErrorRecoveryConfig>>,
+        Json(request): Json<serde_json::Value>,
+    ) -> Response {
+        let request_index = {
+            let mut requests = config.requests.lock().unwrap();
+            requests.push(request.clone());
+            requests.len() - 1
+        };
+        if request_index < 2 {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+
+        let partial_response = json!({
+            "id": "chatcmpl-recovered",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": request["model"],
+            "choices": [{
+                "index": 0,
+                "delta": { "role": "assistant", "content": "Recovered." },
+                "finish_reason": null
+            }]
+        });
+        let final_response = json!({
+            "id": "chatcmpl-recovered",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": request["model"],
+            "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }]
+        });
+        Response::builder()
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .body(axum::body::Body::from(format!(
+                "data: {partial_response}\n\ndata: {final_response}\n\ndata: [DONE]\n\n"
+            )))
+            .unwrap()
+    }
+
+    async fn start_mock_error_recovery_server() -> (
+        String,
+        tokio::task::JoinHandle<()>,
+        Arc<Mutex<Vec<serde_json::Value>>>,
+    ) {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let config = Arc::new(MockErrorRecoveryConfig {
+            requests: Arc::clone(&requests),
+        });
+        let app = Router::new()
+            .route("/v1/chat/completions", post(mock_error_recovery_completion))
+            .with_state(config);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{address}/v1/"), server, requests)
     }
 
     async fn start_mock_completion_server(
@@ -5197,6 +5311,83 @@ mod tests {
             waiting.await.unwrap(),
             Some("Make the roof blue.".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn model_error_pause_shows_error_and_waits_without_signaling_yield() {
+        let io = Arc::new(WebIo::new());
+        let error = "model run failed: provider unavailable";
+        io.notify_yield();
+        assert!(io.begin_error_pause(error));
+        let snapshot = io.snapshot();
+        assert_eq!(snapshot.phase, "yielded");
+        assert_eq!(snapshot.error.as_deref(), Some(error));
+
+        let waiting_io = io.clone();
+        let waiting = tokio::spawn(async move { waiting_io.wait_for_yield_response().await });
+        tokio::task::yield_now().await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(5), io.yield_requested())
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            io.submit_prompt("retry with a smaller build".to_string()),
+            PromptDisposition::Yielded
+        ));
+        assert_eq!(
+            waiting.await.unwrap(),
+            Some("retry with a smaller build".to_string())
+        );
+        let snapshot = io.snapshot();
+        assert_eq!(snapshot.phase, "running");
+        assert!(snapshot.error.is_none());
+        assert!(snapshot
+            .events
+            .iter()
+            .any(|event| event.kind == "error" && event.message == error));
+    }
+
+    #[tokio::test]
+    async fn failed_stream_and_fallback_can_resume_with_a_new_prompt() {
+        let (base_url, server, requests) = start_mock_error_recovery_server().await;
+        let state = test_state();
+        let mut run = start_agent_until_feedback(&state, &base_url, "test-model").await;
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let snapshot = state.0.io.snapshot();
+                if snapshot.phase == "yielded" && snapshot.error.is_some() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            state
+                .0
+                .io
+                .submit_prompt("continue after the provider error".to_string()),
+            PromptDisposition::Yielded
+        ));
+
+        let result = tokio::time::timeout(Duration::from_secs(10), &mut run)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            result,
+            Err(SessionError(message)) if message.contains("model stopped after 1 round(s) without yielding")
+        ));
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        let resumed_request = requests[2]["messages"].to_string();
+        assert!(resumed_request.contains("Build a small house."));
+        assert!(resumed_request.contains("The previous model run failed"));
+        assert!(resumed_request.contains("continue after the provider error"));
+        server.abort();
     }
 
     #[test]

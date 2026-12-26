@@ -192,6 +192,11 @@ pub trait HarnessIo: Send + Sync {
     fn begin_yield(&self, _message: &str) -> bool {
         false
     }
+    /// Begin a user-visible pause after a model failure. Implementations
+    /// without a resumable user channel should return `false`.
+    fn begin_error_pause(&self, _message: &str) -> bool {
+        false
+    }
     /// Resolves when the current model stream should be interrupted for yield.
     fn yield_requested(&self) -> IoFuture<'_, ()> {
         Box::pin(std::future::pending())
@@ -343,6 +348,14 @@ impl HarnessIo for CliIo {
         true
     }
 
+    fn begin_error_pause(&self, message: &str) -> bool {
+        if !self.resume_after_yield {
+            return false;
+        }
+        eprintln!("Model run failed: {message}");
+        true
+    }
+
     fn yield_requested(&self) -> IoFuture<'_, ()> {
         Box::pin(self.yield_signal.notified())
     }
@@ -402,6 +415,7 @@ mod tests {
         assert!(io.begin_yield("Ready."));
         io.yield_requested().await;
         assert_eq!(io.wait_for_yield_response().await, Some(String::new()));
+        assert!(!io.begin_error_pause("model run failed"));
     }
 
     #[test]
