@@ -8,6 +8,8 @@
   const clearSchematic = document.querySelector('#clear-schematic');
   const inputTabs = [...document.querySelectorAll('.prompt-tab')];
   const thinkingEffort = document.querySelector('#thinking-effort');
+  const maxTurns = document.querySelector('#max-turns');
+  const maxTurnsValue = document.querySelector('#max-turns-value');
   const temperatureSlider = document.querySelector('#temperature-slider');
   const temperatureStatus = document.querySelector('#temperature-status');
   const temperature = document.querySelector('#temperature');
@@ -49,6 +51,7 @@
   const savedBuildReturn = document.querySelector('#saved-build-return');
 
   const newSessionAction = '__new_session__';
+  const maxTurnOptions = [32, 64, 128, 256, 512, 'infinity'];
   const knownSessionsStorageKey = 'blocksmith.knownSessions';
   const sessionRecords = new Map();
   const knownSessionIds = [];
@@ -495,6 +498,17 @@
       && value <= max;
     temperature.value = String(validDefault ? value : defaultTemperature);
     temperatureValue.value = String(Number(temperature.value));
+  }
+
+  function selectedMaxTurns() {
+    return maxTurnOptions[Number(maxTurns.value)];
+  }
+
+  function updateMaxTurnsValue() {
+    const value = selectedMaxTurns();
+    maxTurnsValue.value = value === 'infinity' ? '∞' : String(value);
+    maxTurns.setAttribute('aria-valuetext', value === 'infinity' ? 'Infinity turns' : `${value} turns`);
+    maxTurns.classList.toggle('infinity-selected', value === 'infinity');
   }
 
   function setImageInputSupport(support, status = null) {
@@ -1622,6 +1636,8 @@
   temperature.addEventListener('input', () => {
     temperatureValue.value = String(Number(temperature.value));
   });
+  maxTurns.addEventListener('input', updateMaxTurnsValue);
+  updateMaxTurnsValue();
   thinkingEffort.addEventListener('change', updateTemperatureVisibility);
   modelInput.addEventListener('input', requestModelCapabilities);
 
@@ -1673,6 +1689,7 @@
         data.append('thinking_effort', thinkingEffort.value);
         data.append('temperature', temperature.disabled ? '' : String(Number(temperature.value)));
         data.append('model', modelInput.value.trim());
+        data.append('max_turns', String(selectedMaxTurns()));
         data.append('schematic', selectedSchematic, selectedSchematic.name);
         response = await fetch(`${sessionPath(id)}/completion`, { method: 'POST', body: data });
       } else {
@@ -1683,6 +1700,7 @@
             thinking_effort: thinkingEffort.value,
             temperature: temperature.disabled ? null : Number(temperature.value),
             model: modelInput.value.trim() || null,
+            ...(starting ? { max_turns: selectedMaxTurns() } : {}),
           }),
         });
       }

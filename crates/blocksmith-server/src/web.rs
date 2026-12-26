@@ -724,6 +724,8 @@ struct PromptRequest {
     model: Option<String>,
     #[serde(default)]
     temperature: Option<f64>,
+    #[serde(default)]
+    max_turns: Option<Value>,
 }
 
 struct CompletionRequest {
@@ -731,6 +733,7 @@ struct CompletionRequest {
     thinking_effort: ThinkingEffort,
     model: Option<String>,
     temperature: Option<f64>,
+    max_turns: Option<Value>,
     schematic: Vec<u8>,
 }
 
@@ -1328,11 +1331,36 @@ fn validate_temperature(temperature: Option<f64>) -> Result<Option<f64>, String>
     Ok(Some(temperature))
 }
 
+fn validate_max_turns(max_turns: Option<Value>) -> Result<Option<usize>, String> {
+    let Some(value) = max_turns else {
+        return Ok(None);
+    };
+    let turns = match value {
+        Value::Number(number) => number
+            .as_u64()
+            .and_then(|turns| usize::try_from(turns).ok()),
+        Value::String(value) if value.trim().eq_ignore_ascii_case("infinity") => {
+            return Ok(Some(usize::MAX));
+        }
+        Value::String(value) => value.trim().parse::<usize>().ok(),
+        _ => None,
+    };
+    match turns {
+        Some(turns) if [32, 64, 128, 256, 512].contains(&turns) => Ok(Some(turns)),
+        _ => Err("max_turns must be 32, 64, 128, 256, 512, or infinity".to_string()),
+    }
+}
+
+fn resolve_max_turns(max_turns: Option<Value>, configured: usize) -> Result<usize, String> {
+    Ok(validate_max_turns(max_turns)?.unwrap_or(configured))
+}
+
 async fn parse_completion_request(mut multipart: Multipart) -> Result<CompletionRequest, ApiError> {
     let mut prompt = None;
     let mut thinking_effort = None;
     let mut model = None;
     let mut temperature = None;
+    let mut max_turns = None;
     let mut schematic = None;
 
     while let Some(field) = multipart.next_field().await.map_err(|error| {
@@ -1471,6 +1499,23 @@ async fn parse_completion_request(mut multipart: Multipart) -> Result<Completion
                     })?)
                 });
             }
+            "max_turns" => {
+                if max_turns.is_some() {
+                    return Err(ApiError(
+                        StatusCode::BAD_REQUEST,
+                        "completion form contains duplicate max_turns fields".to_string(),
+                    ));
+                }
+                let value = field.text().await.map_err(|error| {
+                    ApiError(
+                        StatusCode::BAD_REQUEST,
+                        format!("invalid max_turns field: {error}"),
+                    )
+                })?;
+                validate_max_turns(Some(Value::String(value.clone())))
+                    .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
+                max_turns = Some(Value::String(value));
+            }
             _ => {
                 return Err(ApiError(
                     StatusCode::BAD_REQUEST,
@@ -1490,6 +1535,7 @@ async fn parse_completion_request(mut multipart: Multipart) -> Result<Completion
         thinking_effort: thinking_effort.unwrap_or_default(),
         model,
         temperature: temperature.flatten(),
+        max_turns,
         schematic: schematic.ok_or_else(|| {
             ApiError(
                 StatusCode::BAD_REQUEST,
@@ -1898,6 +1944,8 @@ async fn prompt_handler(
 ) -> Result<Json<PromptResponse>, ApiError> {
     let prompt = validate_prompt(&request.prompt)
         .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
+    let max_turns = resolve_max_turns(request.max_turns.clone(), state.0.max_turns)
+        .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
     let mut control = state.0.control.lock().await;
     if control.active {
         if state.0.io.snapshot().phase == "stopping" {
@@ -1960,7 +2008,7 @@ async fn prompt_handler(
         initial_prompt: prompt.clone(),
         initial_images: None,
         interactive: true,
-        max_turns: state.0.max_turns,
+        max_turns,
         max_rounds: state.0.max_rounds,
         export_path: state.0.output_string.clone(),
     };
@@ -1994,6 +2042,8 @@ async fn completion_handler(
 ) -> Result<Json<PromptResponse>, ApiError> {
     let request = parse_completion_request(multipart).await?;
     let prompt = validate_prompt(&request.prompt)
+        .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
+    let max_turns = resolve_max_turns(request.max_turns.clone(), state.0.max_turns)
         .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
     let temperature = validate_temperature(request.temperature)
         .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
@@ -2056,7 +2106,7 @@ async fn completion_handler(
         initial_prompt: prompt.clone(),
         initial_images: Some(images),
         interactive: true,
-        max_turns: state.0.max_turns,
+        max_turns,
         max_rounds: state.0.max_rounds,
         export_path: state.0.output_string.clone(),
     };
@@ -2570,6 +2620,8 @@ async fn agent_prompt(
 ) -> Result<Json<PromptResponse>, ApiError> {
     let prompt = validate_prompt(&request.prompt)
         .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
+    validate_max_turns(request.max_turns.clone())
+        .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
     let (handle, build, io) = resolve_agent(&state, &session, &agent)?;
     let _lifecycle = io.lifecycle.lock().unwrap_or_else(PoisonError::into_inner);
     let record = build
@@ -2670,6 +2722,8 @@ async fn session_completion(
     let request = parse_completion_request(multipart).await?;
     let prompt = validate_prompt(&request.prompt)
         .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
+    validate_max_turns(request.max_turns.clone())
+        .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
     let model = validate_model_id(request.model)
         .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?
         .unwrap_or_else(|| state.0.model_name.clone());
@@ -2715,6 +2769,7 @@ async fn session_completion(
         thinking_effort: request.thinking_effort,
         model: Some(model),
         temperature: request.temperature,
+        max_turns: request.max_turns,
     };
     start_agent(
         &state,
@@ -2740,6 +2795,8 @@ async fn start_agent(
     let prompt = validate_prompt(&request.prompt)
         .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
     let temperature = validate_temperature(request.temperature)
+        .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
+    let max_turns = resolve_max_turns(request.max_turns, state.0.max_turns)
         .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
     let model = validate_model_id(request.model)
         .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?
@@ -2781,7 +2838,7 @@ async fn start_agent(
         initial_prompt: prompt.clone(),
         initial_images: images,
         interactive: true,
-        max_turns: state.0.max_turns,
+        max_turns,
         max_rounds: state.0.max_rounds,
         export_path: path.to_string_lossy().into_owned(),
     };
@@ -2853,6 +2910,7 @@ async fn run_managed_agent(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::extract::FromRequest;
     use blocksmith_harness::world::World;
     use blocksmith_harness::world::USER_PROVIDED_LAYER;
     use std::ffi::OsString;
@@ -2953,6 +3011,30 @@ mod tests {
         }
     }
 
+    async fn parse_completion_form(max_turns: Option<&str>) -> Result<CompletionRequest, ApiError> {
+        const BOUNDARY: &str = "turn-limit-boundary";
+        let mut body = format!(
+            "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nBuild a tower\r\n"
+        );
+        if let Some(max_turns) = max_turns {
+            body.push_str(&format!(
+                "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"max_turns\"\r\n\r\n{max_turns}\r\n"
+            ));
+        }
+        body.push_str(&format!(
+            "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"schematic\"; filename=\"test.litematic\"\r\nContent-Type: application/octet-stream\r\n\r\nx\r\n--{BOUNDARY}--\r\n"
+        ));
+        let request = axum::http::Request::builder()
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={BOUNDARY}"),
+            )
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        let multipart = Multipart::from_request(request, &()).await.unwrap();
+        parse_completion_request(multipart).await
+    }
+
     fn read_downloaded_blocks(bytes: &[u8]) -> Vec<([i32; 3], String)> {
         let path = test_file_path("downloaded");
         std::fs::write(&path, bytes).unwrap();
@@ -3049,6 +3131,7 @@ mod tests {
             thinking_effort: ThinkingEffort::Default,
             model: None,
             temperature: None,
+            max_turns: None,
         };
         assert!(
             agent_prompt(
@@ -3086,6 +3169,7 @@ mod tests {
                 thinking_effort: ThinkingEffort::Default,
                 model: None,
                 temperature: None,
+                max_turns: None,
             }),
         )
         .await
@@ -3647,6 +3731,7 @@ mod tests {
                 thinking_effort: ThinkingEffort::Default,
                 model: None,
                 temperature: None,
+                max_turns: None,
             }),
         )
         .await
@@ -3702,6 +3787,7 @@ mod tests {
                 thinking_effort: ThinkingEffort::Default,
                 model: Some("mock-model".into()),
                 temperature: None,
+                max_turns: None,
             }),
         )
         .await
@@ -3795,6 +3881,7 @@ mod tests {
                 thinking_effort: ThinkingEffort::Default,
                 model: Some("mock-model".to_string()),
                 temperature: None,
+                max_turns: None,
             }),
         )
         .await
@@ -3821,6 +3908,7 @@ mod tests {
                 thinking_effort: ThinkingEffort::Default,
                 model: None,
                 temperature: None,
+                max_turns: None,
             }),
         )
         .await
@@ -4587,6 +4675,74 @@ mod tests {
         assert_eq!(selected.temperature, Some(1.2));
     }
 
+    #[test]
+    fn max_turns_validation_accepts_choices_and_preserves_the_configured_fallback() {
+        let omitted =
+            serde_json::from_str::<PromptRequest>(r#"{"prompt":"build a tower"}"#).unwrap();
+        assert_eq!(resolve_max_turns(omitted.max_turns, 96).unwrap(), 96);
+
+        for turns in [32, 64, 128, 256, 512] {
+            let request = serde_json::from_value::<PromptRequest>(json!({
+                "prompt": "build a tower",
+                "max_turns": turns,
+            }))
+            .unwrap();
+            assert_eq!(resolve_max_turns(request.max_turns, 96).unwrap(), turns);
+        }
+
+        for infinity in ["infinity", "Infinity"] {
+            let request = serde_json::from_value::<PromptRequest>(json!({
+                "prompt": "build a tower",
+                "max_turns": infinity,
+            }))
+            .unwrap();
+            assert_eq!(
+                resolve_max_turns(request.max_turns, 96).unwrap(),
+                usize::MAX
+            );
+        }
+
+        for invalid in [
+            json!(0),
+            json!(33),
+            json!(-1),
+            json!(32.5),
+            json!(usize::MAX),
+            json!("unlimited"),
+            json!(usize::MAX.to_string()),
+            json!(true),
+            json!({}),
+        ] {
+            let request = serde_json::from_value::<PromptRequest>(json!({
+                "prompt": "build a tower",
+                "max_turns": invalid,
+            }))
+            .unwrap();
+            assert!(resolve_max_turns(request.max_turns, 96).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn completion_multipart_validates_max_turns_and_keeps_omission_optional() {
+        let selected = parse_completion_form(Some("512")).await.unwrap();
+        assert_eq!(resolve_max_turns(selected.max_turns, 96).unwrap(), 512);
+
+        let infinity = parse_completion_form(Some("infinity")).await.unwrap();
+        assert_eq!(
+            resolve_max_turns(infinity.max_turns, 96).unwrap(),
+            usize::MAX
+        );
+
+        let omitted = parse_completion_form(None).await.unwrap();
+        assert_eq!(resolve_max_turns(omitted.max_turns, 96).unwrap(), 96);
+
+        let error = match parse_completion_form(Some("33")).await {
+            Err(error) => error,
+            Ok(_) => panic!("unsupported max_turns should be rejected"),
+        };
+        assert_eq!(error.0, StatusCode::BAD_REQUEST);
+    }
+
     #[tokio::test]
     async fn invalid_temperature_is_rejected_before_starting_a_build() {
         let state = test_state();
@@ -4597,6 +4753,7 @@ mod tests {
                 thinking_effort: ThinkingEffort::Default,
                 model: None,
                 temperature: Some(2.1),
+                max_turns: None,
             }),
         )
         .await
@@ -4799,6 +4956,7 @@ mod tests {
                 thinking_effort: ThinkingEffort::High,
                 model: Some("ignored-model".to_string()),
                 temperature: Some(1.3),
+                max_turns: None,
             }),
         )
         .await
@@ -4822,6 +4980,7 @@ mod tests {
                 thinking_effort: ThinkingEffort::High,
                 model: Some("ignored-model".to_string()),
                 temperature: Some(1.6),
+                max_turns: None,
             }),
         )
         .await

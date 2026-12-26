@@ -143,6 +143,12 @@ button, textarea, select { font: inherit; }
 .thinking-control label { flex: none; margin: 0; }
 .thinking-control select { min-width: 0; min-height: 36px; flex: 1; padding: 7px 9px; border: 1px solid rgba(215,229,202,.13); border-radius: 6px; outline: none; background: #101510; color: var(--ink); font: var(--form-control-size) 'DM Sans', sans-serif; }
 .thinking-control select:focus { border-color: rgba(196,240,111,.65); box-shadow: 0 0 0 3px rgba(196,240,111,.07); }
+.turns-control { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 8px 9px; margin-top: 11px; }
+.turns-control label { margin: 0; }
+.turns-control-value { display: flex; min-width: 0; align-items: center; gap: 10px; }
+.turns-control input { min-width: 0; flex: 1; accent-color: var(--green); cursor: pointer; }
+.turns-control input.infinity-selected { animation: turns-rainbow 6s linear infinite; }
+.turns-control output { min-width: 3.2em; color: var(--ink); font: 12px var(--mono); text-align: right; }
 .temperature-control { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 8px 9px; margin-top: 11px; }
 .temperature-control label { margin: 0; }
 .temperature-control-value { display: flex; min-width: 0; align-items: center; }
@@ -248,6 +254,18 @@ button, textarea, select { font: inherit; }
 .world-footer { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: center; gap: 12px; min-height: 19px; color: var(--soft); font: 12px var(--mono); }
 .world-footer .usage-summary { grid-column: 2; justify-self: center; min-width: 0; max-width: 100%; padding: 5px 8px; overflow-wrap: anywhere; text-align: center; }
 @keyframes pulse { 50% { opacity: .42; } }
+@keyframes turns-rainbow {
+  0% { accent-color: #ff6464; filter: drop-shadow(0 0 2px #ff6464) hue-rotate(0deg); }
+  100% { accent-color: #ff6464; filter: drop-shadow(0 0 2px #ff6464) hue-rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .turns-control input.infinity-selected {
+    animation: none;
+    accent-color: #a875ff;
+    filter: drop-shadow(0 0 2px #a875ff);
+  }
+}
 
 @media (max-width: 1000px) {
   body { min-width: 680px; }
