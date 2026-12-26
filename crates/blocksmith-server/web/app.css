@@ -154,7 +154,7 @@ button, textarea, select { font: inherit; }
 .temperature-control-value { display: flex; min-width: 0; align-items: center; }
 .temperature-slider { display: flex; min-width: 0; flex: 1; align-items: center; gap: 10px; }
 .temperature-slider[hidden] { display: none; }
-.temperature-slider input { min-width: 0; flex: 1; accent-color: var(--green); cursor: pointer; }
+.temperature-slider input { min-width: 0; flex: 1; accent-color: var(--temperature-accent, var(--green)); cursor: pointer; }
 .temperature-slider output { min-width: 3.2em; color: var(--ink); font: 12px var(--mono); text-align: right; }
 .temperature-status { color: var(--muted); font-size: 12px; }
 .temperature-status[hidden] { display: none; }

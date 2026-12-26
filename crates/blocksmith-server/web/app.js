@@ -497,7 +497,20 @@
       && value >= min
       && value <= max;
     temperature.value = String(validDefault ? value : defaultTemperature);
-    temperatureValue.value = String(Number(temperature.value));
+    updateTemperatureDisplay();
+  }
+
+  function updateTemperatureDisplay() {
+    const selected = Number(temperature.value);
+    temperatureValue.value = String(selected);
+    if (selected < 1.3) {
+      temperature.style.removeProperty('--temperature-accent');
+      return;
+    }
+    const max = Number(temperature.max);
+    const progress = max > 1.3 ? Math.min((selected - 1.3) / (max - 1.3), 1) : 1;
+    const hue = 32 * (1 - progress);
+    temperature.style.setProperty('--temperature-accent', `hsl(${hue} 90% 58%)`);
   }
 
   function selectedMaxTurns() {
@@ -1633,9 +1646,7 @@
     previewSchematic(null);
   });
 
-  temperature.addEventListener('input', () => {
-    temperatureValue.value = String(Number(temperature.value));
-  });
+  temperature.addEventListener('input', updateTemperatureDisplay);
   maxTurns.addEventListener('input', updateMaxTurnsValue);
   updateMaxTurnsValue();
   thinkingEffort.addEventListener('change', updateTemperatureVisibility);
