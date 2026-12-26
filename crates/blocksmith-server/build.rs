@@ -67,6 +67,8 @@ fn build_renderer() -> Result<(), String> {
     let wasm_bindgen_args = [
         OsString::from("--target"),
         OsString::from("web"),
+        OsString::from("--remove-name-section"),
+        OsString::from("--remove-producers-section"),
         OsString::from("--out-name"),
         OsString::from("minecraft_render"),
         OsString::from("--out-dir"),
@@ -79,7 +81,27 @@ fn build_renderer() -> Result<(), String> {
         workspace_root,
         &format!("install wasm-bindgen-cli {WASM_BINDGEN_VERSION} to match Cargo.lock"),
         false,
+    )?;
+
+    compress_wasm(
+        &generated_dir.join("minecraft_render_bg.wasm"),
+        &generated_dir.join("minecraft_render_bg.wasm.gz"),
     )
+}
+
+fn compress_wasm(input_path: &Path, output_path: &Path) -> Result<(), String> {
+    let input = fs::File::open(input_path)
+        .map_err(|error| format!("cannot open {}: {error}", input_path.display()))?;
+    let output = fs::File::create(output_path)
+        .map_err(|error| format!("cannot create {}: {error}", output_path.display()))?;
+    let mut encoder = flate2::write::GzEncoder::new(output, flate2::Compression::best());
+    let mut input = input;
+    std::io::copy(&mut input, &mut encoder)
+        .map_err(|error| format!("cannot gzip {}: {error}", input_path.display()))?;
+    encoder
+        .finish()
+        .map_err(|error| format!("cannot finish {}: {error}", output_path.display()))?;
+    Ok(())
 }
 
 fn check_wasm_bindgen_version(program: &OsStr, working_directory: &Path) -> Result<(), String> {

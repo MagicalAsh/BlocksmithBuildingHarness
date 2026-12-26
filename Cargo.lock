@@ -2570,6 +2570,7 @@ dependencies = [
  "blocksmith-harness",
  "blocksmith-render",
  "blocksmith-world-manager",
+ "flate2",
  "futures",
  "reqwest 0.12.28",
  "rig",

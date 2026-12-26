@@ -32,6 +32,7 @@ use blocksmith_harness::world::{AffectedPosition, AffectedPositions, World};
 use blocksmith_render::{
     block_rgb, render_to_png_with_pack, CameraSpec, RenderScene, ResourcePack,
 };
+use flate2::read::GzDecoder;
 use rig::catalog::{Catalog, Sampling};
 use rig::providers::openai::{OpenAI, OpenAIConfig};
 use rig::providers::registry::ProviderId;
@@ -39,10 +40,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
+use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 use tokio::net::TcpListener;
 #[cfg(test)]
@@ -1066,21 +1068,42 @@ fn require_web_request_header(headers: &HeaderMap) -> Result<(), ApiError> {
 
 const RENDERER_SCRIPT: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/renderer/minecraft_render.js"));
-const RENDERER_WASM: &[u8] = include_bytes!(concat!(
+const RENDERER_WASM_GZ: &[u8] = include_bytes!(concat!(
     env!("OUT_DIR"),
-    "/renderer/minecraft_render_bg.wasm"
+    "/renderer/minecraft_render_bg.wasm.gz"
 ));
+static RENDERER_WASM: OnceLock<Result<Bytes, String>> = OnceLock::new();
 
 async fn renderer_script() -> Response {
-    renderer_artifact_response(RENDERER_SCRIPT, "text/javascript; charset=utf-8")
+    renderer_artifact_response(
+        Bytes::from_static(RENDERER_SCRIPT),
+        "text/javascript; charset=utf-8",
+    )
 }
 
-async fn renderer_wasm() -> Response {
-    renderer_artifact_response(RENDERER_WASM, "application/wasm")
+async fn renderer_wasm() -> Result<Response, ApiError> {
+    let bytes = RENDERER_WASM.get_or_init(|| {
+        let mut decoder = GzDecoder::new(RENDERER_WASM_GZ);
+        let mut bytes = Vec::new();
+        decoder
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("failed to decompress embedded renderer: {error}"))?;
+        if !bytes.starts_with(b"\0asm") {
+            return Err("decompressed renderer is not a WebAssembly module".to_string());
+        }
+        Ok(Bytes::from(bytes))
+    });
+    let bytes = bytes
+        .as_ref()
+        .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    Ok(renderer_artifact_response(
+        bytes.clone(),
+        "application/wasm",
+    ))
 }
 
-fn renderer_artifact_response(bytes: &'static [u8], content_type: &'static str) -> Response {
-    let mut response = Bytes::from_static(bytes).into_response();
+fn renderer_artifact_response(bytes: Bytes, content_type: &'static str) -> Response {
+    let mut response = bytes.into_response();
     response
         .headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
@@ -2687,7 +2710,7 @@ mod tests {
             .unwrap();
         assert_eq!(script_bytes.as_ref(), RENDERER_SCRIPT);
 
-        let wasm_response = renderer_wasm().await;
+        let wasm_response = renderer_wasm().await.unwrap();
         assert_eq!(wasm_response.status(), StatusCode::OK);
         assert_eq!(
             wasm_response.headers().get(header::CONTENT_TYPE).unwrap(),
@@ -2701,7 +2724,13 @@ mod tests {
             .await
             .unwrap();
         assert!(wasm_bytes.starts_with(b"\0asm"));
-        assert_eq!(wasm_bytes.as_ref(), RENDERER_WASM);
+        assert!(RENDERER_WASM_GZ.len() < wasm_bytes.len() / 2);
+        let expected_wasm = std::fs::read(concat!(
+            env!("OUT_DIR"),
+            "/renderer/minecraft_render_bg.wasm"
+        ))
+        .unwrap();
+        assert_eq!(wasm_bytes.as_ref(), expected_wasm.as_slice());
     }
 
     struct MockOpenAiEnv {

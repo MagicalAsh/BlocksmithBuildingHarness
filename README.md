@@ -76,11 +76,11 @@ The browser interface includes a build log and a 3D preview. It is served on thi
 
 ### Browser renderer assets
 
-The web-enabled executable embeds the browser renderer, including its JavaScript and WebAssembly. Cargo regenerates the renderer when its source, manifests, lockfile, workspace Cargo configuration, or Rust flags change, and caches the generated files in its build output. Once built, the executable does not need a source checkout, a WebAssembly target, or `wasm-bindgen` at runtime.
+The web-enabled executable embeds the browser renderer, including its JavaScript and WebAssembly. Cargo regenerates the renderer when its source, manifests, lockfile, workspace Cargo configuration, or Rust flags change, and caches the generated files in its build output. The build strips WebAssembly metadata and gzip-compresses the module before embedding it; the server decompresses it on the first request and reuses the result, preserving the normal `application/wasm` response. Once built, the executable does not need a source checkout, a WebAssembly target, or `wasm-bindgen` at runtime.
 
 Building with the `web` feature requires the `wasm32-unknown-unknown` target and a `wasm-bindgen-cli` version matching the one in `Cargo.lock` (currently `0.2.130`) on the build machine. The build script verifies that version before generating the bindings; these requirements do not apply to downstream users running an already-built executable.
 
-The current embedded WebAssembly artifact is about 80 MB. An `opt-level=s` build reduced the raw module but increased the final `wasm-bindgen` output from about 79.6 MB to 82.9 MB, so the build keeps Cargo's normal release profile. Further savings may be possible by reducing renderer dependencies/features or adding a dedicated WebAssembly optimizer such as `wasm-opt` to the build requirements.
+In the current Windows release build, removing WebAssembly name and producer metadata reduced the `wasm-bindgen` output from `79,592,544` to `39,233,988` bytes; gzip compresses the embedded module to `8,457,235` bytes. The web-enabled executable decreased from `147,503,104` to `76,361,216` bytes (about 48%). The server decompresses the module on its first request and keeps it in memory to preserve the normal `application/wasm` response. Further savings may be possible by reducing renderer dependencies/features or adding a dedicated WebAssembly optimizer such as `wasm-opt` to the build requirements.
 
 ```powershell
 rustup target add wasm32-unknown-unknown

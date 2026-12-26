@@ -7,7 +7,7 @@ build = "build.rs"
 [features]
 default = []
 render = ["dep:base64", "dep:blocksmith-render", "dep:tokio"]
-web = ["dep:axum", "dep:blocksmith-harness", "dep:rig", "dep:serde", "dep:serde_json", "dep:tokio", "blocksmith-harness/render", "render"]
+web = ["dep:axum", "dep:blocksmith-harness", "dep:flate2", "dep:rig", "dep:serde", "dep:serde_json", "dep:tokio", "blocksmith-harness/render", "render"]
 mcp = ["dep:axum", "dep:futures", "dep:rmcp", "dep:serde_json", "dep:tokio"]
 
 [dependencies]
@@ -23,6 +23,13 @@ serde_json = { version = "1.0.157", optional = true }
 tokio = { version = "1", optional = true, features = ["macros", "rt-multi-thread", "net", "sync", "fs", "time"] }
 futures = { version = "0.3", optional = true }
 rmcp = { version = "3.17.0", optional = true, default-features = false, features = ["server", "transport-streamable-http-server"] }
+
+[build-dependencies]
+flate2 = "1.1.11"
+
+[dependencies.flate2]
+version = "1.1.11"
+optional = true
 
 [dev-dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
