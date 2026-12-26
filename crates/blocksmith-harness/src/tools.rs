@@ -5,19 +5,37 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 #[cfg(feature = "render")]
 use blocksmith_render::{CameraSpec, RenderScene};
-use blocksmith_world_manager::tools::{world_tool_names, WorldTool};
+use blocksmith_world_manager::tools::{world_tool_names, world_tools_with_limits, WorldTool};
 use blocksmith_world_manager::world::{HarnessError, World};
 use rig::message::ToolName;
 #[cfg(feature = "render")]
 use rig::message::{DocumentSourceKind, Image, ImageMediaType, ToolResultContent};
 use rig::tool::{DynamicTool, ToolExecutionError, ToolOutput};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// The world state shared between the agent loop and every tool callback.
 pub type SharedWorld = Arc<Mutex<World>>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HarnessToolPolicy {
+    pub disabled_tools: BTreeSet<String>,
+    pub render_max_width: u32,
+    pub render_max_height: u32,
+}
+
+impl Default for HarnessToolPolicy {
+    fn default() -> Self {
+        Self {
+            disabled_tools: BTreeSet::new(),
+            render_max_width: MAX_RENDER_WIDTH,
+            render_max_height: MAX_RENDER_HEIGHT,
+        }
+    }
+}
 
 /// Observes successful world tool operations without coupling the harness to a
 /// transport or registry. Both hooks are called for reads as well as mutations.
@@ -31,10 +49,8 @@ pub trait WorldObserver: Send + Sync {
 }
 
 const MAX_FEEDBACK_BYTES: usize = 4_000;
-#[cfg(feature = "render")]
-const MAX_RENDER_WIDTH: u64 = 960;
-#[cfg(feature = "render")]
-const MAX_RENDER_HEIGHT: u64 = 540;
+const MAX_RENDER_WIDTH: u32 = 960;
+const MAX_RENDER_HEIGHT: u32 = 540;
 
 pub fn shared_world(world: World) -> SharedWorld {
     Arc::new(Mutex::new(world))
@@ -49,7 +65,16 @@ pub(crate) fn tools_for_model(
     io: &Arc<dyn HarnessIo>,
     render_available: bool,
 ) -> Vec<DynamicTool> {
-    tools_for_agent_context(world, io, render_available, None)
+    tools_for_model_with_policy(world, io, render_available, HarnessToolPolicy::default())
+}
+
+pub(crate) fn tools_for_model_with_policy(
+    world: &SharedWorld,
+    io: &Arc<dyn HarnessIo>,
+    render_available: bool,
+    tool_policy: HarnessToolPolicy,
+) -> Vec<DynamicTool> {
+    tools_for_agent_context(world, io, render_available, None, tool_policy)
 }
 
 pub(crate) fn tools_for_session_agent(
@@ -57,8 +82,9 @@ pub(crate) fn tools_for_session_agent(
     io: &Arc<dyn HarnessIo>,
     render_available: bool,
     observer: Option<Arc<dyn WorldObserver>>,
+    tool_policy: HarnessToolPolicy,
 ) -> Vec<DynamicTool> {
-    tools_for_agent_context(world, io, render_available, observer)
+    tools_for_agent_context(world, io, render_available, observer, tool_policy)
 }
 
 fn tools_for_agent_context(
@@ -66,17 +92,33 @@ fn tools_for_agent_context(
     io: &Arc<dyn HarnessIo>,
     render_available: bool,
     observer: Option<Arc<dyn WorldObserver>>,
+    tool_policy: HarnessToolPolicy,
 ) -> Vec<DynamicTool> {
     let mut tools = vec![make_feedback_tool(io), make_yield_tool(io)];
-    for tool in blocksmith_world_manager::tools::world_tools() {
-        if tool.name() == "export_litematic" {
+    let policy = world
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .policy();
+    for tool in world_tools_with_limits(policy.max_fill_blocks, policy.max_shape_blocks) {
+        if tool.name() == "export_litematic" || tool_policy.disabled_tools.contains(tool.name()) {
             continue;
         }
-        tools.push(make_world_tool(world, io, tool, observer.clone()));
+        tools.push(make_world_tool(
+            world,
+            io,
+            tool,
+            observer.clone(),
+            tool_policy.clone(),
+        ));
     }
     #[cfg(feature = "render")]
-    if render_available {
-        tools.push(make_render_tool(world, io));
+    if render_available && !tool_policy.disabled_tools.contains("render") {
+        tools.push(make_render_tool(
+            world,
+            io,
+            tool_policy.render_max_width,
+            tool_policy.render_max_height,
+        ));
     }
     #[cfg(not(feature = "render"))]
     let _ = render_available;
@@ -100,6 +142,7 @@ fn make_world_tool(
     io: &Arc<dyn HarnessIo>,
     tool: WorldTool,
     observer: Option<Arc<dyn WorldObserver>>,
+    tool_policy: HarnessToolPolicy,
 ) -> DynamicTool {
     let name = tool.name();
     let description = match name {
@@ -110,6 +153,7 @@ fn make_world_tool(
     let world = world.clone();
     let io = io.clone();
     let observer = observer.clone();
+    let tool_policy = tool_policy.clone();
     DynamicTool::new_with_context(
         ToolName::new(name).expect("static tool names are valid"),
         description.to_string(),
@@ -119,11 +163,18 @@ fn make_world_tool(
             let io = io.clone();
             let tool = tool.clone();
             let observer = observer.clone();
+            let tool_policy = tool_policy.clone();
             Box::pin(async move {
                 io.on_tool_call(name, &args);
                 let capture_limit = io.affected_positions_limit();
-                let execution =
-                    execute_harness_tool(&tool, &world, &args, capture_limit, observer.as_deref());
+                let execution = execute_harness_tool(
+                    &tool,
+                    &world,
+                    &args,
+                    capture_limit,
+                    observer.as_deref(),
+                    &tool_policy,
+                );
                 match execution {
                     Ok((value, affected)) => {
                         io.on_tool_result_with_positions(name, &value, affected);
@@ -172,6 +223,7 @@ fn execute_harness_tool(
     args: &Value,
     capture_limit: Option<usize>,
     observer: Option<&dyn WorldObserver>,
+    tool_policy: &HarnessToolPolicy,
 ) -> Result<
     (
         Value,
@@ -179,6 +231,12 @@ fn execute_harness_tool(
     ),
     HarnessError,
 > {
+    if tool_policy.disabled_tools.contains(tool.name()) {
+        return Err(HarnessError(format!(
+            "tool '{}' is disabled by server policy",
+            tool.name()
+        )));
+    }
     if tool.name() == "paste" {
         let reference = string_argument(args, "schematic_ref")?;
         if reference.trim().is_empty() {
@@ -371,7 +429,11 @@ fn feedback_question(args: &Value) -> Result<String, HarnessError> {
 }
 
 #[cfg(feature = "render")]
-fn render_args(args: &Value) -> Result<(CameraSpec, u32, u32), HarnessError> {
+fn render_args(
+    args: &Value,
+    max_width: u32,
+    max_height: u32,
+) -> Result<(CameraSpec, u32, u32), HarnessError> {
     let camera_pos = args
         .get("camera_pos")
         .and_then(Value::as_array)
@@ -398,21 +460,22 @@ fn render_args(args: &Value) -> Result<(CameraSpec, u32, u32), HarnessError> {
         .ok_or_else(|| HarnessError("argument 'pitch' must be a number".into()))?;
     let dimension = |name: &str| -> Result<u32, HarnessError> {
         let max = match name {
-            "width" => MAX_RENDER_WIDTH,
-            "height" => MAX_RENDER_HEIGHT,
+            "width" => max_width,
+            "height" => max_height,
             _ => unreachable!("only render dimensions are requested"),
         };
+        let min = 16.min(max);
         let Some(value) = args.get(name) else {
-            return Ok(512);
+            return Ok(512.min(max));
         };
         let value = value.as_u64().ok_or_else(|| {
             HarnessError(format!(
-                "argument '{name}' must be an integer in [16, {max}]"
+                "argument '{name}' must be an integer in [{min}, {max}]"
             ))
         })?;
-        if !(16..=max).contains(&value) {
+        if !(u64::from(min)..=u64::from(max)).contains(&value) {
             return Err(HarnessError(format!(
-                "argument '{name}' must be in [16, {max}], got {value}"
+                "argument '{name}' must be in [{min}, {max}], got {value}"
             )));
         }
         Ok(value as u32)
@@ -423,37 +486,48 @@ fn render_args(args: &Value) -> Result<(CameraSpec, u32, u32), HarnessError> {
 }
 
 #[cfg(feature = "render")]
-fn render_schema() -> Value {
+fn render_schema(max_width: u32, max_height: u32) -> Value {
+    let min_width = 16.min(max_width);
+    let min_height = 16.min(max_height);
     json!({
         "type": "object",
         "properties": {
             "camera_pos": position_schema("Camera position [x,y,z]"),
             "yaw": {"type": "number"},
             "pitch": {"type": "number", "minimum": -90, "maximum": 90},
-            "width": {"type": "integer", "minimum": 16, "maximum": MAX_RENDER_WIDTH},
-            "height": {"type": "integer", "minimum": 16, "maximum": MAX_RENDER_HEIGHT}
+            "width": {"type": "integer", "minimum": min_width, "maximum": max_width},
+            "height": {"type": "integer", "minimum": min_height, "maximum": max_height}
         },
         "required": ["camera_pos", "yaw", "pitch"]
     })
 }
 
 #[cfg(feature = "render")]
-fn make_render_tool(world: &SharedWorld, io: &Arc<dyn HarnessIo>) -> DynamicTool {
+fn make_render_tool(
+    world: &SharedWorld,
+    io: &Arc<dyn HarnessIo>,
+    max_width: u32,
+    max_height: u32,
+) -> DynamicTool {
     let world = world.clone();
     let io = io.clone();
+    let description = format!(
+        "Render the current composite world as a PNG image up to {max_width}×{max_height} pixels from the given viewpoint."
+    );
     DynamicTool::new_with_context(
         ToolName::new("render").expect("static tool name is valid"),
-        "Render the current composite world as a PNG image up to 960×540 pixels (540p) from the given viewpoint.",
-        render_schema(),
+        description,
+        render_schema(max_width, max_height),
         move |_context, args| {
             let world = world.clone();
             let io = io.clone();
             Box::pin(async move {
                 io.on_tool_call("render", &args);
-                let (camera, width, height) = render_args(&args).map_err(|error| {
-                    io.on_tool_result("render", &json!({"error": error.0}));
-                    ToolExecutionError::invalid_args(error.0)
-                })?;
+                let (camera, width, height) =
+                    render_args(&args, max_width, max_height).map_err(|error| {
+                        io.on_tool_result("render", &json!({"error": error.0}));
+                        ToolExecutionError::invalid_args(error.0)
+                    })?;
                 let (scene, blocks) = {
                     let guard = world
                         .lock()
@@ -564,7 +638,8 @@ mod tests {
             &world,
             &json!({"block": "stone", "pos": [0, 0, 0]}),
             None,
-            Some(&observer)
+            Some(&observer),
+            &HarnessToolPolicy::default()
         )
         .is_ok());
         assert!(execute_harness_tool(
@@ -572,7 +647,8 @@ mod tests {
             &world,
             &json!({"block": "not_a_block", "pos": [0, 0, 0]}),
             None,
-            Some(&observer)
+            Some(&observer),
+            &HarnessToolPolicy::default()
         )
         .is_err());
         assert_eq!(
@@ -594,6 +670,51 @@ mod tests {
     }
 
     #[test]
+    fn disabled_world_tools_are_hidden_and_rejected_by_execution() {
+        let world = shared_world(World::new());
+        let io: Arc<dyn HarnessIo> = Arc::new(crate::io::NullIo::default());
+        let policy = HarnessToolPolicy {
+            disabled_tools: BTreeSet::from(["place".to_string()]),
+            ..HarnessToolPolicy::default()
+        };
+        let tools = tools_for_model_with_policy(&world, &io, false, policy.clone());
+        let names = tools.iter().map(DynamicTool::name).collect::<Vec<_>>();
+        assert!(!names.iter().any(|name| name.as_ref() == "place"));
+        assert!(names.iter().any(|name| name.as_ref() == "yield"));
+        assert!(names.iter().any(|name| name.as_ref() == "request_feedback"));
+
+        assert!(execute_harness_tool(
+            &test_tool("place"),
+            &world,
+            &json!({"block": "stone", "pos": [0, 0, 0]}),
+            None,
+            None,
+            &policy,
+        )
+        .unwrap_err()
+        .0
+        .contains("disabled by server policy"));
+        assert!(world
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .composite()
+            .is_empty());
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn disabled_render_tool_is_not_registered_even_when_image_input_is_available() {
+        let world = shared_world(World::new());
+        let io: Arc<dyn HarnessIo> = Arc::new(crate::io::NullIo::default());
+        let policy = HarnessToolPolicy {
+            disabled_tools: BTreeSet::from(["render".to_string()]),
+            ..HarnessToolPolicy::default()
+        };
+        let tools = tools_for_model_with_policy(&world, &io, true, policy);
+        assert!(!tools.iter().any(|tool| tool.name().as_str() == "render"));
+    }
+
+    #[test]
     fn harness_path_schemas_stay_outside_shared_tool_schemas() {
         let shared_tools = blocksmith_world_manager::tools::world_tools();
         let shared_paste = shared_tools
@@ -612,26 +733,59 @@ mod tests {
     #[test]
     fn render_arguments_preserve_defaults_and_enforce_540p_bounds() {
         let camera = json!({"camera_pos": [0, 0, 0], "yaw": 0, "pitch": 0});
-        let (_, default_width, default_height) = render_args(&camera).unwrap();
+        let (_, default_width, default_height) = render_args(&camera, 960, 540).unwrap();
         assert_eq!((default_width, default_height), (512, 512));
 
-        let (_, width, height) = render_args(&json!({
-            "camera_pos": [0, 0, 0], "yaw": 0, "pitch": 0, "width": 960, "height": 540
-        }))
+        let (_, width, height) = render_args(
+            &json!({
+                "camera_pos": [0, 0, 0], "yaw": 0, "pitch": 0, "width": 960, "height": 540
+            }),
+            960,
+            540,
+        )
         .unwrap();
         assert_eq!((width, height), (960, 540));
 
-        assert!(render_args(&json!({
-            "camera_pos": [0, 0, 0], "yaw": 0, "pitch": 0, "width": 961, "height": 16
-        }))
+        assert!(render_args(
+            &json!({
+                "camera_pos": [0, 0, 0], "yaw": 0, "pitch": 0, "width": 961, "height": 16
+            }),
+            960,
+            540
+        )
         .is_err());
-        assert!(render_args(&json!({
-            "camera_pos": [0, 0, 0], "yaw": 0, "pitch": 0, "width": 16, "height": 541
-        }))
+        assert!(render_args(
+            &json!({
+                "camera_pos": [0, 0, 0], "yaw": 0, "pitch": 0, "width": 16, "height": 541
+            }),
+            960,
+            540
+        )
         .is_err());
 
-        let schema = render_schema();
+        let schema = render_schema(960, 540);
         assert_eq!(schema["properties"]["width"]["maximum"], MAX_RENDER_WIDTH);
         assert_eq!(schema["properties"]["height"]["maximum"], MAX_RENDER_HEIGHT);
+
+        let (_, width, height) = render_args(
+            &json!({
+                "camera_pos": [0, 0, 0], "yaw": 0, "pitch": 0, "width": 320, "height": 200
+            }),
+            320,
+            200,
+        )
+        .unwrap();
+        assert_eq!((width, height), (320, 200));
+        assert!(render_args(
+            &json!({
+                "camera_pos": [0, 0, 0], "yaw": 0, "pitch": 0, "width": 321, "height": 200
+            }),
+            320,
+            200,
+        )
+        .is_err());
+        let schema = render_schema(320, 200);
+        assert_eq!(schema["properties"]["width"]["maximum"], 320);
+        assert_eq!(schema["properties"]["height"]["maximum"], 200);
     }
 }

@@ -51,6 +51,64 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
+#[test]
+fn write_config_writes_the_documented_defaults_without_loading_environment() {
+    let dir = TestDir::new();
+
+    let output = dir.run(
+        &[
+            "--write-config",
+            "generated.toml",
+            "--env-file",
+            "missing.env",
+        ],
+        &[("MODEL", "invalid-unused-model")],
+    );
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        fs::read_to_string(dir.0.join("generated.toml")).unwrap(),
+        include_str!("../../../server.example.toml")
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("generated.toml"));
+}
+
+#[test]
+fn write_config_does_not_overwrite_an_existing_file() {
+    let dir = TestDir::new();
+    dir.write("existing.toml", "keep this configuration\n");
+
+    let output = dir.run(&["--write-config", "existing.toml"], &[]);
+
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("cannot create server config existing.toml"));
+    assert_eq!(
+        fs::read_to_string(dir.0.join("existing.toml")).unwrap(),
+        "keep this configuration\n"
+    );
+}
+
+#[test]
+fn write_config_reports_a_missing_parent_directory() {
+    let dir = TestDir::new();
+    let destination = dir.0.join("missing").join("server.toml");
+    let destination = destination.to_str().unwrap();
+
+    let output = dir.run(&["--write-config", destination], &[]);
+
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("cannot create server config"));
+    assert!(!dir.0.join("missing").exists());
+}
+
+#[test]
+fn write_config_requires_a_destination() {
+    let output = TestDir::new().run(&["--write-config"], &[]);
+
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("--write-config requires a value"));
+}
+
 #[cfg(feature = "mcp")]
 #[test]
 fn mcp_cli_starts_without_model_credentials() {

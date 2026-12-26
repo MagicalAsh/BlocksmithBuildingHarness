@@ -1,0 +1,45 @@
+# Generated with `blocksmith-harness --write-config <FILE>`. Alternatively,
+# copy this file to server.toml or pass its path with --server-config.
+# Settings are read once at server startup; restart the server to apply changes.
+
+[tools]
+# Optional world and render tool names to hide from discovery and reject if
+# called directly. An empty list keeps the current availability. MCP
+# session-control tools and agent yield/feedback controls cannot be disabled.
+disabled = []
+
+[world]
+# Inclusive [x, y, z] corners; every coordinate must stay within -64..=319.
+# The corners' differences plus one set the maximum width, height, and depth.
+min = [-64, 0, -64]
+max = [64, 32, 64]
+# Maximum blocks modified by a fill-style operation in one call.
+max_fill_blocks = 4096
+# Maximum blocks placed by a derived shape operation in one call.
+max_shape_blocks = 4096
+
+[render]
+# Maximum width for native/harness and MCP render tool requests, in pixels.
+tool_max_width = 960
+# Maximum height for native/harness and MCP render tool requests, in pixels.
+tool_max_height = 540
+# Independent maximum pixel count for browser render requests.
+web_max_pixels = 786432
+
+[sessions]
+# Maximum build sessions shared by browser and MCP.
+max_sessions = 32
+# Maximum concurrent browser agents in one build session.
+max_agents_per_session = 4
+# Idle lifetime of a build session, in seconds.
+idle_timeout_secs = 1800
+
+[mcp]
+# MCP HTTP listener address. --mcp-address and MCP_LISTEN_ADDR override this.
+listen_addr = "127.0.0.1:8081"
+# Maximum simultaneous MCP transport sessions.
+max_transport_sessions = 128
+# Idle lifetime of an MCP transport session, in seconds.
+idle_timeout_secs = 1800
+# Maximum MCP request body size, in bytes; this cannot exceed 1 MiB.
+max_request_body_bytes = 1048576

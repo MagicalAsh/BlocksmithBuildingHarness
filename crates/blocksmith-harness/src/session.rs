@@ -6,8 +6,8 @@
 //! can later reuse it verbatim with a socket-backed `HarnessIo`.
 
 use crate::io::HarnessIo;
-use crate::tools::{SharedWorld, WorldObserver};
-use crate::world::{World, DEFAULT_BOUNDS_MAX, DEFAULT_BOUNDS_MIN, MAX_FILL, MAX_SHAPE};
+use crate::tools::{HarnessToolPolicy, SharedWorld, WorldObserver};
+use crate::world::{World, WorldPolicy};
 use futures_util::StreamExt;
 use rig::agent::MultiTurnStreamItem;
 use rig::agent::{AgentHook, HookContext, OutcomeAction, OutcomeEvent};
@@ -150,15 +150,148 @@ fn initial_user_message(prompt: &str, images: Option<&[Vec<u8>; 2]>) -> Message 
 
 /// The system prompt describing the world, the rules, and the yield behavior.
 pub fn system_prompt(schematics_dir: &str) -> String {
-    system_prompt_with_render(schematics_dir, false)
+    system_prompt_with_policy(schematics_dir, false, WorldPolicy::default())
 }
 
+#[cfg(test)]
 fn system_prompt_with_render(schematics_dir: &str, render_available: bool) -> String {
-    let render_line = if render_available {
+    system_prompt_with_policy(schematics_dir, render_available, WorldPolicy::default())
+}
+
+fn system_prompt_with_policy(
+    schematics_dir: &str,
+    render_available: bool,
+    policy: WorldPolicy,
+) -> String {
+    system_prompt_with_tool_policy(
+        schematics_dir,
+        render_available,
+        policy,
+        HarnessToolPolicy::default(),
+    )
+}
+
+fn system_prompt_with_tool_policy(
+    schematics_dir: &str,
+    render_available: bool,
+    policy: WorldPolicy,
+    tool_policy: HarnessToolPolicy,
+) -> String {
+    let enabled = |name: &str| !tool_policy.disabled_tools.contains(name);
+    let tool_list = |names: &[&str]| {
+        names
+            .iter()
+            .copied()
+            .filter(|name| enabled(name))
+            .collect::<Vec<_>>()
+            .join("/")
+    };
+    let render_line = if render_available && enabled("render") {
         "- If a render tool is available, use render(camera_pos, yaw, pitch) to visually check the build before finishing; yaw 0 faces -Z, positive pitch looks up.\n\
          "
     } else {
         ""
+    };
+    let fill_tools = tool_list(&[
+        "fill",
+        "shell",
+        "hollow_shell",
+        "outline",
+        "slope",
+        "fill_weighted",
+    ]);
+    let fill_line = if fill_tools.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "- {fill_tools} volumes are capped at {} blocks per call; split larger operations.\n",
+            policy.max_fill_blocks
+        )
+    };
+    let shape_tools = tool_list(&["ball", "cylinder", "cone", "torus"]);
+    let shape_line = if shape_tools.is_empty() {
+        String::new()
+    } else {
+        format!("- For domes, towers, roofs and rings, prefer the available shape tools ({shape_tools}) with their position, axis and radius parameters; each call is capped at {} blocks.\n", policy.max_shape_blocks)
+    };
+    let mut layer_guidance = Vec::new();
+    if enabled("layer_create") {
+        layer_guidance.push("create layers with layer_create using names l1..l8 (up to 8 editable layers; default and user_provided do not count)");
+    }
+    if enabled("layer_select") {
+        layer_guidance.push("use layer_select before placing each part");
+    }
+    let layer_line = if layer_guidance.is_empty() {
+        String::new()
+    } else {
+        format!("- For builds with independent major parts (e.g. a building exterior and interior), use a separate layer for each part: {}. Simple builds can stay on default.\n", layer_guidance.join(", then "))
+    };
+    let mut schematic_guidance = Vec::new();
+    if enabled("paste") {
+        schematic_guidance.push(format!(
+            "paste reads .litematic files from the '{schematics_dir}' directory"
+        ));
+    }
+    if enabled("save") {
+        schematic_guidance.push("save(name, from_pos, to_pos) snapshots an enabled-layer composite region into this session's private schematic pool".to_string());
+    }
+    if enabled("load") {
+        schematic_guidance
+            .push("load(name, dest_pos) places a saved entry into the active layer".to_string());
+    }
+    let schematic_line = if schematic_guidance.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "- {}; saved entries can be reused and do not persist across sessions.\n",
+            schematic_guidance.join("; ")
+        )
+    };
+    let catalog_tools = tool_list(&["search_blocks", "describe_block", "find"]);
+    let catalog_line = if catalog_tools.is_empty() {
+        String::new()
+    } else {
+        format!("- Use available catalog/world search tools ({catalog_tools}) to discover block IDs and inspect matching blocks. Catalog variants are reference data, not exhaustive placement validation.\n")
+    };
+    let weighted_line = if enabled("fill_weighted") || enabled("replace_weighted") {
+        let replace_guidance = if enabled("replace_weighted") {
+            "; use replace_weighted to texture a shape"
+        } else {
+            ""
+        };
+        format!("- Weighted fills are deterministic per seed; use barrier as filler{replace_guidance}.\n")
+    } else {
+        String::new()
+    };
+    let mut inspection_guidance = Vec::new();
+    let inspection_tools = tool_list(&["inspect", "bounds", "count", "find"]);
+    if !inspection_tools.is_empty() {
+        inspection_guidance.push(format!("inspect with {inspection_tools}"));
+    }
+    if enabled("undo") {
+        inspection_guidance.push("undo reverts one mutation".to_string());
+    }
+    if enabled("validate") {
+        inspection_guidance.push("call validate before finishing".to_string());
+    }
+    let inspection_line = if inspection_guidance.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "- Inspect your work and fix problems ({}).\n",
+            inspection_guidance.join("; ")
+        )
+    };
+    let block_state_line = if enabled("validate") {
+        "State properties are syntax-checked, but their allowed values are not validated. The harness never fills omitted properties; successful block-mutation results and validate warn when a state omits property names listed by the curated catalog."
+    } else {
+        "State properties are syntax-checked, but their allowed values are not validated. The harness never fills omitted properties; successful block-mutation results warn when a state omits property names listed by the curated catalog."
+    };
+    let reuse_line = match (enabled("save"), enabled("load")) {
+        (true, true) => "Use save/load only for reusing sub-regions during this session; the user downloads the current composite schematic with the web interface's download button.",
+        (true, false) => "Use save only to capture sub-regions during this session; the user downloads the current composite schematic with the web interface's download button.",
+        (false, true) => "Use load only to place saved sub-regions during this session; the user downloads the current composite schematic with the web interface's download button.",
+        (false, false) => "The user downloads the current composite schematic with the web interface's download button.",
     };
     format!(
         "You build Minecraft structures by calling tools. The world bounds are \
@@ -166,38 +299,39 @@ fn system_prompt_with_render(schematics_dir: &str, render_available: bool) -> St
          Simple builds need only the default layer.\n\
          Rules:\n\
          - Do only the work the user requested and what is necessary to complete it; do not add unrelated features or extra work. Ask for clarification if the requested scope is unclear.\n\
-         - Before making edits, inspect the current composite world and existing layers. This may be a shared session; continue from existing work and do not assume the world is empty unless the user explicitly requests a clean start.\n\
+         - Before making edits, review the current composite world and existing layers when available. This may be a shared session; continue from existing work and do not assume the world is empty unless the user explicitly requests a clean start.\n\
          - Use request_feedback(question) only when a necessary ambiguity blocks correct completion; it pauses work until the user replies. Do not guess or continue before the answer, and do not ask optional questions.\n\
-         - When multiple tool calls are independent and all arguments are known, call them together in one response to avoid unnecessary round trips. Wait for results before any call that depends on a prior result or world change; keep feedback, inspect/fix cycles, and validation in their required sequence.\n\
+         - When multiple tool calls are independent and all arguments are known, call them together in one response to avoid unnecessary round trips. Wait for results before any call that depends on a prior result or world change; keep feedback, review/fix cycles, and validation in their required sequence.\n\
          - Block arguments accept Minecraft ids with or without the minecraft: namespace, such as stone or oak_stairs[facing=north,half=bottom]. \
-           State properties are syntax-checked, but their allowed values are not validated. The harness never fills omitted properties; successful block-mutation results and validate warn when a state omits property names listed by the curated catalog. \
+           {block_state_line} \
            Warnings are advisory and catalog metadata may be incomplete; supply all listed properties when a block's state matters. For an outward-facing entrance, set a door's facing direction toward the interior. Complete properties do not guarantee preview rendering if resource-pack assets are missing. \
-         - Use search_blocks(pattern, limit, cursor) to discover catalog IDs with '*' and '?' globs, then describe_block(id) to look up curated property values. \
-           These inspect the reference catalog, not placed blocks; find(block, region) searches the current composite world. Catalog variants are reference data, not exhaustive placement validation.\n\
+         {catalog_line}\
          - Block ids include stone, cobblestone, mossy_cobblestone, \
            oak_planks, oak_log, spruce_planks, glass, white_wool, bricks, dirt, sand, gravel, \
            smooth_stone, stone_bricks, quartz_block, obsidian, glowstone, lantern, tnt, barrier, and the \
            usual slab/stairs/door/fence/wool/concrete variants of those families. Unknown ids are rejected.\n\
-         - fill/shell/hollow_shell/outline/slope/fill_weighted volumes are capped at {MAX_FILL} blocks per call; ball/cylinder/cone/torus place at most {MAX_SHAPE} blocks per call; split larger shapes.\n\
-         - For domes, towers, roofs and rings prefer the shape tools: ball (inner/outer radius), cylinder and cone (center, axis direction vector like [0,1,0], radius, height), torus (axis out of the donut hole, major/minor radius).\n\
-         - For builds with independent major parts (e.g. a building exterior and interior), use a separate layer for each part: create layers with layer_create using names l1..l8 (up to 8 editable layers; default and user_provided do not count), then use layer_select before placing each part. Simple builds can stay on default.\n\
+         {fill_line}{shape_line}{layer_line}\
          - Build tools write to the active layer; queries read the composite of enabled layers.\n\
          - If the read-only user_provided layer is present, it is the user's original build at the bottom of the stack; never select, alter, disable, clear, or delete it. Make all changes in an editable layer.\n\
          - The first user message may include front and elevated views of the original build; inspect both as visual context before making changes.\n\
-         - Weighted fills are deterministic per seed; use barrier as filler then replace_weighted to texture a shape.\n\
-         - paste reads .litematic files from the '{schematics_dir}' directory. Use save(name, from_pos, to_pos) to snapshot an enabled-layer composite region into this session's private schematic pool, then load(name, dest_pos) to place it into the active layer; saved entries can be reused and do not persist across sessions.\n\
-         {render_line}- Inspect your work with inspect/bounds/count/find, fix problems (undo reverts one mutation), and call validate before finishing.\n\
-         When you have completed the requested changes for now, call yield as your final tool call with a brief message to the user. This ends the current agentic turn set and waits for the user's next instruction; after they respond, continue from the existing shared world. Use save/load only for reusing sub-regions during this session; the user downloads the current composite schematic with the web interface's download button.",
-        mnx = DEFAULT_BOUNDS_MIN[0],
-        mxx = DEFAULT_BOUNDS_MAX[0],
-        mny = DEFAULT_BOUNDS_MIN[1],
-        mxy = DEFAULT_BOUNDS_MAX[1],
-        mnz = DEFAULT_BOUNDS_MIN[2],
-        mxz = DEFAULT_BOUNDS_MAX[2],
-        MAX_FILL = MAX_FILL,
-        MAX_SHAPE = MAX_SHAPE,
+         {weighted_line}{schematic_line}{render_line}{inspection_line}\
+         When you have completed the requested changes for now, call yield as your final tool call with a brief message to the user. This ends the current agentic turn set and waits for the user's next instruction; after they respond, continue from the existing shared world. {reuse_line}",
+        mnx = policy.bounds_min[0],
+        mxx = policy.bounds_max[0],
+        mny = policy.bounds_min[1],
+        mxy = policy.bounds_max[1],
+        mnz = policy.bounds_min[2],
+        mxz = policy.bounds_max[2],
+        block_state_line = block_state_line,
+        catalog_line = catalog_line,
+        fill_line = fill_line,
+        shape_line = shape_line,
+        layer_line = layer_line,
+        weighted_line = weighted_line,
+        schematic_line = schematic_line,
         render_line = render_line,
-        schematics_dir = schematics_dir,
+        inspection_line = inspection_line,
+        reuse_line = reuse_line,
     )
 }
 
@@ -283,6 +417,30 @@ pub fn build_agent_with_settings_and_image_input(
     temperature: Option<f64>,
     image_input_override: Option<bool>,
 ) -> Agent {
+    build_agent_with_settings_and_image_input_and_tool_policy(
+        model,
+        world,
+        io,
+        _export_path,
+        schematics_dir,
+        thinking_effort,
+        temperature,
+        image_input_override,
+        HarnessToolPolicy::default(),
+    )
+}
+
+pub fn build_agent_with_settings_and_image_input_and_tool_policy(
+    model: impl Into<rig::DynModel<rig::operation::Completion>>,
+    world: &SharedWorld,
+    io: &Arc<dyn HarnessIo>,
+    _export_path: &str,
+    schematics_dir: &str,
+    thinking_effort: ThinkingEffort,
+    temperature: Option<f64>,
+    image_input_override: Option<bool>,
+    tool_policy: HarnessToolPolicy,
+) -> Agent {
     build_agent_inner(
         model,
         world,
@@ -292,6 +450,7 @@ pub fn build_agent_with_settings_and_image_input(
         temperature,
         image_input_override,
         None,
+        tool_policy,
     )
 }
 
@@ -308,6 +467,34 @@ pub fn build_agent_for_session(
     _completion: AgentCompletion,
     observer: Option<Arc<dyn WorldObserver>>,
 ) -> Agent {
+    build_agent_for_session_with_tool_policy(
+        model,
+        world,
+        io,
+        _export_path,
+        schematics_dir,
+        thinking_effort,
+        temperature,
+        image_input_override,
+        _completion,
+        observer,
+        HarnessToolPolicy::default(),
+    )
+}
+
+pub fn build_agent_for_session_with_tool_policy(
+    model: impl Into<rig::DynModel<rig::operation::Completion>>,
+    world: &SharedWorld,
+    io: &Arc<dyn HarnessIo>,
+    _export_path: PathBuf,
+    schematics_dir: &str,
+    thinking_effort: ThinkingEffort,
+    temperature: Option<f64>,
+    image_input_override: Option<bool>,
+    _completion: AgentCompletion,
+    observer: Option<Arc<dyn WorldObserver>>,
+    tool_policy: HarnessToolPolicy,
+) -> Agent {
     build_agent_inner(
         model,
         world,
@@ -317,6 +504,7 @@ pub fn build_agent_for_session(
         temperature,
         image_input_override,
         observer,
+        tool_policy,
     )
 }
 
@@ -329,10 +517,20 @@ fn build_agent_inner(
     temperature: Option<f64>,
     image_input_override: Option<bool>,
     observer: Option<Arc<dyn WorldObserver>>,
+    tool_policy: HarnessToolPolicy,
 ) -> Agent {
     let model = model.into();
     let render_available = render_available(model.spec(), image_input_override);
-    let mut preamble = system_prompt_with_render(schematics_dir, render_available);
+    let policy = world
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .policy();
+    let mut preamble = system_prompt_with_tool_policy(
+        schematics_dir,
+        render_available,
+        policy,
+        tool_policy.clone(),
+    );
     if observer.is_some() {
         preamble.push_str(
             "\nCollaborative web build: other agents share this same world, active layer, and undo history. Tool calls serialize, but another agent may change the selected layer or undo an edit; inspect the shared world before relying on prior state.\n",
@@ -351,10 +549,14 @@ fn build_agent_inner(
         builder
     };
     let tools = match observer {
-        Some(observer) => {
-            crate::tools::tools_for_session_agent(world, io, render_available, Some(observer))
-        }
-        None => crate::tools::tools_for_model(world, io, render_available),
+        Some(observer) => crate::tools::tools_for_session_agent(
+            world,
+            io,
+            render_available,
+            Some(observer),
+            tool_policy,
+        ),
+        None => crate::tools::tools_for_model_with_policy(world, io, render_available, tool_policy),
     };
     builder
         .add_hook(UsageHook(Arc::clone(io)))
@@ -408,9 +610,9 @@ fn block_count(world: &SharedWorld) -> usize {
 
 fn continuation_prompt(world: &SharedWorld) -> String {
     if block_count(world) == 0 {
-        "No blocks have been placed yet. Build the requested structure now using the tools, call validate, and yield when your work is finished.".to_string()
+        "No blocks have been placed yet. Build the requested structure now using the available tools, verify the result where possible, and yield when your work is finished.".to_string()
     } else {
-        "Continue the build with tool calls (inspect your work if unsure). When it is finished and validate() passes, yield to the user.".to_string()
+        "Continue the build with the available tools and check the existing work where possible. When it is finished, yield to the user.".to_string()
     }
 }
 
@@ -765,7 +967,11 @@ async fn pause_after_model_error(
 
 /// Convenience: a fresh shared world with the schematics dir configured.
 pub fn fresh_world(schematics_dir: &str) -> SharedWorld {
-    let mut world = World::new();
+    fresh_world_with_policy(schematics_dir, WorldPolicy::default())
+}
+
+pub fn fresh_world_with_policy(schematics_dir: &str, policy: WorldPolicy) -> SharedWorld {
+    let mut world = World::with_policy(policy).expect("session world policy must be validated");
     world.set_schematics_dir(schematics_dir.to_string());
     crate::tools::shared_world(world)
 }
@@ -1005,12 +1211,54 @@ mod tests {
         assert!(p.contains("request_feedback(question)"));
         assert!(p.contains("-64"));
         assert!(p.contains("read-only user_provided layer"));
-        assert!(p.contains("inspect the current composite world and existing layers"));
+        assert!(p.contains("review the current composite world and existing layers when available"));
         assert!(p.contains("do not assume the world is empty"));
         assert!(p.contains("front and elevated views"));
         assert!(p.contains("private schematic pool"));
         assert!(p.contains("do not persist across sessions"));
         assert!(!p.contains("render(camera_pos, yaw, pitch)"));
+    }
+
+    #[test]
+    fn system_prompt_uses_custom_world_bounds_and_operation_caps() {
+        let policy = WorldPolicy {
+            bounds_min: [-8, 2, -10],
+            bounds_max: [12, 24, 30],
+            max_fill_blocks: 125,
+            max_shape_blocks: 250,
+        };
+        let prompt = system_prompt_with_policy("schematics", false, policy);
+        assert!(prompt.contains("x[-8..12], y[2..24], z[-10..30]"));
+        assert!(prompt.contains("capped at 125 blocks per call"));
+        assert!(prompt.contains("capped at 250 blocks"));
+    }
+
+    #[test]
+    fn system_prompt_omits_disabled_tool_instructions() {
+        let policy = HarnessToolPolicy {
+            disabled_tools: [
+                "fill",
+                "validate",
+                "render",
+                "layer_select",
+                "save",
+                "load",
+                "paste",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+            ..HarnessToolPolicy::default()
+        };
+        let prompt =
+            system_prompt_with_tool_policy("schematics", true, WorldPolicy::default(), policy);
+        assert!(!prompt.contains("render(camera_pos, yaw, pitch)"));
+        assert!(!prompt.contains("call validate before finishing"));
+        assert!(!prompt.contains("layer_select"));
+        assert!(!prompt.contains("save(name"));
+        assert!(!prompt.contains("load(name"));
+        assert!(!prompt.contains("paste reads"));
+        assert!(prompt.contains("call yield as your final tool call"));
     }
 
     #[test]

@@ -70,6 +70,56 @@ pub const COORD_MAX: i32 = 319;
 pub const DEFAULT_BOUNDS_MIN: Pos = [-64, 0, -64];
 /// Default world extent, inclusive corners.
 pub const DEFAULT_BOUNDS_MAX: Pos = [64, 32, 64];
+/// Bounds and operation limits applied to one world.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorldPolicy {
+    pub bounds_min: Pos,
+    pub bounds_max: Pos,
+    pub max_fill_blocks: i64,
+    pub max_shape_blocks: i64,
+}
+
+impl Default for WorldPolicy {
+    fn default() -> Self {
+        Self {
+            bounds_min: DEFAULT_BOUNDS_MIN,
+            bounds_max: DEFAULT_BOUNDS_MAX,
+            max_fill_blocks: MAX_FILL,
+            max_shape_blocks: MAX_SHAPE,
+        }
+    }
+}
+
+impl WorldPolicy {
+    pub fn validate(&self) -> Result<()> {
+        for axis in 0..3 {
+            if !(COORD_MIN..=COORD_MAX).contains(&self.bounds_min[axis])
+                || !(COORD_MIN..=COORD_MAX).contains(&self.bounds_max[axis])
+            {
+                return err(format!(
+                    "world bounds on axis {axis} must be within {COORD_MIN}..={COORD_MAX}"
+                ));
+            }
+            if self.bounds_min[axis] > self.bounds_max[axis] {
+                return err(format!(
+                    "world minimum must not exceed maximum on axis {axis}"
+                ));
+            }
+            i64::from(self.bounds_max[axis])
+                .checked_sub(i64::from(self.bounds_min[axis]))
+                .and_then(|difference| difference.checked_add(1))
+                .ok_or_else(|| HarnessError(format!("world dimension on axis {axis} overflows")))?;
+        }
+        if self.max_fill_blocks <= 0 {
+            return err("world.max_fill_blocks must be greater than zero");
+        }
+        if self.max_shape_blocks <= 0 {
+            return err("world.max_shape_blocks must be greater than zero");
+        }
+        Ok(())
+    }
+}
+
 /// Maximum editable layers, excluding `default` and `user_provided`.
 pub const MAX_LAYERS: usize = 8;
 /// Name of the immutable layer imported for completion runs.
@@ -197,6 +247,8 @@ fn bounded_warnings(warnings: impl IntoIterator<Item = String>) -> Vec<String> {
 pub struct World {
     bounds_min: Pos,
     bounds_max: Pos,
+    max_fill_blocks: i64,
+    max_shape_blocks: i64,
     layers: Vec<Layer>,
     active: String,
     undo: VecDeque<UndoEntry>,
@@ -216,9 +268,16 @@ impl World {
     /// A fresh world with a single empty, enabled, undeletable `default`
     /// layer and the default bounds `(-64,0,-64)..(64,32,64)`.
     pub fn new() -> Self {
-        World {
-            bounds_min: DEFAULT_BOUNDS_MIN,
-            bounds_max: DEFAULT_BOUNDS_MAX,
+        Self::with_policy(WorldPolicy::default()).expect("default world policy is valid")
+    }
+
+    pub fn with_policy(policy: WorldPolicy) -> Result<Self> {
+        policy.validate()?;
+        Ok(World {
+            bounds_min: policy.bounds_min,
+            bounds_max: policy.bounds_max,
+            max_fill_blocks: policy.max_fill_blocks,
+            max_shape_blocks: policy.max_shape_blocks,
             layers: vec![Layer {
                 name: "default".to_string(),
                 enabled: true,
@@ -231,7 +290,7 @@ impl World {
             saved_schematics: HashMap::new(),
             exported_path: None,
             position_capture: None,
-        }
+        })
     }
 
     /// Directory `paste` resolves bare schematic names against.
@@ -241,6 +300,15 @@ impl World {
 
     pub fn schematics_dir(&self) -> &Path {
         &self.schematics_dir
+    }
+
+    pub fn policy(&self) -> WorldPolicy {
+        WorldPolicy {
+            bounds_min: self.bounds_min,
+            bounds_max: self.bounds_max,
+            max_fill_blocks: self.max_fill_blocks,
+            max_shape_blocks: self.max_shape_blocks,
+        }
     }
 
     pub fn saved_schematic_summaries(&self) -> Vec<SavedSchematicSummary> {
@@ -411,6 +479,14 @@ impl World {
         ]
     }
 
+    pub fn max_fill_blocks(&self) -> i64 {
+        self.max_fill_blocks
+    }
+
+    pub fn max_shape_blocks(&self) -> i64 {
+        self.max_shape_blocks
+    }
+
     pub fn active_layer(&self) -> &str {
         &self.active
     }
@@ -522,7 +598,7 @@ impl World {
         if let Some(cap) = cap {
             if volume > cap {
                 return err(format!(
-                    "region volume {volume} exceeds MAX_FILL ({cap}); split the call into smaller regions"
+                    "region volume {volume} exceeds fill block limit ({cap}); split the call into smaller regions"
                 ));
             }
         }
@@ -997,7 +1073,7 @@ impl World {
     /// `fill(block, from, to)` — solid box, volume ≤ `MAX_FILL`.
     pub fn fill(&mut self, block: &str, from: Pos, to: Pos) -> Result<Value> {
         let canonical = normalize_block(block).map_err(HarnessError)?;
-        let (min, max, _) = self.check_region(from, to, Some(MAX_FILL))?;
+        let (min, max, _) = self.check_region(from, to, Some(self.max_fill_blocks))?;
         let idx = self.writable_active_idx()?;
         let writes = region_positions(min, max)
             .into_iter()
@@ -1057,7 +1133,7 @@ impl World {
         seed: Option<i64>,
     ) -> Result<Value> {
         let entries = validate_palette(palette)?;
-        let (min, max, _) = self.check_region(from, to, Some(MAX_FILL))?;
+        let (min, max, _) = self.check_region(from, to, Some(self.max_fill_blocks))?;
         let idx = self.writable_active_idx()?;
         let seed = seed.unwrap_or(0);
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -1133,7 +1209,7 @@ impl World {
     /// `outline(block, from, to)` — only the 12 edges of the box.
     pub fn outline(&mut self, block: &str, from: Pos, to: Pos) -> Result<Value> {
         let canonical = normalize_block(block).map_err(HarnessError)?;
-        let (min, max, _) = self.check_region(from, to, Some(MAX_FILL))?;
+        let (min, max, _) = self.check_region(from, to, Some(self.max_fill_blocks))?;
         let idx = self.writable_active_idx()?;
         let writes: Vec<(Pos, Option<String>)> = region_positions(min, max)
             .into_iter()
@@ -1163,7 +1239,7 @@ impl World {
             return err(format!("thickness must be at least 1, got {thickness}"));
         }
         let t = thickness;
-        let (min, max, _) = self.check_region(from, to, Some(MAX_FILL))?;
+        let (min, max, _) = self.check_region(from, to, Some(self.max_fill_blocks))?;
         let idx = self.writable_active_idx()?;
         let writes: Vec<(Pos, Option<String>)> = region_positions(min, max)
             .into_iter()
@@ -1192,10 +1268,11 @@ impl World {
         self.check_pos(from, "from_pos")?;
         self.check_pos(to, "to_pos")?;
         let steps = (0..3).map(|a| (to[a] - from[a]).abs()).max().unwrap_or(0);
-        if steps as i64 + 1 > MAX_FILL {
+        if steps as i64 + 1 > self.max_fill_blocks {
             return err(format!(
-                "line length {} exceeds MAX_FILL ({MAX_FILL}); split the call",
-                steps + 1
+                "line length {} exceeds fill block limit ({}); split the call",
+                steps + 1,
+                self.max_fill_blocks
             ));
         }
         let idx = self.writable_active_idx()?;
@@ -1227,7 +1304,7 @@ impl World {
     /// still yields a linearly rising wedge. Volume ≤ `MAX_FILL`.
     pub fn slope(&mut self, block: &str, from: Pos, to: Pos, direction: Axis) -> Result<Value> {
         let canonical = normalize_block(block).map_err(HarnessError)?;
-        let (min, max, _) = self.check_region(from, to, Some(MAX_FILL))?;
+        let (min, max, _) = self.check_region(from, to, Some(self.max_fill_blocks))?;
         let idx = self.writable_active_idx()?;
         let prog = match direction {
             Axis::X | Axis::Z => direction.index(),
@@ -1387,10 +1464,11 @@ impl World {
     /// Shared tail of every shape tool: enforce `MAX_SHAPE`, world bounds
     /// and an enabled active layer, then apply as one undoable mutation.
     fn apply_shape(&mut self, tool: &str, canonical: String, points: Vec<Pos>) -> Result<Value> {
-        if points.len() as i64 > MAX_SHAPE {
+        if points.len() as i64 > self.max_shape_blocks {
             return err(format!(
-                "shape volume {} exceeds MAX_SHAPE ({MAX_SHAPE}); reduce the radius or split the build",
-                points.len()
+                "shape volume {} exceeds MAX_SHAPE (configured limit: {}); reduce the radius or split the build",
+                points.len(),
+                self.max_shape_blocks
             ));
         }
         for pos in &points {
@@ -2096,6 +2174,7 @@ pub fn canonical_block_set() -> &'static HashSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::litematic_io::write_litematic_bytes;
 
     #[test]
     fn user_provided_layer_name_is_reserved() {
@@ -2170,6 +2249,73 @@ mod tests {
             .is_err());
         assert_eq!(world.layers.len(), 1);
         assert!(world.layers[0].blocks.is_empty());
+    }
+
+    fn bounded_world(max_fill_blocks: i64, max_shape_blocks: i64) -> World {
+        World::with_policy(WorldPolicy {
+            bounds_min: [0, 0, 0],
+            bounds_max: [2, 2, 2],
+            max_fill_blocks,
+            max_shape_blocks,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn configured_world_bounds_are_inclusive_and_reject_outside_coordinates() {
+        let mut world = bounded_world(8, 7);
+        world.place("stone", [0, 0, 0]).unwrap();
+        world.place("glass", [2, 2, 2]).unwrap();
+        assert!(world.place("dirt", [-1, 0, 0]).is_err());
+        assert!(world.place("dirt", [0, 3, 0]).is_err());
+        assert_eq!(world.composite().len(), 2);
+        assert_eq!(world.world_bounds(), [0, 0, 0, 2, 2, 2]);
+    }
+
+    #[test]
+    fn configured_fill_and_shape_caps_accept_the_limit_and_reject_overages_atomically() {
+        let mut fill_world = bounded_world(8, 7);
+        fill_world.fill("stone", [0, 0, 0], [1, 1, 1]).unwrap();
+        assert_eq!(fill_world.composite().len(), 8);
+        let before = fill_world.composite();
+        assert!(fill_world.fill("glass", [0, 0, 0], [2, 2, 0]).is_err());
+        assert_eq!(fill_world.composite(), before);
+
+        let mut shape_at_limit = bounded_world(8, 7);
+        shape_at_limit.ball("stone", [1, 1, 1], 0, 1).unwrap();
+        assert_eq!(shape_at_limit.composite().len(), 7);
+
+        let mut shape_over_limit = bounded_world(8, 6);
+        assert!(shape_over_limit.ball("stone", [1, 1, 1], 0, 1).is_err());
+        assert!(shape_over_limit.composite().is_empty());
+    }
+
+    #[test]
+    fn configured_import_and_paste_rejections_do_not_partially_mutate() {
+        let mut imported = bounded_world(8, 7);
+        assert!(imported
+            .load_user_provided(vec![
+                ([0, 0, 0], "stone".to_string()),
+                ([3, 0, 0], "glass".to_string()),
+            ])
+            .is_err());
+        assert_eq!(imported.layers.len(), 1);
+        assert!(imported.composite().is_empty());
+
+        let layout = SnapshotLayout::new(
+            [0, 0, 0],
+            [2, 1, 1],
+            HashMap::from([
+                ([0, 0, 0], "minecraft:stone".to_string()),
+                ([1, 0, 0], "minecraft:glass".to_string()),
+            ]),
+        );
+        let schematic = write_litematic_bytes("test", &layout).unwrap();
+        let mut pasted = bounded_world(8, 7);
+        assert!(pasted
+            .paste_bytes(&schematic, [2, 0, 0], None, 0, None)
+            .is_err());
+        assert!(pasted.composite().is_empty());
     }
 
     #[test]

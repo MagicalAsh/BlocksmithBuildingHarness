@@ -18,22 +18,23 @@ use blocksmith_harness::io::{HarnessIo, IoFuture, SessionCancellation};
 use blocksmith_harness::litematic_io::{write_litematic_bytes, SnapshotLayout};
 use blocksmith_harness::openrouter::OpenRouterCatalog;
 #[cfg(test)]
-use blocksmith_harness::session::build_agent_with_settings;
 use blocksmith_harness::session::{
-    build_agent_for_session, fresh_world, run_session_with_completion, SessionConfig,
+    build_agent_for_session, build_agent_with_settings, fresh_world, fresh_world_with_policy,
+};
+use blocksmith_harness::session::{
+    build_agent_for_session_with_tool_policy, run_session_with_completion, SessionConfig,
     ThinkingEffort,
 };
 #[cfg(test)]
-use blocksmith_harness::session::{
-    build_agent_with_settings_and_image_input, run_session, SessionError,
-};
-use blocksmith_harness::tools::SharedWorld;
+use blocksmith_harness::session::{run_session, SessionError};
+use blocksmith_harness::tools::{HarnessToolPolicy, SharedWorld};
 use blocksmith_harness::world::{
     AffectedPosition, AffectedPositions, SavedSchematicSummary, World,
 };
 use blocksmith_render::{
     block_rgb, render_to_png_with_pack, CameraSpec, RenderScene, ResourcePack,
 };
+use blocksmith_world_manager::world::WorldPolicy;
 use flate2::read::GzDecoder;
 use rig::catalog::{Catalog, Sampling};
 use rig::providers::openai::{OpenAI, OpenAIConfig};
@@ -59,6 +60,7 @@ const MAX_EVENTS: usize = 300;
 const MAX_EVENT_MESSAGE_CHARS: usize = 12_000;
 const MAX_AFFECTED_PER_EVENT: usize = 16_384;
 const MAX_AFFECTED_TOTAL: usize = 131_072;
+#[cfg(test)]
 const MAX_RENDER_PIXELS: u64 = 786_432;
 const MAX_RESOURCE_PACK_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_COMPLETION_SCHEMATIC_BYTES: usize = 16 * 1024 * 1024;
@@ -1605,13 +1607,17 @@ fn validate_completion_image_support(model: &str, support: Option<bool>) -> Resu
     }
 }
 
-fn completion_world_from_bytes(bytes: &[u8], schematics_dir: &str) -> Result<SharedWorld, String> {
+fn completion_world_from_bytes(
+    bytes: &[u8],
+    schematics_dir: &str,
+    policy: WorldPolicy,
+) -> Result<SharedWorld, String> {
     let blocks = blocksmith_harness::litematic_io::read_blocks_from_bytes(
         bytes,
         &blocksmith_harness::litematic_io::RegionSelector::All,
     )
     .map_err(|error| format!("invalid uploaded schematic: {error}"))?;
-    let mut world = World::new();
+    let mut world = World::with_policy(policy).map_err(|error| error.to_string())?;
     world.set_schematics_dir(schematics_dir.to_string());
     world
         .load_user_provided(blocks)
@@ -1690,7 +1696,26 @@ fn capture_completion_images(
     Ok([front_png, elevated_png])
 }
 
+#[cfg(test)]
 fn validate_render_query(query: RenderQuery) -> Result<(CameraSpec, u32, u32), String> {
+    validate_render_query_with_pixel_limit(query, MAX_RENDER_PIXELS)
+}
+
+fn harness_tool_policy(coordinator: &ServerCoordinator) -> HarnessToolPolicy {
+    let policy = coordinator.policy();
+    HarnessToolPolicy {
+        disabled_tools: policy.disabled_tools.clone(),
+        render_max_width: u32::try_from(policy.tool_max_width)
+            .expect("validated render width cap must fit in u32"),
+        render_max_height: u32::try_from(policy.tool_max_height)
+            .expect("validated render height cap must fit in u32"),
+    }
+}
+
+fn validate_render_query_with_pixel_limit(
+    query: RenderQuery,
+    max_pixels: u64,
+) -> Result<(CameraSpec, u32, u32), String> {
     if !(-2048..=2048).contains(&query.x)
         || !(-2048..=2048).contains(&query.y)
         || !(-2048..=2048).contains(&query.z)
@@ -1700,10 +1725,8 @@ fn validate_render_query(query: RenderQuery) -> Result<(CameraSpec, u32, u32), S
     if !(16..=1024).contains(&query.width) || !(16..=1024).contains(&query.height) {
         return Err("render width and height must each be within 16..=1024".to_string());
     }
-    if u64::from(query.width) * u64::from(query.height) > MAX_RENDER_PIXELS {
-        return Err(format!(
-            "render size may not exceed {MAX_RENDER_PIXELS} pixels"
-        ));
+    if u64::from(query.width) * u64::from(query.height) > max_pixels {
+        return Err(format!("render size may not exceed {max_pixels} pixels"));
     }
     let camera = CameraSpec::new([query.x, query.y, query.z], query.yaw, query.pitch);
     camera.validate()?;
@@ -1969,8 +1992,9 @@ async fn schematic_preview_handler(
     }
 
     let schematics_dir = state.0.schematics_dir.clone();
+    let world_policy = state.0.coordinator.policy().world_policy();
     let preview = tokio::task::spawn_blocking(move || {
-        let world = completion_world_from_bytes(&body, &schematics_dir)?;
+        let world = completion_world_from_bytes(&body, &schematics_dir, world_policy)?;
         let scene = snapshot_scene(&world);
         let bounds = scene
             .bounds()
@@ -2036,7 +2060,10 @@ async fn prompt_handler(
     let provider = OpenAIConfig::from_env()
         .map_err(|error| ApiError(StatusCode::SERVICE_UNAVAILABLE, error.to_string()))?
         .client();
-    let world = fresh_world(&state.0.schematics_dir);
+    let world = fresh_world_with_policy(
+        &state.0.schematics_dir,
+        state.0.coordinator.policy().world_policy(),
+    );
     let io: Arc<dyn HarnessIo> = state.0.io.clone();
     let image_input_override = state
         .0
@@ -2044,16 +2071,18 @@ async fn prompt_handler(
         .as_ref()
         .and_then(|catalog| catalog.model(&model_name))
         .and_then(|model| model.supports_image_input());
-    let agent = build_agent_with_settings_and_image_input(
-        provider.chat(&model_name),
-        &world,
-        &io,
-        &state.0.output_string,
-        &state.0.schematics_dir,
-        request.thinking_effort,
-        temperature,
-        image_input_override,
-    );
+    let agent =
+        blocksmith_harness::session::build_agent_with_settings_and_image_input_and_tool_policy(
+            provider.chat(&model_name),
+            &world,
+            &io,
+            &state.0.output_string,
+            &state.0.schematics_dir,
+            request.thinking_effort,
+            temperature,
+            image_input_override,
+            harness_tool_policy(&state.0.coordinator),
+        );
     let config = SessionConfig {
         initial_prompt: prompt.clone(),
         initial_images: None,
@@ -2119,11 +2148,13 @@ async fn completion_handler(
 
     let bytes = request.schematic;
     let schematics_dir = state.0.schematics_dir.clone();
-    let world =
-        tokio::task::spawn_blocking(move || completion_world_from_bytes(&bytes, &schematics_dir))
-            .await
-            .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
-            .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
+    let world_policy = state.0.coordinator.policy().world_policy();
+    let world = tokio::task::spawn_blocking(move || {
+        completion_world_from_bytes(&bytes, &schematics_dir, world_policy)
+    })
+    .await
+    .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+    .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
 
     let scene = snapshot_scene(&world);
     let render_guard = state.0.io.render_lock.clone().lock_owned().await;
@@ -2142,16 +2173,18 @@ async fn completion_handler(
     })?;
 
     let io: Arc<dyn HarnessIo> = state.0.io.clone();
-    let agent = build_agent_with_settings_and_image_input(
-        provider.chat(&model_name),
-        &world,
-        &io,
-        &state.0.output_string,
-        &state.0.schematics_dir,
-        request.thinking_effort,
-        temperature,
-        image_input_override,
-    );
+    let agent =
+        blocksmith_harness::session::build_agent_with_settings_and_image_input_and_tool_policy(
+            provider.chat(&model_name),
+            &world,
+            &io,
+            &state.0.output_string,
+            &state.0.schematics_dir,
+            request.thinking_effort,
+            temperature,
+            image_input_override,
+            harness_tool_policy(&state.0.coordinator),
+        );
     let config = SessionConfig {
         initial_prompt: prompt.clone(),
         initial_images: Some(images),
@@ -2393,10 +2426,16 @@ struct SessionIdResponse {
 async fn create_session(
     State(state): State<WebState>,
 ) -> Result<Json<SessionIdResponse>, ApiError> {
+    let mut world = state
+        .0
+        .coordinator
+        .new_world()
+        .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error))?;
+    world.set_schematics_dir(state.0.schematics_dir.clone());
     let build = state
         .0
         .coordinator
-        .create_shared_world(fresh_world(&state.0.schematics_dir))?;
+        .create_shared_world(blocksmith_harness::tools::shared_world(world))?;
     let id = build.id().to_owned();
     web_session_for_build(&state, build);
     Ok(Json(SessionIdResponse { session_id: id }))
@@ -2547,8 +2586,10 @@ async fn session_render(
     Query(query): Query<RenderQuery>,
 ) -> Result<Response, ApiError> {
     let (handle, _) = resolve_session(&state, &id)?;
-    let (camera, width, height) =
-        validate_render_query(query).map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
+    let max_pixels = u64::try_from(state.0.coordinator.policy().web_max_pixels)
+        .expect("validated web render pixel cap must fit in u64");
+    let (camera, width, height) = validate_render_query_with_pixel_limit(query, max_pixels)
+        .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
     let _operation = handle.begin_operation()?;
     let scene = {
         let world = handle.lock_world()?;
@@ -2793,10 +2834,13 @@ async fn session_completion(
         .map_err(|error| ApiError(StatusCode::SERVICE_UNAVAILABLE, error.to_string()))?;
     let bytes = request.schematic;
     let dir = state.0.schematics_dir.clone();
-    let uploaded = tokio::task::spawn_blocking(move || completion_world_from_bytes(&bytes, &dir))
-        .await
-        .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
-        .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
+    let world_policy = state.0.coordinator.policy().world_policy();
+    let uploaded = tokio::task::spawn_blocking(move || {
+        completion_world_from_bytes(&bytes, &dir, world_policy)
+    })
+    .await
+    .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+    .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
     let scene = snapshot_scene(&uploaded);
     let pack = state.0.io.resource_pack();
     let images = {
@@ -2872,7 +2916,7 @@ async fn start_agent(
     }
     let world = handle.shared_world();
     let support = image_input_support(&model, state.0.openrouter_catalog.as_ref());
-    let agent = build_agent_for_session(
+    let agent = build_agent_for_session_with_tool_policy(
         provider.chat(&model),
         &world,
         &io,
@@ -2883,6 +2927,7 @@ async fn start_agent(
         support,
         record.completion().clone(),
         Some(Arc::new(handle.clone())),
+        harness_tool_policy(&state.0.coordinator),
     );
     let config = SessionConfig {
         initial_prompt: prompt.clone(),
@@ -2901,7 +2946,12 @@ async fn start_agent(
             ));
         }
         let mut source = uploaded.lock().unwrap_or_else(PoisonError::into_inner);
-        *destination = std::mem::replace(&mut *source, World::new());
+        let replacement = state
+            .0
+            .coordinator
+            .new_world()
+            .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error))?;
+        *destination = std::mem::replace(&mut *source, replacement);
         destination.mark_changed();
     }
     permit.establish();
@@ -3099,6 +3149,37 @@ mod tests {
 
     fn test_state() -> WebState {
         test_state_with_openrouter_catalog(None)
+    }
+
+    #[tokio::test]
+    async fn session_render_rejects_requests_above_coordinator_pixel_cap() {
+        let mut policy = crate::config::ServerPolicy::default();
+        policy.web_max_pixels = 256;
+        policy.tool_max_width = 32;
+        policy.disabled_tools.insert("place".to_string());
+        let coordinator = ServerCoordinator::from_policy(policy).unwrap();
+        let state = test_state_with_coordinator(None, coordinator);
+        let tool_policy = harness_tool_policy(&state.0.coordinator);
+        assert!(tool_policy.disabled_tools.contains("place"));
+        assert_eq!(tool_policy.render_max_width, 32);
+        let Json(session) = create_session(State(state.clone())).await.unwrap();
+        let error = session_render(
+            State(state),
+            AxumPath(session.session_id),
+            Query(RenderQuery {
+                x: 0,
+                y: 0,
+                z: 0,
+                yaw: 0.0,
+                pitch: 0.0,
+                width: 17,
+                height: 16,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0, StatusCode::BAD_REQUEST);
+        assert!(error.1.contains("256 pixels"));
     }
 
     #[tokio::test]
@@ -3524,11 +3605,18 @@ mod tests {
     fn test_state_with_openrouter_catalog(
         openrouter_catalog: Option<OpenRouterCatalog>,
     ) -> WebState {
-        let output_path = test_file_path("configured-output");
         let output_root =
             std::env::temp_dir().join(format!("blocksmith-test-{}", uuid::Uuid::new_v4()));
         let coordinator =
             ServerCoordinator::new(SessionRegistryConfig::default(), output_root).unwrap();
+        test_state_with_coordinator(openrouter_catalog, coordinator)
+    }
+
+    fn test_state_with_coordinator(
+        openrouter_catalog: Option<OpenRouterCatalog>,
+        coordinator: ServerCoordinator,
+    ) -> WebState {
+        let output_path = test_file_path("configured-output");
         let io = Arc::new(WebIo::with_resources(coordinator.render_resources()));
         WebState(Arc::new(WebInner {
             coordinator,
@@ -4529,7 +4617,9 @@ mod tests {
             ]),
         );
         let bytes = write_litematic_bytes("completion-test", &layout).unwrap();
-        let shared_world = completion_world_from_bytes(&bytes, "unused-schematics").unwrap();
+        let shared_world =
+            completion_world_from_bytes(&bytes, "unused-schematics", WorldPolicy::default())
+                .unwrap();
         let world = shared_world.lock().unwrap();
         let layers = world.layer_list();
 
@@ -4538,7 +4628,20 @@ mod tests {
         assert_eq!(layers["layers"][0]["enabled"], true);
         assert_eq!(layers["layers"][1]["name"], "default");
         assert_eq!(world.composite().len(), 2);
-        assert!(completion_world_from_bytes(b"not a litematic", "unused").is_err());
+        assert!(
+            completion_world_from_bytes(b"not a litematic", "unused", WorldPolicy::default())
+                .is_err()
+        );
+
+        let restricted = WorldPolicy {
+            bounds_min: [1, 0, 0],
+            bounds_max: [2, 0, 0],
+            ..WorldPolicy::default()
+        };
+        let error = completion_world_from_bytes(&bytes, "unused", restricted)
+            .err()
+            .unwrap();
+        assert!(error.contains("outside world bounds"));
     }
 
     #[tokio::test]
@@ -4550,7 +4653,8 @@ mod tests {
             std::collections::HashMap::from([([8, 0, 2], "minecraft:gold_block".to_string())]),
         );
         let current_bytes = write_litematic_bytes("current-world", &current_layout).unwrap();
-        let current_world = completion_world_from_bytes(&current_bytes, "unused").unwrap();
+        let current_world =
+            completion_world_from_bytes(&current_bytes, "unused", WorldPolicy::default()).unwrap();
         let before = snapshot_scene(&current_world);
         *state.0.world.write().await = current_world.clone();
 
@@ -4589,7 +4693,8 @@ mod tests {
             std::collections::HashMap::from([([0, 0, 0], "minecraft:stone".to_string())]),
         );
         let current_bytes = write_litematic_bytes("current-world", &layout).unwrap();
-        let current_world = completion_world_from_bytes(&current_bytes, "unused").unwrap();
+        let current_world =
+            completion_world_from_bytes(&current_bytes, "unused", WorldPolicy::default()).unwrap();
         let before = snapshot_scene(&current_world);
         *state.0.world.write().await = current_world;
         let mut headers = HeaderMap::new();
@@ -4988,6 +5093,18 @@ mod tests {
             ..valid
         })
         .is_err());
+
+        assert!(validate_render_query_with_pixel_limit(valid, 512 * 512).is_ok());
+        assert!(validate_render_query_with_pixel_limit(valid, 512 * 512 - 1).is_err());
+        let configured_boundary = RenderQuery {
+            width: 256,
+            height: 128,
+            ..valid
+        };
+        assert!(validate_render_query_with_pixel_limit(configured_boundary, 256 * 128).is_ok());
+        assert!(
+            validate_render_query_with_pixel_limit(configured_boundary, 256 * 128 - 1).is_err()
+        );
     }
 
     #[tokio::test]

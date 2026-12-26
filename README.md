@@ -62,6 +62,8 @@ The default output path is `build.litematic`. The CLI application writes the sna
 | `--web` | Start the browser interface; requires building with `--features web`. |
 | `--mcp` | Start the model-independent Streamable HTTP MCP server; requires building with `--features mcp`. |
 | `--mcp-address <IP:PORT>` | Set the MCP listener address independently of `WEB_PORT`; defaults to `127.0.0.1:8081`. Requires `--mcp`. |
+| `--server-config <FILE>` | Load shared server policy from a TOML file; requires `--web` or `--mcp`. Without it, an optional `server.toml` in the working directory is used. |
+| `--write-config <FILE>` | Write a documented default server configuration to a new file and exit; does not require server features and never overwrites an existing file. |
 | `--help` | Print all available options. |
 
 For example, load a separate settings file and choose a different output:
@@ -69,6 +71,29 @@ For example, load a separate settings file and choose a different output:
 ```powershell
 cargo run -- --env-file .\provider.env --output .\garden.litematic
 ```
+
+Generate a commented configuration file with the server defaults:
+
+```powershell
+cargo run -- --write-config .\server.toml
+```
+
+This command exits after writing the file; it does not load `.env` or start a server. The destination must not already exist, and its parent directory must already exist. The generated file matches [`server.example.toml`](server.example.toml).
+
+### Shared server properties
+
+You can generate `server.toml` with `--write-config`, copy [`server.example.toml`](server.example.toml), or specify another file with `--server-config`. With no explicit path, a missing `server.toml` is optional and the current defaults are used; a specified file that is missing or unreadable, malformed TOML, unknown properties, or invalid values stop startup with an error. Settings are loaded once at startup and shared by browser and MCP sessions; restart the server to apply changes. Resolution order is explicit `--mcp-address`, existing environment overrides, file values, then defaults. Credentials remain in `.env` and are not server properties.
+
+The file supports these settings (all values shown in the example are the defaults):
+
+- `tools.disabled`: names of optional world/render tools to hide and reject. An empty or omitted list preserves current availability. MCP session-control tools and the agent's `yield` and `request_feedback` controls cannot be disabled this way; existing adapter-specific restrictions still apply.
+- `world.min` and `world.max`: inclusive `[x, y, z]` corners, defaulting to `[-64, 0, -64]` and `[64, 32, 64]`. Each coordinate component must remain in the existing `-64..=319` grammar range.
+- `world.max_fill_blocks` and `world.max_shape_blocks`: separate positive block-count limits for fill operations and derived shapes, each defaulting to `4096`.
+- `render.tool_max_width` and `render.tool_max_height`: positive maximum dimensions for native/harness and MCP render tools, defaulting to `960` by `540`. `render.web_max_pixels` separately limits browser render requests and defaults to `786432` pixels. Fixed completion images and rendering availability are unchanged.
+- `sessions.max_sessions`, `sessions.max_agents_per_session`, and `sessions.idle_timeout_secs`: shared session capacity and idle lifetime; defaults are `32`, `4`, and `1800` seconds.
+- `mcp.listen_addr`, `mcp.max_transport_sessions`, `mcp.idle_timeout_secs`, and `mcp.max_request_body_bytes`: MCP listener and transport settings; defaults are `127.0.0.1:8081`, `128`, `1800` seconds, and `1048576` bytes. The request body ceiling cannot exceed 1 MiB.
+
+The existing environment overrides `WEB_MAX_SESSIONS`, `WEB_MAX_AGENTS_PER_SESSION`, `WEB_SESSION_IDLE_SECS`, `MCP_LISTEN_ADDR`, `MCP_MAX_TRANSPORT_SESSIONS`, and `MCP_SESSION_IDLE_SECS` take precedence over their file values. An explicit `--mcp-address` takes precedence over `MCP_LISTEN_ADDR`. Session and transport counts/timeouts, operation caps, and render caps must be positive. Increasing operation or render limits can increase server CPU, memory, or GPU usage.
 
 ## Browser interface
 

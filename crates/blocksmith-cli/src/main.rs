@@ -5,6 +5,8 @@
 //!                         [--schematics DIR] [--max-turns N] [--max-rounds N]
 //!                         [--resource-pack ZIP] [--web] [--mcp]
 //!                         [--mcp-address IP:PORT]
+//!                         [--server-config FILE]
+//!                         [--write-config FILE]
 //!                         [PROMPT TEXT...]
 //! ```
 //!
@@ -23,6 +25,8 @@ use blocksmith_harness::session::{
 };
 use rig::providers::openai::OpenAIConfig;
 use std::ffi::OsString;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::path::PathBuf;
@@ -42,6 +46,8 @@ struct Cli {
     web: bool,
     mcp: bool,
     mcp_address: Option<SocketAddr>,
+    server_config: Option<PathBuf>,
+    write_config: Option<PathBuf>,
 }
 
 const USAGE: &str = "\
@@ -58,6 +64,8 @@ Options:
   --web               Start the localhost browser UI (build with --features web)
   --mcp               Start the Streamable HTTP MCP server (build with --features mcp)
   --mcp-address <IP:PORT> MCP listen address (default: 127.0.0.1:8081; MCP only)
+  --server-config <FILE> Load server settings from FILE (default: optional ./server.toml)
+  --write-config <FILE> Write documented default server settings to FILE, then exit
   -h, --help          Show this help
 
 Environment: OPENAI_BASE_URL, OPENAI_API_KEY, MODEL, DEFAULT_RESOURCE_PACK
@@ -77,6 +85,8 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
         web: false,
         mcp: false,
         mcp_address: None,
+        server_config: None,
+        write_config: None,
     };
     let mut words: Vec<String> = Vec::new();
     let mut i = 0;
@@ -105,6 +115,12 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                     "--mcp-address must be a socket address such as 127.0.0.1:8081"
                 })?);
             }
+            "--server-config" => {
+                cli.server_config = Some(PathBuf::from(take_value("--server-config", &mut i)?));
+            }
+            "--write-config" => {
+                cli.write_config = Some(PathBuf::from(take_value("--write-config", &mut i)?));
+            }
             "--max-turns" => {
                 let v = take_value("--max-turns", &mut i)?;
                 cli.max_turns = v.parse().map_err(|_| "--max-turns must be a number")?;
@@ -129,6 +145,9 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
     if cli.mcp_address.is_some() && !cli.mcp {
         return Err("--mcp-address requires --mcp".to_string());
     }
+    if cli.server_config.is_some() && !cli.web && !cli.mcp {
+        return Err("--server-config requires --web or --mcp".to_string());
+    }
     if cli.max_rounds == 0 {
         cli.max_rounds = if cli.prompt_file.is_some() { 6 } else { 20 };
     }
@@ -143,6 +162,18 @@ fn resolve_resource_pack_path(
     cli_path
         .or_else(|| default_env.map(PathBuf::from))
         .or_else(|| legacy_env.map(PathBuf::from))
+}
+
+fn write_server_config(path: &Path) -> Result<(), String> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|error| format!("cannot create server config {}: {error}", path.display()))?;
+    file.write_all(include_str!("../../../server.example.toml").as_bytes())
+        .map_err(|error| format!("cannot write server config {}: {error}", path.display()))?;
+    println!("Wrote default server config to {}", path.display());
+    Ok(())
 }
 
 #[cfg(feature = "render")]
@@ -196,6 +227,10 @@ async fn run() -> Result<(), String> {
         }
     };
 
+    if let Some(path) = &cli.write_config {
+        return write_server_config(path);
+    }
+
     if let Some(path) = &cli.env_file {
         dotenvy::from_path(path)
             .map_err(|error| format!("cannot load environment file {}: {error}", path.display()))?;
@@ -212,7 +247,11 @@ async fn run() -> Result<(), String> {
     if cli.web && cli.mcp {
         #[cfg(all(feature = "web", feature = "mcp"))]
         {
-            return run_web_and_mcp(&cli, resource_pack_path).await;
+            let policy = blocksmith_server::config::ServerPolicy::load(
+                cli.server_config.as_deref(),
+                cli.mcp_address,
+            )?;
+            return run_web_and_mcp(&cli, resource_pack_path, policy).await;
         }
         #[cfg(not(all(feature = "web", feature = "mcp")))]
         {
@@ -225,14 +264,9 @@ async fn run() -> Result<(), String> {
     if cli.web {
         #[cfg(feature = "web")]
         {
-            return blocksmith_server::web::serve_with_resource_pack(
-                cli.output,
-                cli.schematics,
-                cli.max_turns,
-                cli.max_rounds,
-                resource_pack_path.clone(),
-            )
-            .await;
+            let policy =
+                blocksmith_server::config::ServerPolicy::load(cli.server_config.as_deref(), None)?;
+            return run_web_server(&cli, resource_pack_path, policy).await;
         }
         #[cfg(not(feature = "web"))]
         {
@@ -243,7 +277,11 @@ async fn run() -> Result<(), String> {
     if cli.mcp {
         #[cfg(feature = "mcp")]
         {
-            return run_mcp_server(&cli, resource_pack_path).await;
+            let policy = blocksmith_server::config::ServerPolicy::load(
+                cli.server_config.as_deref(),
+                cli.mcp_address,
+            )?;
+            return run_mcp_server(resource_pack_path, policy).await;
         }
         #[cfg(not(feature = "mcp"))]
         {
@@ -370,8 +408,12 @@ fn save_snapshot(
 }
 
 #[cfg(feature = "mcp")]
-async fn run_mcp_server(cli: &Cli, resource_pack_path: Option<PathBuf>) -> Result<(), String> {
-    let coordinator = blocksmith_server::coordinator::ServerCoordinator::from_env()?;
+async fn run_mcp_server(
+    resource_pack_path: Option<PathBuf>,
+    policy: blocksmith_server::config::ServerPolicy,
+) -> Result<(), String> {
+    let coordinator =
+        blocksmith_server::coordinator::ServerCoordinator::from_policy(policy.clone())?;
     let output_root = coordinator.output_root().to_path_buf();
     #[cfg(any(feature = "render", feature = "web"))]
     if let Some(path) = resource_pack_path.as_deref() {
@@ -385,10 +427,7 @@ async fn run_mcp_server(cli: &Cli, resource_pack_path: Option<PathBuf>) -> Resul
         ));
     }
 
-    let mut config = blocksmith_server::mcp::McpServerConfig::from_env()?;
-    if let Some(address) = cli.mcp_address {
-        config.listen_addr = address;
-    }
+    let config = blocksmith_server::mcp::McpServerConfig::from_policy(&policy)?;
     let result = blocksmith_server::mcp::serve_with_shutdown(coordinator, config, async {
         let _ = tokio::signal::ctrl_c().await;
     })
@@ -397,19 +436,42 @@ async fn run_mcp_server(cli: &Cli, resource_pack_path: Option<PathBuf>) -> Resul
     result
 }
 
+#[cfg(feature = "web")]
+async fn run_web_server(
+    cli: &Cli,
+    resource_pack_path: Option<PathBuf>,
+    policy: blocksmith_server::config::ServerPolicy,
+) -> Result<(), String> {
+    let coordinator = blocksmith_server::coordinator::ServerCoordinator::from_policy(policy)?;
+    let output_root = coordinator.output_root().to_path_buf();
+    let result = blocksmith_server::web::serve_with_coordinator(
+        coordinator,
+        cli.output.clone(),
+        cli.schematics.clone(),
+        cli.max_turns,
+        cli.max_rounds,
+        resource_pack_path,
+    )
+    .await;
+    let _ = tokio::fs::remove_dir_all(output_root).await;
+    result
+}
+
 #[cfg(all(feature = "web", feature = "mcp"))]
-async fn run_web_and_mcp(cli: &Cli, resource_pack_path: Option<PathBuf>) -> Result<(), String> {
+async fn run_web_and_mcp(
+    cli: &Cli,
+    resource_pack_path: Option<PathBuf>,
+    policy: blocksmith_server::config::ServerPolicy,
+) -> Result<(), String> {
     use tokio::sync::watch;
 
-    let coordinator = blocksmith_server::coordinator::ServerCoordinator::from_env()?;
+    let coordinator =
+        blocksmith_server::coordinator::ServerCoordinator::from_policy(policy.clone())?;
     let output_root = coordinator.output_root().to_path_buf();
     if let Some(path) = resource_pack_path.as_deref() {
         coordinator.set_default_resource_pack_from_path(path)?;
     }
-    let mut mcp_config = blocksmith_server::mcp::McpServerConfig::from_env()?;
-    if let Some(address) = cli.mcp_address {
-        mcp_config.listen_addr = address;
-    }
+    let mcp_config = blocksmith_server::mcp::McpServerConfig::from_policy(&policy)?;
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let web = tokio::spawn(blocksmith_server::web::serve_with_coordinator_and_shutdown(
@@ -547,6 +609,24 @@ mod tests {
             "--mcp-address requires --mcp"
         );
         assert!(parse_args(&args(&["--mcp", "--mcp-address", "not-an-address"])).is_err());
+    }
+
+    #[test]
+    fn server_config_path_requires_a_server_mode_and_is_parsed() {
+        assert_eq!(
+            parse_args(&args(&["--server-config", "server.toml"])).unwrap_err(),
+            "--server-config requires --web or --mcp"
+        );
+        assert_eq!(
+            parse_args(&args(&["--web", "--server-config", "custom.toml"]))
+                .unwrap()
+                .server_config,
+            Some(PathBuf::from("custom.toml"))
+        );
+        assert_eq!(
+            parse_args(&args(&["--mcp", "--server-config"])).unwrap_err(),
+            "--server-config requires a value"
+        );
     }
 
     #[test]

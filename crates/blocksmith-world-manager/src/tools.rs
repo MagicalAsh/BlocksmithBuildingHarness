@@ -228,6 +228,11 @@ fn palette_schema() -> Value {
 
 /// Return all shared world tools in their established registration order.
 pub fn world_tools() -> Vec<WorldTool> {
+    world_tools_with_limits(MAX_FILL, MAX_SHAPE)
+}
+
+/// Return shared tools whose limit descriptions match the supplied world policy.
+pub fn world_tools_with_limits(max_fill_blocks: i64, max_shape_blocks: i64) -> Vec<WorldTool> {
     let mut tools = Vec::new();
 
     tools.push(make_tool("inspect",
@@ -378,7 +383,7 @@ pub fn world_tools() -> Vec<WorldTool> {
     ));
 
     tools.push(make_tool("fill",
-        &format!("Fill an axis-aligned box with one block. Volume must be at most {MAX_FILL}; split larger fills."),
+        &format!("Fill an axis-aligned box with one block. Volume must be at most {max_fill_blocks}; split larger fills."),
         obj({
             let mut p = region_props();
             p.as_object_mut().unwrap().insert("block".into(), block_schema("Block id, e.g. stone"));
@@ -405,7 +410,7 @@ pub fn world_tools() -> Vec<WorldTool> {
         )));
 
     tools.push(make_tool("fill_weighted",
-        &format!("Fill a box (volume at most {MAX_FILL}) with a deterministic weighted-random mix. Same seed+palette+region always gives the same pattern. Returns per-block counts."),
+        &format!("Fill a box (volume at most {max_fill_blocks}) with a deterministic weighted-random mix. Same seed+palette+region always gives the same pattern. Returns per-block counts."),
         obj({
             let mut p = region_props();
             let o = p.as_object_mut().unwrap();
@@ -438,7 +443,7 @@ pub fn world_tools() -> Vec<WorldTool> {
         ),
     ] {
         tools.push(make_tool(name,
-            &format!("{desc} Volume (whole box) must be at most {MAX_FILL}."),
+            &format!("{desc} Volume (whole box) must be at most {max_fill_blocks}."),
             obj({
                 let mut p = region_props();
                 let o = p.as_object_mut().unwrap();
@@ -461,7 +466,7 @@ pub fn world_tools() -> Vec<WorldTool> {
 
     tools.push(make_tool(
         "outline",
-        &format!("Only the 12 edges of a box. Volume must be at most {MAX_FILL}."),
+        &format!("Only the 12 edges of a box. Volume must be at most {max_fill_blocks}."),
         obj(
             {
                 let mut p = region_props();
@@ -504,7 +509,7 @@ pub fn world_tools() -> Vec<WorldTool> {
     ));
 
     tools.push(make_tool("slope",
-        &format!("Fill a ramp/wedge between two positions. direction is the axis along which height progresses (\"x\" or \"z\" for roofs: height interpolates from from.y to to.y). Volume at most {MAX_FILL}."),
+        &format!("Fill a ramp/wedge between two positions. direction is the axis along which height progresses (\"x\" or \"z\" for roofs: height interpolates from from.y to to.y). Volume at most {max_fill_blocks}."),
         obj({
             let mut p = region_props();
             let o = p.as_object_mut().unwrap();
@@ -517,7 +522,7 @@ pub fn world_tools() -> Vec<WorldTool> {
     // Derived shape primitives (optional tools): integer-only geometry,
     // block counts capped at MAX_SHAPE.
     tools.push(make_tool("ball",
-        &format!("Place all blocks whose distance from center is between inner_radius and outer_radius (squared-distance comparison). inner_radius=0 is a solid ball; radii in [0,16]. At most {MAX_SHAPE} blocks per call."),
+        &format!("Place all blocks whose distance from center is between inner_radius and outer_radius (squared-distance comparison). inner_radius=0 is a solid ball; radii in [0,16]. At most {max_shape_blocks} blocks per call."),
         obj(json!({
             "block": block_schema("Ball block id"),
             "center": pos_schema("Ball centre [x,y,z]"),
@@ -527,7 +532,7 @@ pub fn world_tools() -> Vec<WorldTool> {
         |w, a| w.ball(&str_at(a, "block")?, pos_at(a, "center")?, i32_at(a, "inner_radius")?, i32_at(a, "outer_radius")?)));
 
     tools.push(make_tool("cylinder",
-        &format!("Solid cylinder: base disk perpendicular to axis at center, extending height blocks along axis. axis is a non-zero direction vector (only its direction matters), radius in [1,16], height in [1,32]. At most {MAX_SHAPE} blocks per call."),
+        &format!("Solid cylinder: base disk perpendicular to axis at center, extending height blocks along axis. axis is a non-zero direction vector (only its direction matters), radius in [1,16], height in [1,32]. At most {max_shape_blocks} blocks per call."),
         obj(json!({
             "block": block_schema("Cylinder block id"),
             "center": pos_schema("Base disk centre [x,y,z]"),
@@ -538,7 +543,7 @@ pub fn world_tools() -> Vec<WorldTool> {
         |w, a| w.cylinder(&str_at(a, "block")?, pos_at(a, "center")?, pos_at(a, "axis")?, i32_at(a, "radius")?, i32_at(a, "height")?)));
 
     tools.push(make_tool("cone",
-        &format!("Solid cone with apex at center, extending height blocks along axis, radius growing linearly to base_radius at the far end. axis is a non-zero direction vector (only its direction matters), base_radius in [1,16], height in [1,32]. At most {MAX_SHAPE} blocks per call."),
+        &format!("Solid cone with apex at center, extending height blocks along axis, radius growing linearly to base_radius at the far end. axis is a non-zero direction vector (only its direction matters), base_radius in [1,16], height in [1,32]. At most {max_shape_blocks} blocks per call."),
         obj(json!({
             "block": block_schema("Cone block id"),
             "center": pos_schema("Apex centre [x,y,z]"),
@@ -549,7 +554,7 @@ pub fn world_tools() -> Vec<WorldTool> {
         |w, a| w.cone(&str_at(a, "block")?, pos_at(a, "center")?, pos_at(a, "axis")?, i32_at(a, "base_radius")?, i32_at(a, "height")?)));
 
     tools.push(make_tool("torus",
-        &format!("Ring (donut) in the plane through center normal to axis: blocks at distance major_radius from the axis with a circular cross-section of minor_radius. axis is a non-zero direction vector (only its direction matters), radii in [1,16]. At most {MAX_SHAPE} blocks per call."),
+        &format!("Ring (donut) in the plane through center normal to axis: blocks at distance major_radius from the axis with a circular cross-section of minor_radius. axis is a non-zero direction vector (only its direction matters), radii in [1,16]. At most {max_shape_blocks} blocks per call."),
         obj(json!({
             "block": block_schema("Torus block id"),
             "center": pos_schema("Torus centre [x,y,z]"),
@@ -751,6 +756,15 @@ pub fn world_tool_names() -> Vec<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_descriptions_use_the_supplied_world_limits() {
+        let tools = world_tools_with_limits(123, 456);
+        let fill = tools.iter().find(|tool| tool.name() == "fill").unwrap();
+        let ball = tools.iter().find(|tool| tool.name() == "ball").unwrap();
+        assert!(fill.description().contains("123"));
+        assert!(ball.description().contains("456"));
+    }
 
     #[test]
     fn failed_execution_finishes_position_capture() {

@@ -1,12 +1,14 @@
 //! Optional stateful Streamable HTTP MCP adapter.
 
+use crate::config::ServerPolicy;
 use crate::coordinator::{BuildSession, ServerCoordinator};
 use axum::Router;
 #[cfg(feature = "render")]
 use base64::Engine as _;
 #[cfg(feature = "render")]
 use blocksmith_render::{render_to_png_with_pack, CameraSpec, RenderScene};
-use blocksmith_world_manager::tools::{world_tools, WorldTool};
+use blocksmith_world_manager::tools::{world_tools_with_limits, WorldTool};
+#[cfg(test)]
 use blocksmith_world_manager::World;
 use futures::Stream;
 use rmcp::handler::server::ServerHandler;
@@ -34,10 +36,10 @@ use tokio::sync::Mutex as AsyncMutex;
 const DEFAULT_TRANSPORT_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const DEFAULT_MAX_TRANSPORT_SESSIONS: usize = 128;
 const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
-#[cfg(feature = "render")]
-const MAX_RENDER_WIDTH: i64 = 960;
-#[cfg(feature = "render")]
-const MAX_RENDER_HEIGHT: i64 = 540;
+#[cfg(all(feature = "render", test))]
+const DEFAULT_RENDER_WIDTH: i64 = 960;
+#[cfg(all(feature = "render", test))]
+const DEFAULT_RENDER_HEIGHT: i64 = 540;
 
 #[derive(Clone, Debug)]
 pub struct McpServerConfig {
@@ -59,6 +61,17 @@ impl Default for McpServerConfig {
 }
 
 impl McpServerConfig {
+    pub fn from_policy(policy: &ServerPolicy) -> Result<Self, String> {
+        let config = Self {
+            listen_addr: policy.mcp.listen_addr,
+            transport_idle_timeout: policy.mcp.idle_timeout,
+            max_transport_sessions: policy.mcp.max_transport_sessions,
+            max_request_body_bytes: policy.mcp.max_request_body_bytes,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
     pub fn from_env() -> Result<Self, String> {
         let mut config = Self::default();
         if let Ok(value) = std::env::var("MCP_LISTEN_ADDR") {
@@ -198,9 +211,12 @@ struct McpHandler {
 
 impl McpHandler {
     fn new(coordinator: ServerCoordinator) -> Self {
-        let tools = world_tools()
+        let policy = coordinator.policy();
+        let tools = world_tools_with_limits(policy.max_fill_blocks, policy.max_shape_blocks)
             .into_iter()
-            .filter(|tool| !is_prohibited_tool(tool.name()))
+            .filter(|tool| {
+                !is_prohibited_tool(tool.name()) && !policy.disabled_tools.contains(tool.name())
+            })
             .collect();
         Self {
             coordinator,
@@ -228,9 +244,10 @@ impl McpHandler {
                 "this MCP transport is already bound; reconnect and join a build session".into(),
             );
         }
+        let world = self.coordinator.new_world()?;
         let build = self
             .coordinator
-            .create(World::new())
+            .create(world)
             .map_err(|error| error.to_string())?;
         let id = build.id().to_owned();
         *self.binding.lock().unwrap_or_else(PoisonError::into_inner) = Some(id.clone());
@@ -281,6 +298,8 @@ impl McpHandler {
     }
 
     fn tool_definitions(&self) -> Vec<Tool> {
+        #[cfg(feature = "render")]
+        let policy = self.coordinator.policy();
         let mut tools = vec![
             control_tool(
                 "create_build_session",
@@ -306,23 +325,30 @@ impl McpHandler {
             ),
         ];
         #[cfg(feature = "render")]
-        tools.push(control_tool(
-            "render",
-            "Render a PNG preview of the current shared build up to 960×540 pixels (540p) and return both scene details and image data.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "x": { "type": "integer", "minimum": -2048, "maximum": 2048 },
-                    "y": { "type": "integer", "minimum": -2048, "maximum": 2048 },
-                    "z": { "type": "integer", "minimum": -2048, "maximum": 2048 },
-                    "yaw": { "type": "number" },
-                    "pitch": { "type": "number", "minimum": -90, "maximum": 90 },
-                    "width": { "type": "integer", "minimum": 16, "maximum": MAX_RENDER_WIDTH },
-                    "height": { "type": "integer", "minimum": 16, "maximum": MAX_RENDER_HEIGHT }
-                },
-                "additionalProperties": false
-            }),
-        ));
+        if !policy.disabled_tools.contains("render") {
+            let width_min = 16.min(policy.tool_max_width);
+            let height_min = 16.min(policy.tool_max_height);
+            tools.push(control_tool(
+                "render",
+                format!(
+                    "Render a PNG preview of the current shared build up to {}×{} pixels and return both scene details and image data.",
+                    policy.tool_max_width, policy.tool_max_height
+                ),
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "x": { "type": "integer", "minimum": -2048, "maximum": 2048 },
+                        "y": { "type": "integer", "minimum": -2048, "maximum": 2048 },
+                        "z": { "type": "integer", "minimum": -2048, "maximum": 2048 },
+                        "yaw": { "type": "number" },
+                        "pitch": { "type": "number", "minimum": -90, "maximum": 90 },
+                        "width": { "type": "integer", "minimum": width_min, "maximum": policy.tool_max_width },
+                        "height": { "type": "integer", "minimum": height_min, "maximum": policy.tool_max_height }
+                    },
+                    "additionalProperties": false
+                }),
+            ));
+        }
         tools.extend(self.tools.iter().map(|world_tool| {
             let schema = world_tool
                 .schema()
@@ -389,7 +415,12 @@ impl McpHandler {
 
     #[cfg(feature = "render")]
     async fn render_preview(&self, arguments: Value) -> CallToolResponse {
-        let render_args = match parse_render_args(&arguments) {
+        let policy = self.coordinator.policy();
+        let render_args = match parse_render_args(
+            &arguments,
+            policy.tool_max_width as i64,
+            policy.tool_max_height as i64,
+        ) {
             Ok(arguments) => arguments,
             Err(error) => return tool_error(error).into(),
         };
@@ -468,7 +499,7 @@ fn render_result(arguments: &RenderArgs, png: Vec<u8>) -> CallToolResult {
 }
 
 #[cfg(feature = "render")]
-fn parse_render_args(value: &Value) -> Result<RenderArgs, String> {
+fn parse_render_args(value: &Value, max_width: i64, max_height: i64) -> Result<RenderArgs, String> {
     let object = value
         .as_object()
         .ok_or_else(|| "render arguments must be a JSON object".to_string())?;
@@ -497,20 +528,22 @@ fn parse_render_args(value: &Value) -> Result<RenderArgs, String> {
     let x = integer("x", 0)?;
     let y = integer("y", 0)?;
     let z = integer("z", 0)?;
-    let width = integer("width", 256)?;
-    let height = integer("height", 192)?;
+    let width = integer("width", 256.min(max_width))?;
+    let height = integer("height", 192.min(max_height))?;
     if !(-2048..=2048).contains(&x) || !(-2048..=2048).contains(&y) || !(-2048..=2048).contains(&z)
     {
         return Err("camera coordinates must be within [-2048, 2048]".into());
     }
-    if !(16..=MAX_RENDER_WIDTH).contains(&width) {
+    let width_min = 16.min(max_width);
+    let height_min = 16.min(max_height);
+    if !(width_min..=max_width).contains(&width) {
         return Err(format!(
-            "render width must be within 16..={MAX_RENDER_WIDTH}"
+            "render width must be within {width_min}..={max_width}"
         ));
     }
-    if !(16..=MAX_RENDER_HEIGHT).contains(&height) {
+    if !(height_min..=max_height).contains(&height) {
         return Err(format!(
-            "render height must be within 16..={MAX_RENDER_HEIGHT}"
+            "render height must be within {height_min}..={max_height}"
         ));
     }
     let camera = CameraSpec::new(
@@ -561,10 +594,10 @@ fn tool_error(error: String) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(error)])
 }
 
-fn control_tool(name: &'static str, description: &'static str, schema: Value) -> Tool {
+fn control_tool(name: &'static str, description: impl Into<String>, schema: Value) -> Tool {
     Tool::new(
         name,
-        description,
+        description.into(),
         schema.as_object().cloned().unwrap_or_else(Map::new),
     )
 }
@@ -756,7 +789,16 @@ impl ServerHandler for McpHandler {
             "create_build_session" => self.create_build_session(&arguments).await,
             "join_session" => self.join_session(&arguments).await,
             #[cfg(feature = "render")]
-            "render" => return Ok(self.render_preview(arguments).await),
+            "render" => {
+                if self.coordinator.policy().disabled_tools.contains("render") {
+                    return Err(McpError::new(
+                        ErrorCode::METHOD_NOT_FOUND,
+                        "unknown tool 'render'",
+                        None,
+                    ));
+                }
+                return Ok(self.render_preview(arguments).await);
+            }
             _ => {
                 let Some(tool) = self.tools.iter().find(|tool| tool.name() == name) else {
                     return Err(McpError::new(
@@ -795,6 +837,88 @@ mod tests {
     use tokio::task::JoinHandle;
 
     const PROTOCOL_VERSION: &str = "2025-03-26";
+
+    #[test]
+    fn mcp_server_config_maps_shared_policy_values() {
+        let mut policy = ServerPolicy::default();
+        policy.mcp.listen_addr = "127.0.0.1:9090".parse().unwrap();
+        policy.mcp.max_transport_sessions = 17;
+        policy.mcp.idle_timeout = Duration::from_secs(90);
+        policy.mcp.max_request_body_bytes = 512 * 1024;
+
+        let config = McpServerConfig::from_policy(&policy).unwrap();
+        assert_eq!(config.listen_addr, policy.mcp.listen_addr);
+        assert_eq!(config.max_transport_sessions, 17);
+        assert_eq!(config.transport_idle_timeout, Duration::from_secs(90));
+        assert_eq!(config.max_request_body_bytes, 512 * 1024);
+    }
+
+    #[tokio::test]
+    async fn mcp_created_session_uses_coordinator_world_policy() {
+        let mut policy = ServerPolicy::default();
+        policy.world_min = [0, 0, 0];
+        policy.world_max = [3, 4, 5];
+        policy.max_fill_blocks = 23;
+        policy.max_shape_blocks = 19;
+        let coordinator = ServerCoordinator::from_policy(policy).unwrap();
+        let handler = McpHandler::new(coordinator.clone());
+        handler.create_build_session(&json!({})).await.unwrap();
+
+        let build = handler.bound_build().unwrap();
+        let world = build.handle().lock_world().unwrap();
+        assert_eq!(world.world_bounds(), [0, 0, 0, 3, 4, 5]);
+        assert_eq!(world.max_fill_blocks(), 23);
+        assert_eq!(world.max_shape_blocks(), 19);
+    }
+
+    #[tokio::test]
+    async fn disabled_tools_are_hidden_and_direct_mcp_calls_are_rejected() {
+        let mut policy = ServerPolicy::default();
+        policy
+            .disabled_tools
+            .extend(["place".to_string(), "render".to_string()]);
+        let coordinator = ServerCoordinator::from_policy(policy).unwrap();
+        let (url, server) = start_server(coordinator, McpServerConfig::default()).await;
+        let client = reqwest::Client::new();
+        let transport_session = initialize(&client, &url).await;
+        let (status, listed) = post_rpc(
+            &client,
+            &url,
+            Some(&transport_session),
+            2,
+            "tools/list",
+            json!({}),
+        )
+        .await;
+        assert!(status.is_success());
+        let listed_tools = listed["result"]["tools"].as_array().unwrap();
+        assert!(!listed_tools.iter().any(|tool| tool["name"] == "place"));
+        assert!(!listed_tools.iter().any(|tool| tool["name"] == "render"));
+        assert!(listed_tools
+            .iter()
+            .any(|tool| tool["name"] == "create_build_session"));
+        assert!(listed_tools
+            .iter()
+            .any(|tool| tool["name"] == "join_session"));
+
+        let disabled_call = call_tool(
+            &client,
+            &url,
+            &transport_session,
+            3,
+            "place",
+            json!({"block": "stone", "pos": [0, 0, 0]}),
+        )
+        .await;
+        assert!(disabled_call.get("error").is_some());
+        #[cfg(feature = "render")]
+        {
+            let disabled_render =
+                call_tool(&client, &url, &transport_session, 4, "render", json!({})).await;
+            assert!(disabled_render.get("error").is_some());
+        }
+        server.abort();
+    }
 
     async fn start_server(
         coordinator: ServerCoordinator,
@@ -1294,22 +1418,60 @@ mod tests {
     #[cfg(feature = "render")]
     #[test]
     fn render_arguments_preserve_defaults_and_enforce_540p_camera_and_schema_bounds() {
-        let defaults = parse_render_args(&json!({})).unwrap();
+        let defaults =
+            parse_render_args(&json!({}), DEFAULT_RENDER_WIDTH, DEFAULT_RENDER_HEIGHT).unwrap();
         assert_eq!((defaults.width, defaults.height), (256, 192));
-        let maximum = parse_render_args(&json!({"width": 960, "height": 540})).unwrap();
+        let maximum = parse_render_args(
+            &json!({"width": 960, "height": 540}),
+            DEFAULT_RENDER_WIDTH,
+            DEFAULT_RENDER_HEIGHT,
+        )
+        .unwrap();
         assert_eq!((maximum.width, maximum.height), (960, 540));
-        assert!(parse_render_args(&json!({"width": 15})).is_err());
-        assert!(parse_render_args(&json!({"width": 961, "height": 16})).is_err());
-        assert!(parse_render_args(&json!({"width": 16, "height": 541})).is_err());
-        assert!(parse_render_args(&json!({"pitch": 90.1})).is_err());
-        assert!(parse_render_args(&json!({"x": 2049})).is_err());
-        assert!(parse_render_args(&json!({"unknown": true})).is_err());
+        assert!(parse_render_args(&json!({"width": 15}), 960, 540).is_err());
+        assert!(parse_render_args(&json!({"width": 961, "height": 16}), 960, 540).is_err());
+        assert!(parse_render_args(&json!({"width": 16, "height": 541}), 960, 540).is_err());
+        assert!(parse_render_args(&json!({"pitch": 90.1}), 960, 540).is_err());
+        assert!(parse_render_args(&json!({"x": 2049}), 960, 540).is_err());
+        assert!(parse_render_args(&json!({"unknown": true}), 960, 540).is_err());
+
+        let configured =
+            parse_render_args(&json!({"width": 320, "height": 200}), 320, 200).unwrap();
+        assert_eq!((configured.width, configured.height), (320, 200));
+        assert!(parse_render_args(&json!({"width": 321}), 320, 200).is_err());
+        assert!(parse_render_args(&json!({"height": 201}), 320, 200).is_err());
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn configured_render_caps_are_published_in_mcp_tool_schema() {
+        let mut policy = ServerPolicy::default();
+        policy.tool_max_width = 320;
+        policy.tool_max_height = 200;
+        let handler = McpHandler::new(ServerCoordinator::from_policy(policy).unwrap());
+        let render = handler
+            .tool_definitions()
+            .into_iter()
+            .find(|tool| tool.name == "render")
+            .unwrap();
+        let render = serde_json::to_value(render).unwrap();
+        assert!(render["description"].as_str().unwrap().contains("320×200"));
+        assert_eq!(render["inputSchema"]["properties"]["width"]["maximum"], 320);
+        assert_eq!(
+            render["inputSchema"]["properties"]["height"]["maximum"],
+            200
+        );
     }
 
     #[cfg(feature = "render")]
     #[test]
     fn render_result_contains_text_and_png_image_content() {
-        let arguments = parse_render_args(&json!({"width": 16, "height": 16})).unwrap();
+        let arguments = parse_render_args(
+            &json!({"width": 16, "height": 16}),
+            DEFAULT_RENDER_WIDTH,
+            DEFAULT_RENDER_HEIGHT,
+        )
+        .unwrap();
         let response = render_result(&arguments, vec![1, 2, 3]);
         let response = serde_json::to_value(response).unwrap();
         assert_eq!(response["content"][0]["type"], "text");

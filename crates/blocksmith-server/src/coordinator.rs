@@ -1,5 +1,6 @@
 //! Transport-independent build-session coordination for server adapters.
 
+use crate::config::ServerPolicy;
 use crate::registry::{
     SessionError, SessionHandle, SessionRegistry, SessionRegistryConfig, SharedWorld,
 };
@@ -48,6 +49,7 @@ impl RenderResources {
 
 struct CoordinatorInner {
     registry: SessionRegistry,
+    policy: ServerPolicy,
     builds: Mutex<HashMap<String, Arc<BuildSession>>>,
     output_root: PathBuf,
     #[cfg(feature = "render")]
@@ -68,15 +70,43 @@ impl ServerCoordinator {
         Self::new(session_registry_config_from_env()?, output_root)
             .map_err(|error| error.to_string())
     }
+
+    pub fn from_policy(policy: ServerPolicy) -> Result<Self, String> {
+        policy.validate()?;
+        let output_root =
+            std::env::temp_dir().join(format!("blocksmith-server-{}", uuid::Uuid::new_v4()));
+        let registry = SessionRegistry::new(policy.session_registry_config())
+            .map_err(|error| error.to_string())?;
+        Ok(Self::with_registry_and_policy(
+            registry,
+            output_root,
+            policy,
+        ))
+    }
+
     pub fn new(config: SessionRegistryConfig, output_root: PathBuf) -> Result<Self, SessionError> {
-        let registry = SessionRegistry::new(config)?;
-        Ok(Self::with_registry(registry, output_root))
+        let registry = SessionRegistry::new(config.clone())?;
+        let policy = ServerPolicy::default().with_session_registry_config(&config);
+        Ok(Self::with_registry_and_policy(
+            registry,
+            output_root,
+            policy,
+        ))
     }
 
     pub fn with_registry(registry: SessionRegistry, output_root: PathBuf) -> Self {
+        Self::with_registry_and_policy(registry, output_root, ServerPolicy::default())
+    }
+
+    pub fn with_registry_and_policy(
+        registry: SessionRegistry,
+        output_root: PathBuf,
+        policy: ServerPolicy,
+    ) -> Self {
         Self {
             inner: Arc::new(CoordinatorInner {
                 registry,
+                policy,
                 builds: Mutex::new(HashMap::new()),
                 output_root,
                 #[cfg(feature = "render")]
@@ -87,6 +117,14 @@ impl ServerCoordinator {
 
     pub fn registry(&self) -> &SessionRegistry {
         &self.inner.registry
+    }
+
+    pub fn policy(&self) -> &ServerPolicy {
+        &self.inner.policy
+    }
+
+    pub fn new_world(&self) -> Result<World, String> {
+        World::with_policy(self.inner.policy.world_policy()).map_err(|error| error.to_string())
     }
 
     pub fn output_root(&self) -> &Path {
@@ -485,6 +523,29 @@ mod tests {
                 .composite_at([1, 2, 3]),
             None
         );
+    }
+
+    #[test]
+    fn coordinator_retains_policy_and_uses_its_session_capacity() {
+        let mut policy = ServerPolicy::default();
+        policy.world_min = [0, 0, 0];
+        policy.world_max = [4, 5, 6];
+        policy.max_fill_blocks = 11;
+        policy.max_shape_blocks = 7;
+        policy.sessions.max_sessions = 1;
+        policy.sessions.max_agents_per_session = 2;
+        policy.sessions.idle_timeout = Duration::from_secs(45);
+        let coordinator = ServerCoordinator::from_policy(policy.clone()).unwrap();
+        assert_eq!(coordinator.policy(), &policy);
+        let world = coordinator.new_world().unwrap();
+        assert_eq!(world.world_bounds(), [0, 0, 0, 4, 5, 6]);
+        assert_eq!(world.max_fill_blocks(), 11);
+        assert_eq!(world.max_shape_blocks(), 7);
+        coordinator.create(world).unwrap();
+        assert!(matches!(
+            coordinator.create(World::new()),
+            Err(SessionError::SessionLimitReached)
+        ));
     }
 
     #[cfg(feature = "render")]
