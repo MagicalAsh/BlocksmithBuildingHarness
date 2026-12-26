@@ -77,13 +77,17 @@
 
   function saveKnownSessionIds() {
     try {
-      window.localStorage.setItem(knownSessionsStorageKey, JSON.stringify(knownSessionIds));
+      const activeIds = knownSessionIds.filter(id => !getSessionRecord(id).expired);
+      window.localStorage.setItem(knownSessionsStorageKey, JSON.stringify(activeIds));
     } catch {
       // Session switching remains available for this page when browser storage is disabled.
     }
   }
 
   function rememberSession(id) {
+    const record = getSessionRecord(id);
+    record.expired = false;
+    record.refreshSequence++;
     const previousIndex = knownSessionIds.indexOf(id);
     if (previousIndex >= 0) knownSessionIds.splice(previousIndex, 1);
     knownSessionIds.push(id);
@@ -91,7 +95,15 @@
       const forgotten = knownSessionIds.shift();
       if (forgotten !== sessionId) sessionRecords.delete(forgotten);
     }
-    getSessionRecord(id);
+    saveKnownSessionIds();
+    renderAgentSelector();
+  }
+
+  function markSessionExpired(id) {
+    const record = getSessionRecord(id);
+    record.expired = true;
+    record.loaded = true;
+    record.refreshSequence++;
     saveKnownSessionIds();
     renderAgentSelector();
   }
@@ -1350,11 +1362,7 @@
         savedBuildsSignature = '';
         restoreLiveScene();
         renderSavedBuilds([], true);
-        const record = getSessionRecord(id);
-        record.expired = true;
-        record.loaded = true;
-        record.refreshSequence++;
-        renderAgentSelector();
+        markSessionExpired(id);
         sessionGeneration++;
         pollBusy = false;
         sceneBusy = false;
@@ -1398,7 +1406,7 @@
   }
 
   async function refreshKnownSessions() {
-    const ids = knownSessionIds.filter(id => id !== sessionId);
+    const ids = knownSessionIds.filter(id => id !== sessionId && !getSessionRecord(id).expired);
     await Promise.all(ids.map(async id => {
       const record = getSessionRecord(id);
       const sequence = ++record.refreshSequence;
@@ -1406,9 +1414,7 @@
         const response = await fetch(`${sessionPath(id)}/state`, { cache: 'no-store' });
         if (sequence !== record.refreshSequence) return;
         if (response.status === 404) {
-          record.expired = true;
-          record.loaded = true;
-          renderAgentSelector();
+          markSessionExpired(id);
           return;
         }
         await checkResponse(response, 'Session status request failed');
@@ -1492,10 +1498,7 @@
     } catch (error) {
       if (sequence !== sessionRequestSequence) return;
       if (id && error.status === 404) {
-        const record = getSessionRecord(id);
-        record.expired = true;
-        record.loaded = true;
-        record.refreshSequence++;
+        markSessionExpired(id);
       }
       renderAgentSelector();
       sessionStatus.classList.add('error');
@@ -1518,6 +1521,11 @@
       sessionStatus.classList.add('error');
       sessionStatus.textContent = 'Enter a session ID to join.';
     }
+  });
+  sessionInput.addEventListener('keydown', event => {
+    if (event.key !== 'Enter') return;
+    event.preventDefault();
+    joinSessionButton.click();
   });
   agentSelect.addEventListener('change', () => {
     const value = agentSelect.value;

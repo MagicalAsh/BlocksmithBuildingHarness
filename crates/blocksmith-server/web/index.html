@@ -21,24 +21,6 @@
         <p>Describe a world. Your agent will shape it, one block at a time.</p>
       </section>
 
-      <section class="collaboration" aria-label="Session and agent controls">
-        <label for="session-id">SESSION ID</label>
-        <div class="session-controls">
-          <div class="session-id-field">
-            <input id="session-id" autocomplete="off" placeholder="Enter a session ID">
-            <button id="copy-session-id" type="button" aria-label="Copy session ID" title="Copy session ID" disabled>⧉</button>
-          </div>
-          <button id="join-session" type="button">Join</button>
-        </div>
-        <p id="session-status" role="status">Create or join a session to begin. Visited sessions are remembered in this browser.</p>
-        <label for="agent-select">SESSION / AGENT</label>
-        <select id="agent-select">
-          <option value="">+ New agent in this session</option>
-          <option value="__new_session__">+ New session</option>
-        </select>
-        <p class="shared-warning">Use a session group to return to its agents or open that build; switching does not stop agents in other sessions. New agents share their session’s world, active layer, and undo history, so layer changes or undo can affect its other agents. Choose “+ New session” for an isolated build. Upload a schematic only when starting a new, empty session.</p>
-      </section>
-
       <section class="activity" aria-label="Agent conversation">
         <div class="activity-heading">
           <div class="activity-tabs" role="tablist" aria-label="Build panel">
@@ -69,6 +51,7 @@
         <div class="prompt-tabs" role="tablist" aria-label="Build input">
           <button id="prompt-tab" class="prompt-tab" type="button" role="tab" aria-selected="true" aria-controls="prompt-panel" tabindex="0">Prompt</button>
           <button id="model-settings-tab" class="prompt-tab" type="button" role="tab" aria-selected="false" aria-controls="model-settings-panel" tabindex="-1">Model settings</button>
+          <button id="sessions-tab" class="prompt-tab" type="button" role="tab" aria-selected="false" aria-controls="sessions-panel" tabindex="-1">Sessions</button>
         </div>
         <section id="prompt-panel" class="prompt-tab-panel" role="tabpanel" aria-labelledby="prompt-tab" tabindex="0">
           <label for="prompt" id="prompt-label">DESCRIBE YOUR BUILD</label>
@@ -108,6 +91,25 @@
               <span id="image-input-status" role="status">Checking model support…</span>
             </div>
           </div>
+        </section>
+        <section id="sessions-panel" class="prompt-tab-panel sessions-panel" role="tabpanel" aria-labelledby="sessions-tab" tabindex="0" hidden>
+          <section class="collaboration" aria-label="Session and agent controls">
+            <label for="session-id">SESSION ID</label>
+            <div class="session-controls">
+              <div class="session-id-field">
+                <input id="session-id" autocomplete="off" placeholder="Enter a session ID">
+                <button id="copy-session-id" type="button" aria-label="Copy session ID" title="Copy session ID" disabled>⧉</button>
+              </div>
+              <button id="join-session" type="button">Join</button>
+            </div>
+            <p id="session-status" role="status">Create or join a session to begin. Visited sessions are remembered in this browser.</p>
+            <label for="agent-select">SESSION / AGENT</label>
+            <select id="agent-select">
+              <option value="">+ New agent in this session</option>
+              <option value="__new_session__">+ New session</option>
+            </select>
+            <p class="shared-warning">Use a session group to return to its agents or open that build; switching does not stop agents in other sessions. New agents share their session’s world, active layer, and undo history, so layer changes or undo can affect its other agents. Choose “+ New session” for an isolated build. Upload a schematic only when starting a new, empty session.</p>
+          </section>
         </section>
         <div class="form-footer">
           <div id="schematic-selection" class="schematic-selection" hidden>

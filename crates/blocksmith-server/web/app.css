@@ -37,7 +37,7 @@ button, textarea, select { font: inherit; }
 .intro h2 { margin: 14px 0 11px; font: 700 clamp(28px, 3vw, 37px)/1.12 Manrope, sans-serif; letter-spacing: -.06em; }
 .intro h2 em { color: var(--green); font-style: normal; }
 .intro > p { max-width: 310px; margin: 0; color: #9da69b; font-size: 15px; line-height: 1.65; }
-.collaboration { margin-top: 18px; }
+.collaboration { margin-top: 0; }
 .collaboration label { display: block; margin: 8px 0 5px; color: var(--muted); font: 12px var(--mono); letter-spacing: .1em; }
 .session-controls { display: flex; gap: 5px; }
 .session-id-field { display: flex; flex: 1; min-width: 0; gap: 4px; }
@@ -54,11 +54,11 @@ button, textarea, select { font: inherit; }
 .directions[hidden] { display: none; }
 .conversation-panel .intro { margin-top: 18px; }
 .conversation-panel .intro h2, .conversation-panel .intro > p { display: none; }
-.conversation-panel .activity { margin-top: 12px; }
+.conversation-panel .activity { margin-top: 38px; }
 .activity { display: flex; min-height: 0; flex: 1; flex-direction: column; margin-top: 38px; border-top: 1px solid var(--line); }
-.activity-heading { display: flex; align-items: center; justify-content: space-between; padding: 8px 0 0; }
-.activity-tabs { display: flex; gap: 5px; }
-.activity-tab { min-height: 39px; padding: 0 10px; border: 1px solid transparent; border-bottom: 0; border-radius: 6px 6px 0 0; background: transparent; color: var(--muted); font: 600 13px 'DM Sans', sans-serif; cursor: pointer; }
+.activity-heading { display: flex; min-width: 0; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 0 0; }
+.activity-tabs { display: flex; min-width: 0; gap: 5px; overflow-x: auto; scrollbar-width: thin; }
+.activity-tab { flex: none; min-height: 39px; padding: 0 10px; border: 1px solid transparent; border-bottom: 0; border-radius: 6px 6px 0 0; background: transparent; color: var(--muted); font: 600 13px 'DM Sans', sans-serif; cursor: pointer; }
 .activity-tab:hover { color: var(--ink); }
 .activity-tab[aria-selected="true"] { border-color: var(--line); background: rgba(255,255,255,.025); color: var(--green); }
 .activity-tab:focus-visible { outline: 2px solid rgba(196,240,111,.65); outline-offset: -2px; }
@@ -134,6 +134,7 @@ button, textarea, select { font: inherit; }
 .prompt-tab:focus-visible { outline: 2px solid rgba(196,240,111,.65); outline-offset: -2px; }
 .prompt-tab-panel { display: flex; min-height: 72px; flex: 1; flex-direction: column; overflow-y: auto; padding-top: 14px; }
 .prompt-tab-panel[hidden] { display: none; }
+.sessions-panel { padding-right: 3px; scrollbar-color: #394138 transparent; scrollbar-width: thin; }
 .prompt-form label { display: block; margin-bottom: 9px; color: var(--muted); font: 500 var(--form-label-size) var(--mono); letter-spacing: .12em; }
 .prompt-form textarea { width: 100%; min-height: 96px; flex: 1; resize: none; padding: 13px 14px; border: 1px solid rgba(215,229,202,.13); border-radius: 8px; outline: none; background: #101510; color: var(--ink); font: var(--form-control-size)/1.55 'DM Sans', sans-serif; transition: border-color .2s, box-shadow .2s; }
 .prompt-form textarea:focus { border-color: rgba(196,240,111,.65); box-shadow: 0 0 0 3px rgba(196,240,111,.07); }
@@ -271,6 +272,7 @@ button, textarea, select { font: inherit; }
   .saved-builds-panel { max-height: 28vh; }
   .prompt-form { flex: initial; }
   .prompt-tab-panel { height: 72px; flex: initial; }
+  .prompt-tab-panel.sessions-panel { height: auto; max-height: 28vh; }
   .world-panel { min-height: 70vh; border-top: 1px solid var(--line); }
   .viewport { min-height: 430px; }
   .world-topbar { height: auto; min-height: 74px; align-items: flex-start; flex-direction: column; padding: 14px 0; }
