@@ -251,7 +251,7 @@
   }
 
   function updateSendButton() {
-    sendButton.disabled = sessionPending || !sessionId || sessionExpired || runStopping || promptBusy
+    sendButton.disabled = sessionPending || sessionExpired || runStopping || promptBusy
       || (Boolean(agentId) && !agentRunning);
   }
 
@@ -270,6 +270,9 @@
       inputTab.setAttribute('aria-selected', String(selected));
       inputTab.tabIndex = selected ? 0 : -1;
       document.getElementById(inputTab.getAttribute('aria-controls')).hidden = !selected;
+    }
+    if (!sessionId && !agentId) {
+      sendLabel.textContent = tab === inputTabs[0] ? 'Start agent in new session' : 'Start agent in this session';
     }
     if (focus) tab.focus();
   }
@@ -475,7 +478,7 @@
   }
 
   function updateSchematicControls() {
-    const disabled = !sessionId || sessionExpired || Boolean(agentId) || promptBusy;
+    const disabled = sessionPending || sessionExpired || Boolean(agentId) || promptBusy;
     uploadSchematic.disabled = disabled;
     clearSchematic.disabled = disabled;
   }
@@ -1356,7 +1359,8 @@
       : schematicFile.files && schematicFile.files.length ? 'DESCRIBE YOUR COMPLETION' : 'DESCRIBE YOUR BUILD';
     sendLabel.textContent = question ? 'Send feedback'
       : agentYielded ? 'Continue agent' : agentRunning ? 'Send direction'
-        : agentId ? 'Agent finished' : 'Start agent in this session';
+        : agentId ? 'Agent finished' : !sessionId && inputTabs[0].getAttribute('aria-selected') === 'true'
+          ? 'Start agent in new session' : 'Start agent in this session';
     if (state.phase === 'completed') document.querySelector('#world-name').textContent = 'Build complete';
     else if (state.phase === 'stopping') document.querySelector('#world-name').textContent = 'Stopping agent';
     else if (state.phase === 'stopped') document.querySelector('#world-name').textContent = 'Build stopped';
@@ -1454,21 +1458,21 @@
     }));
   }
 
-  function selectAgent(id) {
+  function selectAgent(id, preserveDraft = false) {
     agentGeneration++;
     agentId = id;
     pollBusy = false;
     sceneBusy = false;
-    promptBusy = false;
+    if (!preserveDraft) promptBusy = false;
     stopBusy = false;
     runStopping = false;
     previousFeedbackQuestion = '';
     latestEventsSignature = '';
     clearHighlight();
-    schematicFile.value = '';
+    if (!preserveDraft) schematicFile.value = '';
     updateSchematicSelection();
-    restoreLiveScene();
-    promptBox.value = '';
+    if (!preserveDraft) restoreLiveScene();
+    if (!preserveDraft) promptBox.value = '';
     formError.textContent = '';
     delete formError.dataset.kind;
     displayAgentState({ phase: 'idle', events: [], directions: [] });
@@ -1478,8 +1482,8 @@
     pollState();
   }
 
-  async function openSession(id = '', targetAgent = null) {
-    if (sessionPending || promptBusy) return;
+  async function openSession(id = '', targetAgent = null, preserveDraft = false, initial = false) {
+    if (sessionPending || (promptBusy && !preserveDraft)) return false;
     const previousSessionId = sessionId;
     const previousAgentId = agentId;
     const sequence = ++sessionRequestSequence;
@@ -1491,7 +1495,7 @@
       const response = await fetch(id ? `${sessionPath(id)}/join` : '/api/sessions', { method: 'POST' });
       await checkResponse(response, 'Could not open session');
       const body = await response.json();
-      if (sequence !== sessionRequestSequence) return;
+      if (sequence !== sessionRequestSequence) return false;
       if (typeof body.session_id !== 'string' || !body.session_id) throw new Error('Invalid session ID returned by server.');
       sessionGeneration++;
       sessionId = body.session_id;
@@ -1516,17 +1520,19 @@
       download.classList.add('disabled');
       download.setAttribute('aria-disabled', 'true');
       renderMessage.classList.remove('hidden');
-      if (renderer) renderer.set_scene(JSON.stringify({ voxels: [] }));
+      if (renderer && !preserveDraft) renderer.set_scene(JSON.stringify({ voxels: [] }));
       clearRenderError();
       const url = new URL(window.location.href);
       url.searchParams.set('session', sessionId);
       window.history.replaceState(null, '', url);
-      selectAgent(selectedAgent);
+      selectAgent(selectedAgent, preserveDraft);
       refreshKnownSessions();
+      return true;
     } catch (error) {
-      if (sequence !== sessionRequestSequence) return;
+      if (sequence !== sessionRequestSequence) return false;
       if (id && error.status === 404) {
         markSessionExpired(id);
+        if (initial) activateInputTab(inputTabs[2]);
       }
       renderAgentSelector();
       sessionStatus.classList.add('error');
@@ -1534,6 +1540,7 @@
         ? 'Session not found or expired. Check the ID or create a new session.'
         : errorText(error, 'Could not open session.');
       sessionStatus.textContent = sessionId && !sessionExpired ? `${message} Still in session ${sessionId}.` : message;
+      return false;
     } finally {
       if (sequence === sessionRequestSequence) {
         sessionPending = false;
@@ -1655,7 +1662,7 @@
 
   form.addEventListener('submit', async event => {
     event.preventDefault();
-    if (!sessionId || sessionPending || sessionExpired || promptBusy || runStopping || (agentId && !agentRunning)) return;
+    if (sessionPending || sessionExpired || promptBusy || runStopping || (agentId && !agentRunning)) return;
     formError.textContent = '';
     const prompt = promptBox.value.trim();
     if (!prompt) {
@@ -1689,6 +1696,14 @@
     promptBusy = true;
     updateSessionControls();
     updateSchematicControls();
+    if (!sessionId && !await openSession('', null, true)) {
+      formError.textContent = sessionStatus.textContent;
+      promptBusy = false;
+      updateSessionControls();
+      updateSchematicControls();
+      return;
+    }
+    if (selectedSchematic) previewSchematic(selectedSchematic);
     const session = sessionGeneration;
     const agent = agentGeneration;
     const id = sessionId;
@@ -1855,7 +1870,7 @@
   const savedSession = new URL(window.location.href).searchParams.get('session');
   if (savedSession) {
     sessionInput.value = savedSession;
-    openSession(savedSession);
+    openSession(savedSession, null, false, true);
   } else {
     refreshKnownSessions();
   }
