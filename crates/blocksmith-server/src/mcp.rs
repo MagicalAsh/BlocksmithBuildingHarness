@@ -35,7 +35,9 @@ const DEFAULT_TRANSPORT_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const DEFAULT_MAX_TRANSPORT_SESSIONS: usize = 128;
 const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
 #[cfg(feature = "render")]
-const MAX_RENDER_PIXELS: u64 = 786_432;
+const MAX_RENDER_WIDTH: i64 = 960;
+#[cfg(feature = "render")]
+const MAX_RENDER_HEIGHT: i64 = 540;
 
 #[derive(Clone, Debug)]
 pub struct McpServerConfig {
@@ -306,7 +308,7 @@ impl McpHandler {
         #[cfg(feature = "render")]
         tools.push(control_tool(
             "render",
-            "Render a bounded PNG preview of the current shared build and return both scene details and image data.",
+            "Render a PNG preview of the current shared build up to 960×540 pixels (540p) and return both scene details and image data.",
             json!({
                 "type": "object",
                 "properties": {
@@ -315,8 +317,8 @@ impl McpHandler {
                     "z": { "type": "integer", "minimum": -2048, "maximum": 2048 },
                     "yaw": { "type": "number" },
                     "pitch": { "type": "number", "minimum": -90, "maximum": 90 },
-                    "width": { "type": "integer", "minimum": 16, "maximum": 1024 },
-                    "height": { "type": "integer", "minimum": 16, "maximum": 1024 }
+                    "width": { "type": "integer", "minimum": 16, "maximum": MAX_RENDER_WIDTH },
+                    "height": { "type": "integer", "minimum": 16, "maximum": MAX_RENDER_HEIGHT }
                 },
                 "additionalProperties": false
             }),
@@ -501,12 +503,14 @@ fn parse_render_args(value: &Value) -> Result<RenderArgs, String> {
     {
         return Err("camera coordinates must be within [-2048, 2048]".into());
     }
-    if !(16..=1024).contains(&width) || !(16..=1024).contains(&height) {
-        return Err("render width and height must each be within 16..=1024".into());
-    }
-    if width as u64 * height as u64 > MAX_RENDER_PIXELS {
+    if !(16..=MAX_RENDER_WIDTH).contains(&width) {
         return Err(format!(
-            "render size may not exceed {MAX_RENDER_PIXELS} pixels"
+            "render width must be within 16..={MAX_RENDER_WIDTH}"
+        ));
+    }
+    if !(16..=MAX_RENDER_HEIGHT).contains(&height) {
+        return Err(format!(
+            "render height must be within 16..={MAX_RENDER_HEIGHT}"
         ));
     }
     let camera = CameraSpec::new(
@@ -936,7 +940,17 @@ mod tests {
             .iter()
             .any(|tool| tool["name"] == "join_session"));
         #[cfg(feature = "render")]
-        assert!(listed_tools.iter().any(|tool| tool["name"] == "render"));
+        {
+            let render = listed_tools
+                .iter()
+                .find(|tool| tool["name"] == "render")
+                .unwrap();
+            assert_eq!(render["inputSchema"]["properties"]["width"]["maximum"], 960);
+            assert_eq!(
+                render["inputSchema"]["properties"]["height"]["maximum"],
+                540
+            );
+        }
         #[cfg(not(feature = "render"))]
         assert!(!listed_tools.iter().any(|tool| tool["name"] == "render"));
         for prohibited in ["request_feedback", "paste", "export_litematic"] {
@@ -1279,10 +1293,14 @@ mod tests {
 
     #[cfg(feature = "render")]
     #[test]
-    fn render_arguments_enforce_dimension_pixel_camera_and_schema_bounds() {
-        assert!(parse_render_args(&json!({"width": 16, "height": 16})).is_ok());
+    fn render_arguments_preserve_defaults_and_enforce_540p_camera_and_schema_bounds() {
+        let defaults = parse_render_args(&json!({})).unwrap();
+        assert_eq!((defaults.width, defaults.height), (256, 192));
+        let maximum = parse_render_args(&json!({"width": 960, "height": 540})).unwrap();
+        assert_eq!((maximum.width, maximum.height), (960, 540));
         assert!(parse_render_args(&json!({"width": 15})).is_err());
-        assert!(parse_render_args(&json!({"width": 1024, "height": 769})).is_err());
+        assert!(parse_render_args(&json!({"width": 961, "height": 16})).is_err());
+        assert!(parse_render_args(&json!({"width": 16, "height": 541})).is_err());
         assert!(parse_render_args(&json!({"pitch": 90.1})).is_err());
         assert!(parse_render_args(&json!({"x": 2049})).is_err());
         assert!(parse_render_args(&json!({"unknown": true})).is_err());

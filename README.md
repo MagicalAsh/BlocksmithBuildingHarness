@@ -124,7 +124,7 @@ Without a pack, the preview uses flat-colour blocks. Even with a pack, it is a v
 
 Block states are stored without filling omitted properties; IDs and property order may be canonicalized. Block-mutation tool results and `validate` return advisory warnings when a block omits property names listed by the curated catalog. The catalog may be incomplete, and supplying every listed property does not guarantee preview rendering if the resource pack is missing a blockstate, model, or texture. Door `facing` follows Minecraft's convention; for an outward-facing entrance, set it toward the interior.
 
-The optional native `render` tool is disabled in the default build. To enable it for a command-line run, use `cargo run --features render`; it requires a working graphics adapter and a model that accepts image input. The browser interface enables native rendering, but requests may fail when a suitable server GPU is unavailable. The browser preview requires WebGPU; WebGL is not currently supported as a fallback.
+The optional native `render` tool is disabled in the default build. To enable it for a command-line run, use `cargo run --features render`; it requires a working graphics adapter and a model that accepts image input. Native render requests are limited to 960×540 pixels (540p); smaller dimensions are allowed. The browser interface enables native rendering, but requests may fail when a suitable server GPU is unavailable. The browser preview requires WebGPU; WebGL is not currently supported as a fallback.
 
 ## MCP server
 
@@ -148,7 +148,7 @@ Builds are in-memory and isolated per build ID. They expire after 30 minutes wit
 
 MCP access has **no authentication, authorization, TLS, or persistence**. Session IDs identify builds but are not credentials. The default listener is loopback-only; do not bind MCP to an untrusted network. For example, `--mcp-address 0.0.0.0:8081` exposes the unsecured MCP service to remote hosts and prints a prominent warning; it does not change the browser listener. Use MCP only on trusted networks. Browser schematic upload/download remains available, but MCP schematic import/export tools (including `paste` and `export_litematic`) are intentionally deferred; MCP also does not expose `request_feedback`.
 
-The MCP `render` tool is omitted unless rendering is compiled. Enable it with `cargo run --features 'mcp,render' -- --mcp`; it returns text and PNG image content and requires a working server-side graphics adapter. Rendering dimensions are limited to `16..=1024` per side and 786,432 pixels total. VS Code connection steps are documented here, but a manual VS Code connection smoke test has not been performed.
+The MCP `render` tool is omitted unless rendering is compiled. Enable it with `cargo run --features 'mcp,render' -- --mcp`; it returns text and PNG image content and requires a working server-side graphics adapter. Rendering dimensions are limited to `16..=960` pixels wide and `16..=540` pixels high (540p maximum); smaller dimensions are allowed. VS Code connection steps are documented here, but a manual VS Code connection smoke test has not been performed.
 
 ## Troubleshooting
 

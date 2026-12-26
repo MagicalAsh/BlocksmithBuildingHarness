@@ -31,6 +31,10 @@ pub trait WorldObserver: Send + Sync {
 }
 
 const MAX_FEEDBACK_BYTES: usize = 4_000;
+#[cfg(feature = "render")]
+const MAX_RENDER_WIDTH: u64 = 960;
+#[cfg(feature = "render")]
+const MAX_RENDER_HEIGHT: u64 = 540;
 
 pub fn shared_world(world: World) -> SharedWorld {
     Arc::new(Mutex::new(world))
@@ -393,17 +397,22 @@ fn render_args(args: &Value) -> Result<(CameraSpec, u32, u32), HarnessError> {
         .and_then(Value::as_f64)
         .ok_or_else(|| HarnessError("argument 'pitch' must be a number".into()))?;
     let dimension = |name: &str| -> Result<u32, HarnessError> {
+        let max = match name {
+            "width" => MAX_RENDER_WIDTH,
+            "height" => MAX_RENDER_HEIGHT,
+            _ => unreachable!("only render dimensions are requested"),
+        };
         let Some(value) = args.get(name) else {
             return Ok(512);
         };
         let value = value.as_u64().ok_or_else(|| {
             HarnessError(format!(
-                "argument '{name}' must be an integer in [16, 2048]"
+                "argument '{name}' must be an integer in [16, {max}]"
             ))
         })?;
-        if !(16..=2048).contains(&value) {
+        if !(16..=max).contains(&value) {
             return Err(HarnessError(format!(
-                "argument '{name}' must be in [16, 2048], got {value}"
+                "argument '{name}' must be in [16, {max}], got {value}"
             )));
         }
         Ok(value as u32)
@@ -414,23 +423,28 @@ fn render_args(args: &Value) -> Result<(CameraSpec, u32, u32), HarnessError> {
 }
 
 #[cfg(feature = "render")]
+fn render_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "camera_pos": position_schema("Camera position [x,y,z]"),
+            "yaw": {"type": "number"},
+            "pitch": {"type": "number", "minimum": -90, "maximum": 90},
+            "width": {"type": "integer", "minimum": 16, "maximum": MAX_RENDER_WIDTH},
+            "height": {"type": "integer", "minimum": 16, "maximum": MAX_RENDER_HEIGHT}
+        },
+        "required": ["camera_pos", "yaw", "pitch"]
+    })
+}
+
+#[cfg(feature = "render")]
 fn make_render_tool(world: &SharedWorld, io: &Arc<dyn HarnessIo>) -> DynamicTool {
     let world = world.clone();
     let io = io.clone();
     DynamicTool::new_with_context(
         ToolName::new("render").expect("static tool name is valid"),
-        "Render the current composite world as a PNG image from the given viewpoint, for visual verification.",
-        json!({
-            "type": "object",
-            "properties": {
-                "camera_pos": position_schema("Camera position [x,y,z]"),
-                "yaw": {"type": "number"},
-                "pitch": {"type": "number", "minimum": -90, "maximum": 90},
-                "width": {"type": "integer", "minimum": 16, "maximum": 2048},
-                "height": {"type": "integer", "minimum": 16, "maximum": 2048}
-            },
-            "required": ["camera_pos", "yaw", "pitch"]
-        }),
+        "Render the current composite world as a PNG image up to 960×540 pixels (540p) from the given viewpoint.",
+        render_schema(),
         move |_context, args| {
             let world = world.clone();
             let io = io.clone();
@@ -592,5 +606,32 @@ mod tests {
         assert!(shared_paste.schema()["properties"]
             .get("schematic_base64")
             .is_some());
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn render_arguments_preserve_defaults_and_enforce_540p_bounds() {
+        let camera = json!({"camera_pos": [0, 0, 0], "yaw": 0, "pitch": 0});
+        let (_, default_width, default_height) = render_args(&camera).unwrap();
+        assert_eq!((default_width, default_height), (512, 512));
+
+        let (_, width, height) = render_args(&json!({
+            "camera_pos": [0, 0, 0], "yaw": 0, "pitch": 0, "width": 960, "height": 540
+        }))
+        .unwrap();
+        assert_eq!((width, height), (960, 540));
+
+        assert!(render_args(&json!({
+            "camera_pos": [0, 0, 0], "yaw": 0, "pitch": 0, "width": 961, "height": 16
+        }))
+        .is_err());
+        assert!(render_args(&json!({
+            "camera_pos": [0, 0, 0], "yaw": 0, "pitch": 0, "width": 16, "height": 541
+        }))
+        .is_err());
+
+        let schema = render_schema();
+        assert_eq!(schema["properties"]["width"]["maximum"], MAX_RENDER_WIDTH);
+        assert_eq!(schema["properties"]["height"]["maximum"], MAX_RENDER_HEIGHT);
     }
 }
