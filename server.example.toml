@@ -52,12 +52,12 @@ idle_timeout_secs = 1800
 max_request_body_bytes = 1048576
 
 [env]
-# Optional provider/model settings. Values in the inherited environment or
-# selected --env-file/.env take precedence over these file values.
-# MODEL = "your-model-id"
-# OPENAI_BASE_URL = "https://your-provider.example/v1"
-# OPENAI_API_KEY = "your-api-key"
+# Optional provider/model settings. Inherited environment values take
+# precedence over these file values.
+# model = "your-model-id"
+# openai_base_url = "https://your-provider.example/v1"
+# openai_api_key = "your-api-key"
 # Default Java resource pack used when --resource-pack is not specified.
-# DEFAULT_RESOURCE_PACK = "path/to/resource-pack.zip"
+# default_resource_pack = "path/to/resource-pack.zip"
 # Browser listener port (default: 8080).
-# WEB_PORT = "8080"
+# web_port = "8080"

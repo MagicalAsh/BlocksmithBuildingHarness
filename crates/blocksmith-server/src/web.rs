@@ -995,7 +995,7 @@ where
     let model_name = std::env::var("MODEL")
         .ok()
         .filter(|model| !model.trim().is_empty())
-        .ok_or("MODEL environment variable is not set (see LOCAL_ENVIRONMENT.md / .env)")?;
+        .ok_or("MODEL environment variable is not set")?;
     OpenAIConfig::from_env().map_err(|error| {
         format!("OpenAI configuration error ({error}); set OPENAI_BASE_URL and OPENAI_API_KEY")
     })?;

@@ -1,7 +1,7 @@
 //! Command-line entry point.
 //!
 //! ```text
-//! blocksmith-harness [--env-file FILE] [--prompt FILE] [--output PATH]
+//! blocksmith-harness [--prompt FILE] [--output PATH]
 //!                         [--schematics DIR] [--max-turns N] [--max-rounds N]
 //!                         [--resource-pack ZIP] [--web] [--mcp]
 //!                         [--mcp-address IP:PORT]
@@ -13,7 +13,7 @@
 //! Without `--prompt`/positional text the initial build prompt is read
 //! from stdin. With `--prompt FILE` the prompt is read from that file and
 //! the session runs headlessly (automatically saving at the first yield). Model
-//! configuration comes from the environment (see `.env`):
+//! configuration comes from the environment or `[env]` in server config:
 //! `OPENAI_BASE_URL`, `OPENAI_API_KEY`, and `MODEL`.
 
 use blocksmith_harness::io::{CliIo, HarnessIo};
@@ -35,7 +35,6 @@ use std::sync::Arc;
 
 #[derive(Debug)]
 struct Cli {
-    env_file: Option<PathBuf>,
     prompt_file: Option<PathBuf>,
     prompt_text: Option<String>,
     output: String,
@@ -54,7 +53,6 @@ const USAGE: &str = "\
 Usage: blocksmith-harness [OPTIONS] [PROMPT...]
 
 Options:
-  --env-file <FILE>   Load environment variables from FILE instead of .env
   --prompt <FILE>     Read the initial build prompt from FILE (headless mode)
   --output <PATH>     Where the CLI saves the schematic after yield (default: build.litematic)
   --schematics <DIR>  Directory paste resolves .litematic names in (default: schematics)
@@ -69,12 +67,11 @@ Options:
   -h, --help          Show this help
 
 Environment: OPENAI_BASE_URL, OPENAI_API_KEY, MODEL, DEFAULT_RESOURCE_PACK, WEB_PORT
-             (from inherited environment, --env-file/.env, or [env] in server config).
+             (from inherited environment or [env] in server config).
 ";
 
 fn parse_args(args: &[String]) -> Result<Cli, String> {
     let mut cli = Cli {
-        env_file: None,
         prompt_file: None,
         prompt_text: None,
         output: "build.litematic".to_string(),
@@ -100,7 +97,6 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
         };
         match arg.as_str() {
             "-h" | "--help" => return Err(USAGE.to_string()),
-            "--env-file" => cli.env_file = Some(PathBuf::from(take_value("--env-file", &mut i)?)),
             "--prompt" => cli.prompt_file = Some(PathBuf::from(take_value("--prompt", &mut i)?)),
             "--output" => cli.output = take_value("--output", &mut i)?,
             "--schematics" => cli.schematics = take_value("--schematics", &mut i)?,
@@ -224,13 +220,6 @@ fn run() -> Result<(), String> {
         return write_server_config(path);
     }
 
-    if let Some(path) = &cli.env_file {
-        dotenvy::from_path(path)
-            .map_err(|error| format!("cannot load environment file {}: {error}", path.display()))?;
-    } else {
-        let _ = dotenvy::dotenv();
-    }
-
     let server_config = blocksmith_server::config::ServerConfig::load(
         cli.server_config.as_deref(),
         cli.mcp_address,
@@ -343,7 +332,7 @@ async fn run_async(
     let model_name = std::env::var("MODEL")
         .ok()
         .filter(|m| !m.trim().is_empty())
-        .ok_or("MODEL environment variable is not set (see LOCAL_ENVIRONMENT.md / .env)")?;
+        .ok_or("MODEL environment variable is not set")?;
     let provider = match OpenAIConfig::from_env() {
         Ok(config) => config.client(),
         Err(e) => {

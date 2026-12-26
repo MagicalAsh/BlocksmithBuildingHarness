@@ -17,6 +17,5 @@ mcp = ["blocksmith-server/mcp"]
 blocksmith-harness = { path = "../blocksmith-harness" }
 blocksmith-server = { path = "../blocksmith-server" }
 blocksmith-render = { path = "../blocksmith-render", optional = true, default-features = false, features = ["png-capture"] }
-dotenvy = "0.15.7"
 rig = { version = "0.47.2", default-features = false, features = ["agent", "derive", "reqwest", "rustls"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync"] }

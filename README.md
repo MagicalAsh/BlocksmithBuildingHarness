@@ -14,15 +14,18 @@ The examples below use PowerShell on Windows.
 
 ## Configure the model
 
-Create a `.env` file in the repository folder with the values supplied by your model provider:
+Set these environment variables with the values supplied by your model
+provider:
 
-```dotenv
-OPENAI_BASE_URL=REPLACE_WITH_PROVIDER_BASE_URL
-OPENAI_API_KEY=REPLACE_WITH_YOUR_API_KEY
-MODEL=REPLACE_WITH_MODEL_ID
+```powershell
+$env:OPENAI_BASE_URL = 'REPLACE_WITH_PROVIDER_BASE_URL'
+$env:OPENAI_API_KEY = 'REPLACE_WITH_YOUR_API_KEY'
+$env:MODEL = 'REPLACE_WITH_MODEL_ID'
 ```
 
-Replace the example values before running the program. Keep your API key private. The application loads `.env` automatically; you can use a different file with `--env-file`. Alternatively, put these settings in `[env]` in `server.toml` as described below.
+Replace the example values before running the program. Keep your API key
+private. Alternatively, put these settings in `[env]` in `server.toml` as
+described below.
 
 ## Build with the command line
 
@@ -52,7 +55,6 @@ The default output path is `build.litematic`. The CLI application writes the sna
 
 | Option | What it does |
 | --- | --- |
-| `--env-file <FILE>` | Load environment settings from this file instead of `.env`; its values take precedence over `[env]` in the server config. |
 | `--prompt <FILE>` | Read the initial prompt from a file and run without ordinary between-round prompts. |
 | `--output <PATH>` | Choose where the CLI saves the schematic after the user ends a yielded run. Default: `build.litematic`. |
 | `--schematics <DIR>` | Choose the directory used when the agent pastes a schematic by name. Default: `schematics`. |
@@ -66,10 +68,11 @@ The default output path is `build.litematic`. The CLI application writes the sna
 | `--write-config <FILE>` | Write a documented default server configuration to a new file and exit; does not require server features and never overwrites an existing file. |
 | `--help` | Print all available options. |
 
-For example, load a separate settings file and choose a different output:
+For example, use a separate server settings file and choose a different
+output:
 
 ```powershell
-cargo run -- --env-file .\provider.env --output .\garden.litematic
+cargo run -- --server-config .\server.toml --output .\garden.litematic
 ```
 
 Generate a commented configuration file with the server defaults:
@@ -78,11 +81,23 @@ Generate a commented configuration file with the server defaults:
 cargo run -- --write-config .\server.toml
 ```
 
-This command exits after writing the file; it does not load `.env` or start a server. The destination must not already exist, and its parent directory must already exist. The generated file matches [`server.example.toml`](server.example.toml).
+This command exits after writing the file; it does not load settings or start
+a server. The destination must not already exist, and its parent directory
+must already exist. The generated file matches
+[`server.example.toml`](server.example.toml).
 
 ### Shared server properties
 
-You can generate `server.toml` with `--write-config`, copy [`server.example.toml`](server.example.toml), or specify another file with `--server-config`. With no explicit path, a missing `server.toml` is optional and current defaults are used; a specified file that is missing or unreadable, malformed TOML, unknown properties, or invalid values stop startup with an error. Settings are loaded once at startup and shared by browser and MCP sessions; restart the server to apply changes. Existing environment values (including the selected `--env-file` or `.env`) take precedence over `[env]` in the TOML file, which in turn supplies values not otherwise set. Explicit `--mcp-address` takes precedence over `MCP_LISTEN_ADDR` and `mcp.listen_addr`.
+You can generate `server.toml` with `--write-config`, copy
+[`server.example.toml`](server.example.toml), or specify another file with
+`--server-config`. With no explicit path, a missing `server.toml` is optional
+and current defaults are used; a specified file that is missing or unreadable,
+malformed TOML, unknown properties, or invalid values stop startup with an
+error. Settings are loaded once at startup and shared by browser and MCP
+sessions; restart the server to apply changes. Existing environment values
+take precedence over `[env]` in the TOML file, which in turn supplies values
+not otherwise set. Explicit `--mcp-address` takes precedence over
+`MCP_LISTEN_ADDR` and `mcp.listen_addr`.
 
 Set `server.web_enabled` and/or `server.mcp_enabled` to `true` to start the corresponding listeners without passing `--web` or `--mcp`; both are `false` by default. CLI flags can still enable listeners, and the executable must include the corresponding Cargo feature. For example, after putting the desired settings and provider credentials in `server.toml`, start both configured listeners with:
 
@@ -99,7 +114,13 @@ The file supports these settings (all values shown in the example are the defaul
 - `sessions.max_sessions`, `sessions.max_agents_per_session`, and `sessions.idle_timeout_secs`: shared session capacity and idle lifetime; defaults are `32`, `4`, and `1800` seconds.
 - `mcp.listen_addr`, `mcp.max_transport_sessions`, `mcp.idle_timeout_secs`, and `mcp.max_request_body_bytes`: MCP listener and transport settings; defaults are `127.0.0.1:8081`, `128`, `1800` seconds, and `1048576` bytes. The request body ceiling cannot exceed 1 MiB.
 - `server.web_enabled` and `server.mcp_enabled`: whether the respective listeners start from file configuration; both default to `false`.
-- `[env]` supports `MODEL`, `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `DEFAULT_RESOURCE_PACK`, and `WEB_PORT`. These values fill in environment variables not already supplied by the process or dotenv file. This lets one TOML file provide model credentials, a default resource pack, and the browser port. Treat a file containing an API key as a secret: restrict its filesystem permissions and do not commit it; the generated example contains no credentials.
+- `[env]` supports `model`, `openai_base_url`, `openai_api_key`,
+  `default_resource_pack`, and `web_port`. They provide the corresponding
+  environment variables when those are not already set in the inherited
+  environment. This lets one TOML file provide model credentials, a default
+  resource pack, and the browser port. Treat a file containing an API key as a
+  secret: restrict its filesystem permissions and do not commit it; the
+  generated example contains no credentials.
 
 The existing environment overrides `WEB_MAX_SESSIONS`, `WEB_MAX_AGENTS_PER_SESSION`, `WEB_SESSION_IDLE_SECS`, `MCP_LISTEN_ADDR`, `MCP_MAX_TRANSPORT_SESSIONS`, and `MCP_SESSION_IDLE_SECS` take precedence over their corresponding file settings. Session and transport counts/timeouts, operation caps, and render caps must be positive. Increasing operation or render limits can increase server CPU, memory, or GPU usage.
 
@@ -185,7 +206,10 @@ The MCP `render` tool is omitted unless rendering is compiled. Enable it with `c
 
 ## Troubleshooting
 
-- **Missing model configuration:** check that `OPENAI_BASE_URL`, `OPENAI_API_KEY`, and `MODEL` are set in `.env`, the file passed to `--env-file`, or `[env]` in the selected server config.
+- **Missing model configuration:** check that `OPENAI_BASE_URL`,
+  `OPENAI_API_KEY`, and `MODEL` are set in the inherited environment, or that
+  `[env]` in the selected server config provides `model`, `openai_base_url`,
+  and `openai_api_key`.
 - **Provider or model errors:** verify the endpoint URL, API key, and model ID with your provider. Tool calling and, for schematic continuation or the `render` tool, image input must be supported by the selected model/provider.
 - **Browser renderer build fails:** confirm the WebAssembly target and matching `wasm-bindgen-cli` are installed on the build machine, then retry the web-feature build.
 - **Browser preview does not start:** use a browser and graphics driver that support WebGPU; WebGL fallback is unavailable.

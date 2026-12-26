@@ -95,18 +95,10 @@ fn stderr(output: &Output) -> String {
 }
 
 #[test]
-fn write_config_writes_the_documented_defaults_without_loading_environment() {
+fn write_config_writes_the_documented_defaults() {
     let dir = TestDir::new();
 
-    let output = dir.run(
-        &[
-            "--write-config",
-            "generated.toml",
-            "--env-file",
-            "missing.env",
-        ],
-        &[("MODEL", "invalid-unused-model")],
-    );
+    let output = dir.run(&["--write-config", "generated.toml"], &[]);
 
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(
@@ -220,7 +212,7 @@ fn web_listener_can_be_enabled_by_server_config_and_use_its_environment() {
     let dir = TestDir::new();
     dir.write(
         "server.toml",
-        "[server]\nweb_enabled = true\n[env]\nMODEL = 'config-model'\nOPENAI_BASE_URL = 'http://127.0.0.1:9/v1'\nOPENAI_API_KEY = 'config-key'\nWEB_PORT = '0'\n",
+        "[server]\nweb_enabled = true\n[env]\nmodel = 'config-model'\nopenai_base_url = 'http://127.0.0.1:9/v1'\nopenai_api_key = 'config-key'\nweb_port = '0'\n",
     );
     let mut child = ChildCleanup(
         Command::new(env!("CARGO_BIN_EXE_blocksmith-harness"))
@@ -261,7 +253,7 @@ fn both_listeners_can_be_enabled_by_server_config() {
     let dir = TestDir::new();
     dir.write(
         "server.toml",
-        "[server]\nweb_enabled = true\nmcp_enabled = true\n[mcp]\nlisten_addr = '127.0.0.1:0'\n[env]\nMODEL = 'config-model'\nOPENAI_BASE_URL = 'http://127.0.0.1:9/v1'\nOPENAI_API_KEY = 'config-key'\nWEB_PORT = '0'\n",
+        "[server]\nweb_enabled = true\nmcp_enabled = true\n[mcp]\nlisten_addr = '127.0.0.1:0'\n[env]\nmodel = 'config-model'\nopenai_base_url = 'http://127.0.0.1:9/v1'\nopenai_api_key = 'config-key'\nweb_port = '0'\n",
     );
     let mut child = ChildCleanup(
         Command::new(env!("CARGO_BIN_EXE_blocksmith-harness"))
@@ -312,20 +304,9 @@ fn assert_reached_openai_config(output: &Output) {
 }
 
 #[test]
-fn env_file_is_loaded_instead_of_default_dotenv() {
-    let dir = TestDir::new();
-    dir.write(".env", "");
-    dir.write("selected.env", "MODEL=selected-model\n");
-
-    let output = dir.run(&["--env-file", "selected.env", "test prompt"], &[]);
-
-    assert_reached_openai_config(&output);
-}
-
-#[test]
 fn server_config_environment_supplies_model_without_listener_flags() {
     let dir = TestDir::new();
-    dir.write("settings.toml", "[env]\nMODEL = 'config-model'\n");
+    dir.write("settings.toml", "[env]\nmodel = 'config-model'\n");
 
     let output = dir.run(&["--server-config", "settings.toml", "test prompt"], &[]);
 
@@ -343,53 +324,12 @@ fn missing_explicit_server_config_fails_without_listener_flags() {
 }
 
 #[test]
-fn dotenv_empty_value_is_not_overridden_by_server_config_environment() {
+fn inherited_environment_value_is_not_overridden_by_server_config_environment() {
     let dir = TestDir::new();
-    dir.write("selected.env", "MODEL=\n");
-    dir.write("settings.toml", "[env]\nMODEL = 'config-model'\n");
+    dir.write("settings.toml", "[env]\nmodel = 'config-model'\n");
 
     let output = dir.run(
-        &[
-            "--env-file",
-            "selected.env",
-            "--server-config",
-            "settings.toml",
-            "test prompt",
-        ],
-        &[],
-    );
-
-    assert!(stderr(&output).contains("MODEL environment variable is not set"));
-}
-
-#[test]
-fn default_dotenv_is_loaded_when_no_env_file_is_selected() {
-    let dir = TestDir::new();
-    dir.write(".env", "MODEL=default-model\n");
-
-    let output = dir.run(&["test prompt"], &[]);
-
-    assert_reached_openai_config(&output);
-}
-
-#[test]
-fn explicitly_selected_env_file_does_not_fall_back_to_dotenv() {
-    let dir = TestDir::new();
-    dir.write(".env", "MODEL=default-model\n");
-    dir.write("selected.env", "");
-
-    let output = dir.run(&["--env-file", "selected.env", "test prompt"], &[]);
-
-    assert!(stderr(&output).contains("MODEL environment variable is not set"));
-}
-
-#[test]
-fn inherited_environment_values_take_precedence_over_env_file() {
-    let dir = TestDir::new();
-    dir.write("selected.env", "MODEL=file-model\n");
-
-    let output = dir.run(
-        &["--env-file", "selected.env", "test prompt"],
+        &["--server-config", "settings.toml", "test prompt"],
         &[("MODEL", "")],
     );
 
@@ -397,35 +337,13 @@ fn inherited_environment_values_take_precedence_over_env_file() {
 }
 
 #[test]
-fn explicit_missing_env_file_fails_instead_of_falling_back() {
+fn dotenv_file_is_not_loaded() {
     let dir = TestDir::new();
     dir.write(".env", "MODEL=default-model\n");
 
-    let output = dir.run(&["--env-file", "missing.env", "test prompt"], &[]);
+    let output = dir.run(&["test prompt"], &[]);
 
-    assert!(!output.status.success());
-    assert!(stderr(&output).contains("cannot load environment file missing.env"));
-}
-
-#[test]
-fn malformed_explicit_env_file_reports_an_error() {
-    let dir = TestDir::new();
-    dir.write("selected.env", "not an assignment\n");
-
-    let output = dir.run(&["--env-file", "selected.env", "test prompt"], &[]);
-
-    assert!(!output.status.success());
-    assert!(stderr(&output).contains("cannot load environment file selected.env"));
-}
-
-#[test]
-fn missing_env_file_value_is_reported() {
-    let dir = TestDir::new();
-
-    let output = dir.run(&["--env-file"], &[]);
-
-    assert!(!output.status.success());
-    assert!(stderr(&output).contains("--env-file requires a value"));
+    assert!(stderr(&output).contains("MODEL environment variable is not set"));
 }
 
 #[test]
@@ -460,28 +378,28 @@ fn resource_pack_cli_argument_overrides_both_environment_names() {
 }
 
 #[test]
-fn default_resource_pack_is_loaded_from_the_selected_env_file() {
+fn default_resource_pack_is_loaded_from_server_config_environment() {
     let dir = TestDir::new();
     dir.write(
-        "selected.env",
-        "DEFAULT_RESOURCE_PACK=dotenv-pack.zip\nMODEL=selected-model\n",
+        "settings.toml",
+        "[env]\nmodel = 'config-model'\ndefault_resource_pack = 'config-pack.zip'\n",
     );
 
-    let output = dir.run(&["--env-file", "selected.env", "test prompt"], &[]);
+    let output = dir.run(&["--server-config", "settings.toml", "test prompt"], &[]);
 
-    assert!(stderr(&output).contains("dotenv-pack.zip"));
+    assert!(stderr(&output).contains("config-pack.zip"));
 }
 
 #[test]
-fn inherited_resource_pack_environment_overrides_env_file() {
+fn inherited_resource_pack_environment_overrides_server_config_environment() {
     let dir = TestDir::new();
     dir.write(
-        "selected.env",
-        "DEFAULT_RESOURCE_PACK=dotenv-pack.zip\nMODEL=selected-model\n",
+        "settings.toml",
+        "[env]\nmodel = 'config-model'\ndefault_resource_pack = 'config-pack.zip'\n",
     );
 
     let output = dir.run(
-        &["--env-file", "selected.env", "test prompt"],
+        &["--server-config", "settings.toml", "test prompt"],
         &[("DEFAULT_RESOURCE_PACK", "inherited-pack.zip")],
     );
 
@@ -490,7 +408,7 @@ fn inherited_resource_pack_environment_overrides_env_file() {
         message.contains("inherited-pack.zip"),
         "unexpected error: {message}"
     );
-    assert!(!message.contains("dotenv-pack.zip"));
+    assert!(!message.contains("config-pack.zip"));
 }
 
 #[test]
@@ -512,12 +430,13 @@ fn help_does_not_require_environment_configuration() {
     let output = dir.run(&["--help"], &[]);
 
     assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("--env-file <FILE>"));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("--resource-pack <ZIP>"));
+    let help = String::from_utf8_lossy(&output.stderr);
+    assert!(!help.contains("--env-file"));
+    assert!(help.contains("--resource-pack <ZIP>"));
 }
 
 #[test]
-fn missing_model_without_an_env_file_is_reported() {
+fn missing_model_without_configuration_is_reported() {
     let dir = TestDir::new();
 
     let output = dir.run(&["test prompt"], &[]);

@@ -91,7 +91,7 @@ impl ServerConfig {
         )
     }
 
-    /// Applies configured environment defaults without overwriting inherited or dotenv values.
+    /// Applies configured environment defaults without overwriting inherited values.
     pub fn apply_environment_defaults(&self) {
         for (key, value) in &self.environment {
             if std::env::var_os(key).is_none() {
@@ -432,15 +432,10 @@ struct ListenerSettings {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct EnvironmentSettings {
-    #[serde(rename = "OPENAI_BASE_URL")]
     openai_base_url: Option<String>,
-    #[serde(rename = "OPENAI_API_KEY")]
     openai_api_key: Option<String>,
-    #[serde(rename = "MODEL")]
     model: Option<String>,
-    #[serde(rename = "DEFAULT_RESOURCE_PACK")]
     default_resource_pack: Option<String>,
-    #[serde(rename = "WEB_PORT")]
     web_port: Option<String>,
 }
 
@@ -577,7 +572,7 @@ mod tests {
     fn listener_toggles_and_environment_values_are_loaded_with_environment_precedence() {
         let environment = HashMap::from([("MODEL", "inherited-model")]);
         let config = resolve_config_toml(
-            "[server]\nweb_enabled = true\nmcp_enabled = true\n[env]\nMODEL = 'file-model'\nOPENAI_API_KEY = 'file-secret'\nWEB_PORT = '9090'\n",
+            "[server]\nweb_enabled = true\nmcp_enabled = true\n[env]\nmodel = 'file-model'\nopenai_api_key = 'file-secret'\nweb_port = '9090'\n",
             environment,
             None,
         )
@@ -597,7 +592,7 @@ mod tests {
     #[test]
     fn unknown_environment_parameters_are_rejected() {
         let error =
-            resolve_config_toml("[env]\nUNSUPPORTED_VALUE = 'value'\n", HashMap::new(), None)
+            resolve_config_toml("[env]\nunsupported_value = 'value'\n", HashMap::new(), None)
                 .err()
                 .unwrap();
         assert!(error.contains("unknown field"));
