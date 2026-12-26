@@ -207,3 +207,37 @@ fn named_schematics_snapshot_regions_can_be_loaded_repeatedly_and_are_world_scop
     assert!(missing.result.is_err());
     assert_eq!(another_world.count("stone").unwrap()["count"], 0);
 }
+
+#[test]
+fn saved_schematic_summaries_are_sorted_and_replacements_advance_revision() {
+    let mut world = World::new();
+    world.place("stone", [0, 0, 0]).unwrap();
+    world.place("glass", [1, 0, 0]).unwrap();
+    world.save_region("zeta", [1, 0, 0], [1, 0, 0]).unwrap();
+    world.save_region("alpha", [0, 0, 0], [0, 0, 0]).unwrap();
+
+    let summaries = world.saved_schematic_summaries();
+    assert_eq!(
+        summaries
+            .iter()
+            .map(|summary| summary.name.as_str())
+            .collect::<Vec<_>>(),
+        ["alpha", "zeta"]
+    );
+    assert_eq!(summaries[0].revision, 1);
+    assert_eq!(summaries[0].size, [1, 1, 1]);
+    assert_eq!(summaries[0].block_count, 1);
+
+    world.place("dirt", [0, 0, 0]).unwrap();
+    world.save_region("alpha", [0, 0, 0], [0, 0, 0]).unwrap();
+
+    let summaries = world.saved_schematic_summaries();
+    assert_eq!(summaries[0].revision, 2);
+    let (size, revision, blocks) = world.saved_schematic_snapshot(" alpha ").unwrap();
+    assert_eq!(size, [1, 1, 1]);
+    assert_eq!(revision, 2);
+    assert_eq!(
+        blocks.get(&[0, 0, 0]).map(String::as_str),
+        Some("minecraft:dirt")
+    );
+}

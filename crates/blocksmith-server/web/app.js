@@ -44,6 +44,9 @@
   const activityTabs = [...document.querySelectorAll('.activity-tab')];
   const layerList = document.querySelector('#layer-list');
   const layersStatus = document.querySelector('#layers-status');
+  const savedBuildList = document.querySelector('#saved-build-list');
+  const savedBuildsStatus = document.querySelector('#saved-builds-status');
+  const savedBuildReturn = document.querySelector('#saved-build-return');
 
   const newSessionAction = '__new_session__';
   const knownSessionsStorageKey = 'blocksmith.knownSessions';
@@ -224,6 +227,9 @@
   let latestLayerState = null;
   let latestLayerStateSignature = '';
   let layerMutationBusy = false;
+  let latestSavedBuilds = [];
+  let savedBuildsSignature = '';
+  let selectedSavedBuild = null;
 
   function errorText(error, fallback) {
     return (error && error.message) || (typeof error === 'string' && error) || fallback;
@@ -254,6 +260,8 @@
   }
 
   function activateActivityTab(tab, focus = false) {
+    const activeTab = activityTabs.find(activityTab => activityTab.getAttribute('aria-selected') === 'true');
+    if (activeTab && activeTab !== tab && selectedSavedBuild) restoreLiveScene();
     for (const activityTab of activityTabs) {
       const selected = activityTab === tab;
       activityTab.setAttribute('aria-selected', String(selected));
@@ -336,6 +344,74 @@
       row.append(name, metadata, visibleLabel, enabledLabel);
       layerList.append(row);
     }
+  }
+
+  function updateSavedBuildButtons() {
+    for (const button of savedBuildList.querySelectorAll('.saved-build-row')) {
+      button.setAttribute('aria-pressed', String(
+        Boolean(selectedSavedBuild && selectedSavedBuild.name === button.dataset.savedName),
+      ));
+    }
+  }
+
+  function showSavedBuildListStatus() {
+    savedBuildsStatus.classList.remove('error');
+    savedBuildsStatus.textContent = !sessionId || sessionExpired
+      ? 'Join a session to see saved builds.'
+      : latestSavedBuilds.length
+        ? 'Select a saved build to render it independently; the live world is unchanged.'
+        : 'The model has not saved any builds in this session.';
+  }
+
+  function renderSavedBuilds(builds, force = false) {
+    latestSavedBuilds = Array.isArray(builds) ? builds : [];
+    const signature = JSON.stringify(latestSavedBuilds);
+    if (!force && signature === savedBuildsSignature) return;
+    savedBuildsSignature = signature;
+    savedBuildList.replaceChildren();
+    if (!sessionId || sessionExpired) {
+      savedBuildsStatus.textContent = 'Join a session to see saved builds.';
+      savedBuildsStatus.classList.remove('error');
+      return;
+    }
+    if (!latestSavedBuilds.length) {
+      savedBuildsStatus.textContent = 'The model has not saved any builds in this session.';
+      savedBuildsStatus.classList.remove('error');
+    } else {
+      savedBuildsStatus.textContent = 'Select a saved build to render it independently; the live world is unchanged.';
+      savedBuildsStatus.classList.remove('error');
+    }
+
+    for (const build of latestSavedBuilds) {
+      if (!build || typeof build.name !== 'string' || !Array.isArray(build.size) || build.size.length !== 3) continue;
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'saved-build-row';
+      button.dataset.savedName = build.name;
+      button.setAttribute('aria-pressed', String(
+        Boolean(selectedSavedBuild && selectedSavedBuild.name === build.name),
+      ));
+      const name = document.createElement('span');
+      name.className = 'saved-build-name';
+      name.textContent = build.name;
+      const metadata = document.createElement('span');
+      metadata.className = 'saved-build-meta';
+      const dimensions = build.size.map(value => Number.isSafeInteger(value) ? value : '?').join(' × ');
+      const count = Number.isSafeInteger(build.block_count) ? build.block_count.toLocaleString() : '?';
+      metadata.textContent = `${dimensions} · ${count} blocks`;
+      button.append(name, metadata);
+      savedBuildList.append(button);
+    }
+
+    if (selectedSavedBuild && selectedSavedBuild.sessionId === sessionId) {
+      const latest = latestSavedBuilds.find(build => build && build.name === selectedSavedBuild.name);
+      if (!latest) {
+        restoreLiveScene();
+      } else if (latest.revision !== selectedSavedBuild.revision) {
+        previewSavedBuild(latest);
+      }
+    }
+    updateSavedBuildButtons();
   }
 
   async function setLayerEnabled(name, enabled) {
@@ -744,10 +820,68 @@
     schematicPreviewSequence++;
     schematicPreviewPending = false;
     schematicPreviewActive = false;
+    selectedSavedBuild = null;
+    savedBuildReturn.hidden = true;
+    showSavedBuildListStatus();
+    updateSavedBuildButtons();
     sceneFetchSequence++;
     scenePending = false;
     sceneRevision = -1;
     scheduleSceneFetch();
+  }
+
+  async function previewSavedBuild(build) {
+    if (!sessionId || sessionExpired || !build || typeof build.name !== 'string') return;
+    const sequence = ++schematicPreviewSequence;
+    const session = sessionGeneration;
+    const agent = agentGeneration;
+    const id = sessionId;
+    const selection = { sessionId: id, name: build.name, revision: build.revision };
+    selectedSavedBuild = selection;
+    updateSavedBuildButtons();
+    savedBuildsStatus.textContent = `Rendering “${build.name}”…`;
+    savedBuildsStatus.classList.remove('error');
+    schematicPreviewPending = true;
+    schematicPreviewActive = false;
+    sceneFetchSequence++;
+    scenePending = false;
+    window.clearTimeout(sceneRetryTimer);
+    const query = new URLSearchParams({ name: build.name });
+
+    try {
+      const response = await fetch(`${sessionPath(id)}/saved-scene?${query}`, { cache: 'no-store' });
+      await checkResponse(response, 'Could not load the saved build');
+      const scene = await response.json();
+      if (scene.name !== build.name || !Number.isSafeInteger(scene.revision) ||
+          !Array.isArray(scene.bounds) || scene.bounds.length !== 2 ||
+          !scene.bounds.every(point => Array.isArray(point) && point.length === 3 && point.every(Number.isSafeInteger)) ||
+          !Array.isArray(scene.voxels) || !scene.voxels.length) {
+        throw new Error('The server returned an invalid saved build preview.');
+      }
+      const module = await rendererReady;
+      if (!current(session, agent) || id !== sessionId || sequence !== schematicPreviewSequence ||
+          selectedSavedBuild !== selection) return;
+      schematicPreviewPending = false;
+      schematicPreviewActive = true;
+      selectedSavedBuild = { ...selection, revision: scene.revision };
+      sceneFetchSequence++;
+      scenePending = false;
+      clearHighlight();
+      module.set_scene(JSON.stringify({ voxels: scene.voxels }));
+      voxelCount = scene.voxels.length;
+      renderMessage.classList.toggle('hidden', voxelCount > 0);
+      frameSchematicPreview(scene.bounds);
+      savedBuildReturn.hidden = false;
+      savedBuildsStatus.textContent = `Previewing “${scene.name}” · ${voxelCount.toLocaleString()} blocks. The current world has not changed.`;
+      updateSavedBuildButtons();
+      clearRenderError();
+    } catch (error) {
+      if (!current(session, agent) || id !== sessionId || sequence !== schematicPreviewSequence ||
+          selectedSavedBuild !== selection) return;
+      restoreLiveScene();
+      savedBuildsStatus.textContent = errorText(error, 'Could not preview the saved build.');
+      savedBuildsStatus.classList.add('error');
+    }
   }
 
   async function previewSchematic(file) {
@@ -755,6 +889,10 @@
     if (!file) {
       schematicPreviewPending = false;
       schematicPreviewActive = false;
+      selectedSavedBuild = null;
+      savedBuildReturn.hidden = true;
+      updateSavedBuildButtons();
+      showSavedBuildListStatus();
       sceneFetchSequence++;
       scenePending = false;
       sceneRevision = -1;
@@ -762,6 +900,10 @@
       return;
     }
 
+    selectedSavedBuild = null;
+    savedBuildReturn.hidden = true;
+    updateSavedBuildButtons();
+    showSavedBuildListStatus();
     schematicPreviewPending = true;
     sceneFetchSequence++;
     scenePending = false;
@@ -1104,6 +1246,7 @@
     download.classList.toggle('disabled', !state.download_ready);
     download.setAttribute('aria-disabled', String(!state.download_ready));
     renderLayers(state.layers);
+    renderSavedBuilds(state.saved_builds || []);
     updateSessionSummary(sessionId, state);
     if (Number.isSafeInteger(state.pack_revision) && state.pack_revision !== serverPackRevision) {
       loadServerDefaultPack(state.pack_revision);
@@ -1203,6 +1346,10 @@
       if (response.status === 404 && current(session, agent)) {
         sessionExpired = true;
         renderLayers(null, true);
+        latestSavedBuilds = [];
+        savedBuildsSignature = '';
+        restoreLiveScene();
+        renderSavedBuilds([], true);
         const record = getSessionRecord(id);
         record.expired = true;
         record.loaded = true;
@@ -1315,6 +1462,11 @@
       sessionGeneration++;
       sessionId = body.session_id;
       sessionExpired = false;
+      latestSavedBuilds = [];
+      savedBuildsSignature = '';
+      selectedSavedBuild = null;
+      savedBuildReturn.hidden = true;
+      renderSavedBuilds([], true);
       latestLayerState = null;
       latestLayerStateSignature = '';
       renderLayers(null, true);
@@ -1432,6 +1584,19 @@
       activateActivityTab(activityTabs[nextIndex], true);
     });
   }
+
+  savedBuildList.addEventListener('click', event => {
+    const button = event.target instanceof Element ? event.target.closest('.saved-build-row') : null;
+    if (!button) return;
+    const build = latestSavedBuilds.find(item => item && item.name === button.dataset.savedName);
+    if (!build) return;
+    if (selectedSavedBuild && selectedSavedBuild.sessionId === sessionId && selectedSavedBuild.name === build.name) {
+      restoreLiveScene();
+    } else {
+      previewSavedBuild(build);
+    }
+  });
+  savedBuildReturn.addEventListener('click', restoreLiveScene);
 
   uploadSchematic.addEventListener('click', () => schematicFile.click());
   schematicFile.addEventListener('change', () => {

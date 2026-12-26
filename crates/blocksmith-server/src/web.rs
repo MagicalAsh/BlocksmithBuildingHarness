@@ -28,7 +28,9 @@ use blocksmith_harness::session::{
     build_agent_with_settings_and_image_input, run_session, SessionError,
 };
 use blocksmith_harness::tools::SharedWorld;
-use blocksmith_harness::world::{AffectedPosition, AffectedPositions, World};
+use blocksmith_harness::world::{
+    AffectedPosition, AffectedPositions, SavedSchematicSummary, World,
+};
 use blocksmith_render::{
     block_rgb, render_to_png_with_pack, CameraSpec, RenderScene, ResourcePack,
 };
@@ -790,6 +792,11 @@ struct SceneQuery {
     hidden_layers: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct SavedSceneQuery {
+    name: String,
+}
+
 fn hidden_layer_names(query: Option<String>) -> HashSet<String> {
     query
         .unwrap_or_default()
@@ -841,6 +848,14 @@ struct SceneResponse {
 
 #[derive(Serialize)]
 struct SchematicPreviewResponse {
+    bounds: [[i32; 3]; 2],
+    voxels: Vec<SceneVoxel>,
+}
+
+#[derive(Serialize)]
+struct SavedSceneResponse {
+    name: String,
+    revision: u64,
     bounds: [[i32; 3]; 2],
     voxels: Vec<SceneVoxel>,
 }
@@ -1005,6 +1020,10 @@ fn router(state: WebState) -> Router {
         .route("/api/sessions/{session}/join", post(join_session))
         .route("/api/sessions/{session}/state", get(session_state))
         .route("/api/sessions/{session}/scene", get(session_scene))
+        .route(
+            "/api/sessions/{session}/saved-scene",
+            get(session_saved_scene),
+        )
         .route(
             "/api/sessions/{session}/layers/{layer}",
             put(set_layer_enabled),
@@ -2300,6 +2319,7 @@ struct SessionStateResponse {
     download_ready: bool,
     pack_revision: u64,
     layers: Value,
+    saved_builds: Vec<SavedSchematicSummary>,
     agents: Vec<AgentSummary>,
 }
 
@@ -2315,12 +2335,13 @@ async fn session_state(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<SessionStateResponse>, ApiError> {
     let (handle, build) = resolve_session(&state, &id)?;
-    let (revision, block_count, layers) = {
+    let (revision, block_count, layers, saved_builds) = {
         let world = handle.lock_world()?;
         (
             world.revision(),
             world.composite().len(),
             world.layer_list(),
+            world.saved_schematic_summaries(),
         )
     };
     let agents = build
@@ -2344,6 +2365,7 @@ async fn session_state(
         download_ready: download_ready(block_count),
         pack_revision: state.0.io.pack_revision.load(Ordering::SeqCst),
         layers,
+        saved_builds,
         agents,
     }))
 }
@@ -2364,6 +2386,33 @@ async fn session_scene(
     };
     Ok(Json(SceneResponse {
         revision,
+        voxels: serialize_scene_voxels(scene),
+    }))
+}
+
+async fn session_saved_scene(
+    State(state): State<WebState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<SavedSceneQuery>,
+) -> Result<Json<SavedSceneResponse>, ApiError> {
+    let (handle, _) = resolve_session(&state, &id)?;
+    let (size, revision, scene) = {
+        let world = handle.lock_world()?;
+        let Some((size, revision, blocks)) = world.saved_schematic_snapshot(&query.name) else {
+            return Err(ApiError(
+                StatusCode::NOT_FOUND,
+                format!(
+                    "saved build '{}' was not found in this session",
+                    query.name.trim()
+                ),
+            ));
+        };
+        (size, revision, RenderScene::from_map(blocks))
+    };
+    Ok(Json(SavedSceneResponse {
+        name: query.name.trim().to_string(),
+        revision,
+        bounds: [[0, 0, 0], [size[0] - 1, size[1] - 1, size[2] - 1]],
         voxels: serialize_scene_voxels(scene),
     }))
 }
@@ -3043,6 +3092,84 @@ mod tests {
         .unwrap();
         assert!(!resumed.queued);
         run.finish(AgentStatus::Stopped);
+    }
+
+    #[tokio::test]
+    async fn saved_builds_are_listed_and_previewed_without_mutating_the_session_world() {
+        let state = test_state();
+        let Json(first) = create_session(State(state.clone())).await.unwrap();
+        let Json(second) = create_session(State(state.clone())).await.unwrap();
+        let (handle, _) = resolve_session(&state, &first.session_id).unwrap();
+        {
+            let mut world = handle.lock_world().unwrap();
+            world.place("stone", [1, 2, 3]).unwrap();
+            world.place("glass", [2, 2, 3]).unwrap();
+            world.place("dirt", [10, 0, 10]).unwrap();
+            world
+                .save_region("roof & tower", [1, 2, 3], [2, 2, 3])
+                .unwrap();
+        }
+
+        let Json(first_state) =
+            session_state(State(state.clone()), AxumPath(first.session_id.clone()))
+                .await
+                .unwrap();
+        assert_eq!(first_state.saved_builds.len(), 1);
+        assert_eq!(first_state.saved_builds[0].name, "roof & tower");
+        assert_eq!(first_state.saved_builds[0].size, [2, 1, 1]);
+        assert_eq!(first_state.saved_builds[0].block_count, 2);
+        assert_eq!(first_state.saved_builds[0].revision, 1);
+
+        let Json(preview) = session_saved_scene(
+            State(state.clone()),
+            AxumPath(first.session_id.clone()),
+            Query(SavedSceneQuery {
+                name: "roof & tower".to_string(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(preview.name, "roof & tower");
+        assert_eq!(preview.revision, 1);
+        assert_eq!(preview.bounds, [[0, 0, 0], [1, 0, 0]]);
+        let mut positions = preview
+            .voxels
+            .iter()
+            .map(|voxel| voxel.pos)
+            .collect::<Vec<_>>();
+        positions.sort_unstable();
+        assert_eq!(positions, [[0, 0, 0], [1, 0, 0]]);
+
+        let Json(live_scene) = session_scene(
+            State(state.clone()),
+            AxumPath(first.session_id.clone()),
+            Query(SceneQuery {
+                hidden_layers: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(live_scene.voxels.len(), 3);
+
+        let Json(second_state) =
+            session_state(State(state.clone()), AxumPath(second.session_id.clone()))
+                .await
+                .unwrap();
+        assert!(second_state.saved_builds.is_empty());
+        assert_eq!(
+            session_saved_scene(
+                State(state),
+                AxumPath(second.session_id),
+                Query(SavedSceneQuery {
+                    name: "roof & tower".to_string(),
+                }),
+            )
+            .await
+            .err()
+            .unwrap()
+            .0,
+            StatusCode::NOT_FOUND
+        );
     }
 
     #[tokio::test]

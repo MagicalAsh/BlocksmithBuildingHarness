@@ -44,6 +44,7 @@
           <div class="activity-tabs" role="tablist" aria-label="Build panel">
             <button id="build-log-tab" class="activity-tab" type="button" role="tab" aria-selected="true" aria-controls="events" tabindex="0">Build log</button>
             <button id="layers-tab" class="activity-tab" type="button" role="tab" aria-selected="false" aria-controls="layers-panel" tabindex="-1">Layers</button>
+            <button id="saved-builds-tab" class="activity-tab" type="button" role="tab" aria-selected="false" aria-controls="saved-builds-panel" tabindex="-1">Saved builds</button>
           </div>
           <span id="connection" class="connection"><i></i> Connecting</span>
         </div>
@@ -54,6 +55,11 @@
           <p class="layers-description">Hide layers to change only this view. Disable layers to remove them from the build.</p>
           <p id="layers-status" class="layers-status" role="status" aria-live="polite">Join a session to manage layers.</p>
           <div id="layer-list" class="layer-list"></div>
+        </div>
+        <div id="saved-builds-panel" class="saved-builds-panel" role="tabpanel" aria-labelledby="saved-builds-tab" tabindex="0" hidden>
+          <p class="layers-description">Render any named build saved by the model without changing the current world.</p>
+          <p id="saved-builds-status" class="layers-status" role="status" aria-live="polite">Join a session to see saved builds.</p>
+          <div id="saved-build-list" class="saved-build-list"></div>
         </div>
       </section>
 
@@ -130,6 +136,7 @@
     <section class="world-panel" aria-label="Rendered Minecraft world">
       <div class="world-topbar">
         <div class="world-title"><span class="cube-icon" aria-hidden="true">▧</span><div><span class="section-label">WORLD VIEW</span><strong id="world-name">Untitled build</strong></div></div>
+        <button id="saved-build-return" class="saved-build-return" type="button" hidden>Return to current world</button>
         <div class="resource-pack-control">
           <label class="pack-button" for="resource-pack-file">Load resource pack</label>
           <input id="resource-pack-file" type="file" accept=".zip,application/zip" hidden>

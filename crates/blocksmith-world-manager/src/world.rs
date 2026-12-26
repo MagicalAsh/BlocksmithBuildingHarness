@@ -159,7 +159,16 @@ struct UndoEntry {
 
 struct SavedSchematic {
     size: Pos,
+    revision: u64,
     blocks: HashMap<Pos, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SavedSchematicSummary {
+    pub name: String,
+    pub size: Pos,
+    pub block_count: usize,
+    pub revision: u64,
 }
 
 /// Counts and state warnings from one applied write set.
@@ -234,6 +243,30 @@ impl World {
         &self.schematics_dir
     }
 
+    pub fn saved_schematic_summaries(&self) -> Vec<SavedSchematicSummary> {
+        let mut summaries = self
+            .saved_schematics
+            .iter()
+            .map(|(name, schematic)| SavedSchematicSummary {
+                name: name.clone(),
+                size: schematic.size,
+                block_count: schematic.blocks.len(),
+                revision: schematic.revision,
+            })
+            .collect::<Vec<_>>();
+        summaries.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+        summaries
+    }
+
+    pub fn saved_schematic_snapshot(
+        &self,
+        name: &str,
+    ) -> Option<(Pos, u64, &HashMap<Pos, String>)> {
+        self.saved_schematics
+            .get(name.trim())
+            .map(|schematic| (schematic.size, schematic.revision, &schematic.blocks))
+    }
+
     /// Save a composite region to this world's session-local schematic pool.
     pub fn save_region(&mut self, name: &str, from: Pos, to: Pos) -> Result<Value> {
         let name = name.trim();
@@ -252,6 +285,10 @@ impl World {
         }
 
         let count = blocks.len();
+        let revision = self
+            .saved_schematics
+            .get(name)
+            .map_or(1, |schematic| schematic.revision.saturating_add(1));
         self.saved_schematics.insert(
             name.to_string(),
             SavedSchematic {
@@ -260,6 +297,7 @@ impl World {
                     max[1] - min[1] + 1,
                     max[2] - min[2] + 1,
                 ],
+                revision,
                 blocks,
             },
         );
@@ -267,6 +305,7 @@ impl World {
             "tool": "save",
             "name": name,
             "blocks": count,
+            "revision": revision,
             "bounds": [min[0], min[1], min[2], max[0], max[1], max[2]],
         }))
     }
