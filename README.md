@@ -8,7 +8,7 @@ The harness does **not** connect to or change a running Minecraft world. Open a 
 
 - Rust and Cargo installed so you can build the application from this repository.
 - For model-driven CLI or browser builds, access to a chat model through an OpenAI-compatible API endpoint, plus the endpoint URL, API key, and model ID. The model service must support tool/function calls. MCP-only mode does not require model credentials.
-- For the optional browser preview: a browser with WebGPU enabled and a compatible graphics driver. The browser renderer also needs a one-time WebAssembly build described below.
+- For the optional browser preview: a browser with WebGPU enabled and a compatible graphics driver.
 
 The examples below use PowerShell on Windows.
 
@@ -74,18 +74,20 @@ cargo run -- --env-file .\provider.env --output .\garden.litematic
 
 The browser interface includes a build log and a 3D preview. It is served on this computer only at `http://127.0.0.1:8080/` by default; set `WEB_PORT` before launching to use another local port.
 
-### Build the browser renderer
+### Browser renderer assets
 
-Build the WebAssembly renderer once before starting the browser interface. Repeat the renderer build if the renderer code changes. The `wasm-bindgen-cli` version must match the version in the repository's `Cargo.lock`.
+The web-enabled executable embeds the browser renderer, including its JavaScript and WebAssembly. Cargo regenerates the renderer when its source, manifests, lockfile, workspace Cargo configuration, or Rust flags change, and caches the generated files in its build output. Once built, the executable does not need a source checkout, a WebAssembly target, or `wasm-bindgen` at runtime.
+
+Building with the `web` feature requires the `wasm32-unknown-unknown` target and a `wasm-bindgen-cli` version matching the one in `Cargo.lock` (currently `0.2.130`) on the build machine. The build script verifies that version before generating the bindings; these requirements do not apply to downstream users running an already-built executable.
+
+The current embedded WebAssembly artifact is about 80 MB. An `opt-level=s` build reduced the raw module but increased the final `wasm-bindgen` output from about 79.6 MB to 82.9 MB, so the build keeps Cargo's normal release profile. Further savings may be possible by reducing renderer dependencies/features or adding a dedicated WebAssembly optimizer such as `wasm-opt` to the build requirements.
 
 ```powershell
 rustup target add wasm32-unknown-unknown
 cargo install wasm-bindgen-cli --version 0.2.130 --locked
-cargo build -p blocksmith-render-web --target wasm32-unknown-unknown --release
-wasm-bindgen --target web --out-name minecraft_render --out-dir crates\blocksmith-server\web\renderer target\wasm32-unknown-unknown\release\blocksmith_render_web.wasm
 ```
 
-These commands create local renderer files; they are not a Minecraft resource pack.
+There is no separate renderer regeneration command: building the server or CLI with `--features web` invokes the build script automatically. These generated assets are not a Minecraft resource pack.
 
 ### Start the browser interface
 
@@ -152,7 +154,7 @@ The MCP `render` tool is omitted unless rendering is compiled. Enable it with `c
 
 - **Missing model configuration:** check that `OPENAI_BASE_URL`, `OPENAI_API_KEY`, and `MODEL` are set in `.env` or the file passed to `--env-file`.
 - **Provider or model errors:** verify the endpoint URL, API key, and model ID with your provider. Tool calling and, for schematic continuation or the `render` tool, image input must be supported by the selected model/provider.
-- **Browser renderer not found:** run the WebAssembly build steps above, then restart the browser interface.
+- **Browser renderer build fails:** confirm the WebAssembly target and matching `wasm-bindgen-cli` are installed on the build machine, then retry the web-feature build.
 - **Browser preview does not start:** use a browser and graphics driver that support WebGPU; WebGL fallback is unavailable.
 - **No CLI output file:** check the terminal log for an error or round limit. Interactive CLI runs save after a blank response to a yield; headless prompt-file runs save at the first yield. Browser builds are saved with **Download current schematic**.
 

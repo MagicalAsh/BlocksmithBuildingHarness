@@ -1064,26 +1064,30 @@ fn require_web_request_header(headers: &HeaderMap) -> Result<(), ApiError> {
     Ok(())
 }
 
-async fn renderer_script() -> Result<Response, ApiError> {
-    renderer_artifact("minecraft_render.js", "text/javascript; charset=utf-8").await
+const RENDERER_SCRIPT: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/renderer/minecraft_render.js"));
+const RENDERER_WASM: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/renderer/minecraft_render_bg.wasm"
+));
+
+async fn renderer_script() -> Response {
+    renderer_artifact_response(RENDERER_SCRIPT, "text/javascript; charset=utf-8")
 }
 
-async fn renderer_wasm() -> Result<Response, ApiError> {
-    renderer_artifact("minecraft_render_bg.wasm", "application/wasm").await
+async fn renderer_wasm() -> Response {
+    renderer_artifact_response(RENDERER_WASM, "application/wasm")
 }
 
-async fn renderer_artifact(name: &str, content_type: &'static str) -> Result<Response, ApiError> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("web")
-        .join("renderer")
-        .join(name);
-    let bytes = tokio::fs::read(path).await.map_err(|_| {
-        ApiError(
-            StatusCode::NOT_FOUND,
-            "browser renderer not built; see README for WASM build instructions".to_string(),
-        )
-    })?;
-    Ok(([(header::CONTENT_TYPE, content_type)], bytes).into_response())
+fn renderer_artifact_response(bytes: &'static [u8], content_type: &'static str) -> Response {
+    let mut response = Bytes::from_static(bytes).into_response();
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 fn read_default_resource_pack(path: &Path) -> Result<DefaultResourcePack, String> {
@@ -2662,6 +2666,43 @@ mod tests {
 
     static NEXT_TEST_FILE: AtomicU64 = AtomicU64::new(0);
     static OPENAI_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[tokio::test]
+    async fn embedded_renderer_artifacts_are_served_with_correct_headers_and_bytes() {
+        let script_response = renderer_script().await;
+        assert_eq!(script_response.status(), StatusCode::OK);
+        assert_eq!(
+            script_response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/javascript; charset=utf-8"
+        );
+        assert_eq!(
+            script_response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .unwrap(),
+            "no-store"
+        );
+        let script_bytes = axum::body::to_bytes(script_response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(script_bytes.as_ref(), RENDERER_SCRIPT);
+
+        let wasm_response = renderer_wasm().await;
+        assert_eq!(wasm_response.status(), StatusCode::OK);
+        assert_eq!(
+            wasm_response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/wasm"
+        );
+        assert_eq!(
+            wasm_response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        let wasm_bytes = axum::body::to_bytes(wasm_response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(wasm_bytes.starts_with(b"\0asm"));
+        assert_eq!(wasm_bytes.as_ref(), RENDERER_WASM);
+    }
 
     struct MockOpenAiEnv {
         _lock: std::sync::MutexGuard<'static, ()>,
