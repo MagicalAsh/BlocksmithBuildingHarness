@@ -52,11 +52,10 @@ button, textarea, select { font: inherit; }
 .directions { flex: none; max-height: 80px; overflow: auto; margin: 0 0 8px; color: var(--muted); font-size: 12px; }
 .directions p { margin: 2px 0; overflow-wrap: anywhere; }
 .directions[hidden] { display: none; }
-.conversation-panel .intro { margin-top: 18px; }
-.conversation-panel .intro h2, .conversation-panel .intro > p { display: none; }
-.conversation-panel .activity { margin-top: 38px; }
-.activity { display: flex; min-height: 0; flex: 1; flex-direction: column; margin-top: 38px; border-top: 1px solid var(--line); }
-.activity-heading { display: flex; min-width: 0; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 0 0; }
+.conversation-panel .intro { display: none; }
+.conversation-panel .activity { margin-top: 8px; }
+.activity { display: flex; min-height: 0; flex: 1; flex-direction: column; margin-top: 38px; }
+.activity-heading { display: flex; min-width: 0; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 0 0; border-bottom: 1px solid var(--line); }
 .activity-tabs { display: flex; min-width: 0; gap: 5px; overflow-x: auto; scrollbar-width: thin; }
 .activity-tab { flex: none; min-height: 39px; padding: 0 10px; border: 1px solid transparent; border-bottom: 0; border-radius: 6px 6px 0 0; background: transparent; color: var(--muted); font: 600 13px 'DM Sans', sans-serif; cursor: pointer; }
 .activity-tab:hover { color: var(--ink); }
