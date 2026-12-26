@@ -22,6 +22,9 @@ pub struct AgentRecord {
     io: Arc<dyn HarnessIo>,
     completion: AgentCompletion,
     output_path: PathBuf,
+    session_id: String,
+    registry: SessionRegistry,
+    lease: Mutex<Option<AgentLease>>,
     status: Mutex<AgentStatus>,
 }
 
@@ -47,6 +50,29 @@ impl AgentRecord {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    pub fn pause(&self) {
+        self.lease
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+    }
+
+    pub fn resume(&self) -> Result<bool, SessionError> {
+        let mut lease = self.lease.lock().unwrap_or_else(PoisonError::into_inner);
+        if lease.is_some() {
+            return Ok(false);
+        }
+        *lease = Some(self.registry.lease_agent(&self.session_id)?);
+        Ok(true)
+    }
+
+    fn release_lease(&self) {
+        self.lease
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
     }
 }
 
@@ -109,19 +135,22 @@ impl BuildRuntime {
             id: id.clone(),
             io,
             completion: AgentCompletion::default(),
+            session_id: self.session.id().to_owned(),
+            registry: self.registry.clone(),
+            lease: Mutex::new(Some(lease)),
             status: Mutex::new(AgentStatus::Starting),
         });
         agents.insert(id, record.clone());
         Ok(RunningAgent {
             record,
-            lease: Some(lease),
+            finished: false,
         })
     }
 }
 
 pub struct RunningAgent {
     record: Arc<AgentRecord>,
-    lease: Option<AgentLease>,
+    finished: bool,
 }
 
 impl RunningAgent {
@@ -147,19 +176,21 @@ impl RunningAgent {
             .status
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = status;
-        self.lease.take();
+        self.record.release_lease();
+        self.finished = true;
     }
 }
 
 impl Drop for RunningAgent {
     fn drop(&mut self) {
-        if self.lease.is_some() {
+        if !self.finished {
             *self
                 .record
                 .status
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) =
                 AgentStatus::Failed("agent startup or execution was interrupted".into());
+            self.record.release_lease();
         }
     }
 }
@@ -202,6 +233,38 @@ mod tests {
         assert!(matches!(one_record.status(), AgentStatus::Completed(_)));
         assert!(matches!(two_record.status(), AgentStatus::Failed(_)));
         assert!(build.reserve_agent(Arc::new(NullIo::default())).is_ok());
+    }
+
+    #[test]
+    fn paused_agent_can_resume_before_expiry_and_cannot_afterward() {
+        let registry = SessionRegistry::new(SessionRegistryConfig {
+            idle_timeout: Duration::from_millis(10),
+            max_sessions: 1,
+            max_agents_per_session: 1,
+        })
+        .unwrap();
+        let session = registry.create().unwrap();
+        let session_id = session.id().to_owned();
+        let build = BuildRuntime::new(session, registry.clone(), PathBuf::from("outputs"));
+        let run = build.reserve_agent(Arc::new(NullIo::default())).unwrap();
+        let record = run.record().clone();
+
+        record.pause();
+        assert!(record.resume().unwrap());
+        assert!(!record.resume().unwrap());
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(registry.cleanup_expired().unwrap().is_empty());
+
+        record.pause();
+        std::thread::sleep(Duration::from_millis(20));
+
+        let expired = registry.cleanup_expired().unwrap();
+        assert_eq!(expired, vec![session_id]);
+        assert!(matches!(
+            record.resume(),
+            Err(SessionError::SessionNotFound)
+        ));
+        run.finish(AgentStatus::Stopped);
     }
 
     #[test]
