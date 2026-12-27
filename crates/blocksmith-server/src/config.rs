@@ -28,6 +28,7 @@ pub struct McpPolicy {
     pub max_transport_sessions: usize,
     pub idle_timeout: Duration,
     pub max_request_body_bytes: usize,
+    pub management_only: bool,
 }
 
 /// Immutable server-wide settings shared by every transport and build session.
@@ -147,6 +148,7 @@ impl Default for ServerPolicy {
                 max_transport_sessions: 128,
                 idle_timeout: Duration::from_secs(30 * 60),
                 max_request_body_bytes: DEFAULT_MCP_MAX_REQUEST_BODY_BYTES,
+                management_only: false,
             },
         }
     }
@@ -255,6 +257,9 @@ impl ServerPolicy {
             }
             if let Some(value) = mcp.max_request_body_bytes {
                 policy.mcp.max_request_body_bytes = value;
+            }
+            if let Some(value) = mcp.management_only {
+                policy.mcp.management_only = value;
             }
         }
 
@@ -493,6 +498,8 @@ struct McpSettings {
     max_transport_sessions: Option<usize>,
     idle_timeout_secs: Option<u64>,
     max_request_body_bytes: Option<usize>,
+    #[serde(alias = "managementOnly")]
+    management_only: Option<bool>,
 }
 
 #[cfg(test)]
@@ -547,6 +554,7 @@ mod tests {
         assert_eq!(policy.mcp.max_transport_sessions, 128);
         assert_eq!(policy.mcp.idle_timeout, Duration::from_secs(1800));
         assert_eq!(policy.mcp.max_request_body_bytes, 1024 * 1024);
+        assert!(!policy.mcp.management_only);
     }
 
     #[test]
@@ -627,6 +635,14 @@ mod tests {
             .unwrap();
         assert!(error.to_string().contains("unknown field"));
         assert!(toml::from_str::<FileSettings>("unknown = 3\n").is_err());
+    }
+
+    #[test]
+    fn mcp_management_only_is_parsed() {
+        let policy = resolve_toml("[mcp]\nmanagement_only = true\n", HashMap::new(), None).unwrap();
+        assert!(policy.mcp.management_only);
+        let policy = resolve_toml("[mcp]\nmanagementOnly = true\n", HashMap::new(), None).unwrap();
+        assert!(policy.mcp.management_only);
     }
 
     #[test]

@@ -239,12 +239,16 @@ struct McpHandler {
 impl McpHandler {
     fn new(coordinator: ServerCoordinator, config: &McpServerConfig) -> Self {
         let policy = coordinator.policy();
-        let tools = world_tools_with_limits(policy.max_fill_blocks, policy.max_shape_blocks)
-            .into_iter()
-            .filter(|tool| {
-                !is_prohibited_tool(tool.name()) && !policy.disabled_tools.contains(tool.name())
-            })
-            .collect();
+        let tools = if policy.mcp.management_only {
+            Vec::new()
+        } else {
+            world_tools_with_limits(policy.max_fill_blocks, policy.max_shape_blocks)
+                .into_iter()
+                .filter(|tool| {
+                    !is_prohibited_tool(tool.name()) && !policy.disabled_tools.contains(tool.name())
+                })
+                .collect()
+        };
         Self {
             coordinator,
             binding: Mutex::new(None),
@@ -367,7 +371,7 @@ impl McpHandler {
             ));
         }
         #[cfg(feature = "render")]
-        if !policy.disabled_tools.contains("render") {
+        if !policy.mcp.management_only && !policy.disabled_tools.contains("render") {
             let width_min = 16.min(policy.tool_max_width);
             let height_min = 16.min(policy.tool_max_height);
             tools.push(control_tool(
@@ -860,7 +864,8 @@ impl ServerHandler for McpHandler {
             }
             #[cfg(feature = "render")]
             "render" => {
-                if self.coordinator.policy().disabled_tools.contains("render") {
+                let policy = self.coordinator.policy();
+                if policy.mcp.management_only || policy.disabled_tools.contains("render") {
                     return Err(McpError::new(
                         ErrorCode::METHOD_NOT_FOUND,
                         "unknown tool 'render'",
@@ -939,6 +944,57 @@ mod tests {
         assert_eq!(world.world_bounds(), [0, 0, 0, 3, 4, 5]);
         assert_eq!(world.max_fill_blocks(), 23);
         assert_eq!(world.max_shape_blocks(), 19);
+    }
+
+    #[tokio::test]
+    async fn management_only_exposes_only_session_and_subagent_tools() {
+        let mut policy = ServerPolicy::default();
+        policy.mcp.management_only = true;
+        let coordinator = ServerCoordinator::from_policy(policy).unwrap();
+        let (url, server) = start_server(coordinator, McpServerConfig::default()).await;
+        let client = reqwest::Client::new();
+        let transport_session = initialize(&client, &url).await;
+        let (status, listed) = post_rpc(
+            &client,
+            &url,
+            Some(&transport_session),
+            2,
+            "tools/list",
+            json!({}),
+        )
+        .await;
+        assert!(status.is_success());
+        let listed_tools = listed["result"]["tools"].as_array().unwrap();
+        assert!(listed_tools
+            .iter()
+            .any(|tool| tool["name"] == BUILDING_SUBAGENT_TOOL));
+        assert!(listed_tools
+            .iter()
+            .any(|tool| tool["name"] == "create_build_session"));
+        assert!(listed_tools
+            .iter()
+            .any(|tool| tool["name"] == "join_session"));
+        for hidden in ["cone", "fill", "inspect", "render"] {
+            assert!(!listed_tools.iter().any(|tool| tool["name"] == hidden));
+        }
+
+        let direct_call = call_tool(
+            &client,
+            &url,
+            &transport_session,
+            3,
+            "cone",
+            json!({"block": "stone", "base": [0, 0, 0], "height": 2, "radius": 2}),
+        )
+        .await;
+        assert!(direct_call.get("error").is_some());
+        #[cfg(feature = "render")]
+        {
+            let render_call =
+                call_tool(&client, &url, &transport_session, 4, "render", json!({})).await;
+            assert!(render_call.get("error").is_some());
+        }
+        server.abort();
     }
 
     #[tokio::test]

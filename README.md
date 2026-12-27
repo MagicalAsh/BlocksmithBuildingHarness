@@ -117,6 +117,10 @@ The file supports these settings (all values shown in the example are the defaul
 - `render.tool_max_width` and `render.tool_max_height`: positive maximum dimensions for native/harness and MCP render tools, defaulting to `960` by `540`. `render.web_max_pixels` separately limits browser render requests and defaults to `786432` pixels. Fixed completion images and rendering availability are unchanged.
 - `sessions.max_sessions`, `sessions.max_agents_per_session`, and `sessions.idle_timeout_secs`: shared session capacity and idle lifetime; defaults are `32`, `4`, and `1800` seconds.
 - `mcp.listen_addr`, `mcp.max_transport_sessions`, `mcp.idle_timeout_secs`, and `mcp.max_request_body_bytes`: MCP listener and transport settings; defaults are `127.0.0.1:8081`, `128`, `1800` seconds, and `1048576` bytes. The request body ceiling cannot exceed 1 MiB.
+- `mcp.management_only`: when `true`, the MCP server exposes only
+  management tools such as `building_subagent`, `create_build_session`,
+  and `join_session`. Direct world-building and render tools stay hidden
+  and are rejected if called. Defaults to `false`.
 - `server.web_enabled` and `server.mcp_enabled`: whether the respective listeners start from file configuration; both default to `false`.
 - `[env]` supports `model`, `openai_base_url`, `openai_api_key`,
   `default_resource_pack`, and `web_port`. They provide the corresponding
@@ -231,6 +235,12 @@ world and runs with its own model turns while the caller waits for its
 subagents unless `allow_subagents` is `true`. Like browser runs, the first
 subagent call resolves `MODEL`, `OPENAI_BASE_URL`, and `OPENAI_API_KEY`
 from the environment or `[env]`; MCP startup remains model-independent.
+
+Set `mcp.management_only = true` to make the MCP server a management-only
+entry point. It then lists only `create_build_session`, `join_session`, and
+`building_subagent`, hiding direct world-building tools such as `cone` and
+the `render` tool. Calling a hidden tool is rejected. `tools.disabled`
+still applies to `building_subagent`.
 
 ## Troubleshooting
 

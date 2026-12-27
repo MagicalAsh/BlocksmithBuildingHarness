@@ -50,6 +50,9 @@ max_transport_sessions = 128
 idle_timeout_secs = 1800
 # Maximum MCP request body size, in bytes; this cannot exceed 1 MiB.
 max_request_body_bytes = 1048576
+# Expose only MCP management tools such as building_subagent and session
+# controls, hiding direct world-building and render tools.
+management_only = false
 
 [env]
 # Optional provider/model settings. Inherited environment values take
