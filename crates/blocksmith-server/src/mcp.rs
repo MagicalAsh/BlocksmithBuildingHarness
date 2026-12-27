@@ -268,16 +268,6 @@ impl McpHandler {
             return Err("create_build_session takes no arguments".into());
         }
         let _gate = self.bind_gate.lock().await;
-        if self
-            .binding
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_some()
-        {
-            return Err(
-                "this MCP transport is already bound; reconnect and join a build session".into(),
-            );
-        }
         let world = self.coordinator.new_world()?;
         let build = self
             .coordinator
@@ -302,18 +292,11 @@ impl McpHandler {
             .ok_or_else(|| "session_id must be a non-empty string".to_string())?;
 
         let _gate = self.bind_gate.lock().await;
-        let mut binding = self.binding.lock().unwrap_or_else(PoisonError::into_inner);
-        if binding.as_deref().is_some_and(|current| current != id) {
-            return Err(
-                "this MCP transport is already bound to another build; reconnect to switch builds"
-                    .into(),
-            );
-        }
         let build = self
             .coordinator
             .join(id)
             .map_err(|error| error.to_string())?;
-        *binding = Some(build.id().to_owned());
+        *self.binding.lock().unwrap_or_else(PoisonError::into_inner) = Some(build.id().to_owned());
         Ok(json!({"session_id": build.id()}))
     }
 
@@ -337,7 +320,7 @@ impl McpHandler {
         let mut tools = vec![
             control_tool(
                 "create_build_session",
-                "Create a new isolated build session and bind this MCP transport to it.",
+                "Create a new isolated build session and use it for subsequent build tools.",
                 json!({
                     "type": "object",
                     "properties": {},
@@ -347,7 +330,7 @@ impl McpHandler {
             ),
             control_tool(
                 "join_session",
-                "Join an existing browser or MCP build session by its session ID. Reconnecting clients must call this tool again.",
+                "Join an existing browser or MCP build session by its session ID and use it for subsequent build tools.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -1315,7 +1298,19 @@ mod tests {
             json!({}),
         )
         .await;
-        assert!(tool_error(&second_create));
+        assert!(!tool_error(&second_create));
+        let second_reply: Value = serde_json::from_str(result_content(&second_create)).unwrap();
+        assert_ne!(second_reply["session_id"], mcp_build_id.as_str());
+        let switched_back = call_tool(
+            &client,
+            &url,
+            &transport_session,
+            24,
+            "join_session",
+            json!({"session_id": mcp_build_id}),
+        )
+        .await;
+        assert!(!tool_error(&switched_back));
 
         let mcp_build = coordinator.lookup(&mcp_build_id).unwrap();
         let invalid_subagent_args = call_tool(
@@ -1474,7 +1469,9 @@ mod tests {
             json!({"session_id": browser_build.id()}),
         )
         .await;
-        assert!(tool_error(&another));
+        assert!(!tool_error(&another));
+        let another_reply: Value = serde_json::from_str(result_content(&another)).unwrap();
+        assert_eq!(another_reply["session_id"], browser_build.id());
 
         let browser_join_transport = initialize(&client, &url).await;
         let browser_join = call_tool(
@@ -1547,7 +1544,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_create_and_join_have_one_binding_winner_without_orphan_builds() {
+    async fn concurrent_create_and_join_both_create_or_switch_builds() {
         let coordinator = test_coordinator();
         let target = coordinator.create(World::new()).unwrap();
         let (url, server) = start_server(coordinator.clone(), McpServerConfig::default()).await;
@@ -1572,9 +1569,9 @@ mod tests {
                 json!({"session_id": target.id()})
             )
         );
-        assert_ne!(tool_error(&created), tool_error(&joined));
-        let expected_builds = if tool_error(&created) { 1 } else { 2 };
-        assert_eq!(coordinator.registry().len().unwrap(), expected_builds);
+        assert!(!tool_error(&created));
+        assert!(!tool_error(&joined));
+        assert_eq!(coordinator.registry().len().unwrap(), 2);
         server.abort();
     }
 

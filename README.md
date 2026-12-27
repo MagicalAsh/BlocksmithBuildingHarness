@@ -204,7 +204,16 @@ To run it alongside the browser server, build both features and pass both flags,
 cargo run --features 'web,mcp' -- --web --mcp
 ```
 
-In VS Code, open **Chat: Open Customizations**, choose **MCP Servers**, select **Add Server**, choose **HTTP**, and enter `http://127.0.0.1:8081/mcp` with a server name. The same endpoint can be configured through the VS Code MCP Servers UI. After connecting, call `create_build_session` to create a build or `join_session` with a saved session ID. Browser-created sessions can be joined from MCP, and MCP-created sessions can be opened in the browser in the same process. A newly connected MCP transport must call `join_session` again; a transport remains bound to one build and cannot switch builds.
+In VS Code, open **Chat: Open Customizations**, choose **MCP Servers**,
+select **Add Server**, choose **HTTP**, and enter
+`http://127.0.0.1:8081/mcp` with a server name. The same endpoint can be
+configured through the VS Code MCP Servers UI. After connecting, call
+`create_build_session` to create a build or `join_session` with a saved
+session ID. Browser-created sessions can be joined from MCP, and
+MCP-created sessions can be opened in the browser in the same process. A
+newly connected MCP transport must call either tool before using build
+tools, and can call either tool again later to create a new session or
+switch to another session.
 
 Builds are in-memory and isolated per build ID. They expire after 30 minutes without explicit create/join or successful tool activity by default; MCP initialization and tool discovery do not refresh build activity. MCP transports independently expire after 30 minutes idle, with a default maximum of 128 concurrent transport sessions. Build limits remain 32 sessions and 4 browser agents per build by default. Override build limits with `WEB_SESSION_IDLE_SECS`, `WEB_MAX_SESSIONS`, and `WEB_MAX_AGENTS_PER_SESSION`; MCP transport limits can be changed with `MCP_SESSION_IDLE_SECS` and `MCP_MAX_TRANSPORT_SESSIONS`. The default MCP request-body limit is 1 MiB.
 
