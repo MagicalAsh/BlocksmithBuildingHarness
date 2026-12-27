@@ -242,6 +242,7 @@
   let capabilitySequence = 0;
   let capabilityTimer = 0;
   let agentRunning = false;
+  let agentReadOnly = false;
   let latestLayerState = null;
   let latestLayerStateSignature = '';
   let layerMutationBusy = false;
@@ -255,7 +256,7 @@
 
   function updateSendButton() {
     sendButton.disabled = sessionPending || sessionExpired || runStopping || promptBusy
-      || (Boolean(agentId) && !agentRunning);
+      || agentReadOnly || (Boolean(agentId) && !agentRunning);
   }
 
   function updateSessionControls() {
@@ -474,6 +475,11 @@
     const hasSchematic = Boolean(file);
     schematicSelection.hidden = !hasSchematic;
     schematicName.textContent = file ? file.name : '';
+    if (agentReadOnly) {
+      promptLabel.textContent = 'SUBAGENT (VIEW ONLY)';
+      promptBox.placeholder = 'Viewing a subagent run. Feedback is disabled.';
+      return;
+    }
     promptLabel.textContent = hasSchematic ? 'DESCRIBE YOUR COMPLETION' : 'DESCRIBE YOUR BUILD';
     promptBox.placeholder = hasSchematic
       ? 'Extend the uploaded build with a matching entrance and roof...'
@@ -481,7 +487,7 @@
   }
 
   function updateSchematicControls() {
-    const disabled = sessionPending || sessionExpired || Boolean(agentId) || promptBusy;
+    const disabled = sessionPending || sessionExpired || agentReadOnly || Boolean(agentId) || promptBusy;
     uploadSchematic.disabled = disabled;
     clearSchematic.disabled = disabled;
   }
@@ -1371,19 +1377,29 @@
     const agentYielded = state.phase === 'yielded';
     const agentBusy = state.phase === 'running' || state.phase === 'starting';
     agentRunning = agentBusy || agentYielded;
+    agentReadOnly = state.read_only === true;
+    promptBox.disabled = agentReadOnly;
     updateSchematicControls();
-    stopButton.hidden = !agentBusy && !runStopping;
+    stopButton.hidden = agentReadOnly || (!agentBusy && !runStopping);
     uploadSchematic.hidden = Boolean(agentId);
-    stopButton.disabled = runStopping || stopBusy;
+    stopButton.disabled = agentReadOnly || runStopping || stopBusy;
     stopButton.textContent = runStopping ? 'Stopping…' : 'Stop agent';
     updateSendButton();
     phasePill.className = `phase-pill ${state.phase}`;
     const labels = { idle: 'Waiting', starting: 'Starting', running: question ? 'Feedback needed' : 'Building', yielded: 'Paused · awaiting input', stopping: 'Stopping', stopped: 'Stopped', completed: 'Complete', error: 'Needs attention' };
     const dot = document.createElement('i');
     phasePill.replaceChildren(dot, document.createTextNode(` ${labels[state.phase] || state.phase}`));
-    promptLabel.textContent = question ? 'YOUR FEEDBACK'
-      : agentYielded ? 'YOUR RESPONSE TO CONTINUE'
-      : schematicFile.files && schematicFile.files.length ? 'DESCRIBE YOUR COMPLETION' : 'DESCRIBE YOUR BUILD';
+    if (agentReadOnly) {
+      promptLabel.textContent = 'SUBAGENT (VIEW ONLY)';
+      promptBox.placeholder = 'Viewing a subagent run. Feedback is disabled.';
+    } else {
+      promptLabel.textContent = question ? 'YOUR FEEDBACK'
+        : agentYielded ? 'YOUR RESPONSE TO CONTINUE'
+        : schematicFile.files && schematicFile.files.length ? 'DESCRIBE YOUR COMPLETION' : 'DESCRIBE YOUR BUILD';
+      promptBox.placeholder = schematicFile.files && schematicFile.files.length
+        ? 'Extend the uploaded build with a matching entrance and roof...'
+        : 'A cozy hillside cabin with a stone chimney...';
+    }
     sendLabel.textContent = question ? 'Send feedback'
       : agentYielded ? 'Continue agent' : agentRunning ? 'Send direction'
         : agentId ? 'Agent finished' : !sessionId && inputTabs[0].getAttribute('aria-selected') === 'true'
@@ -1718,7 +1734,7 @@
 
   form.addEventListener('submit', async event => {
     event.preventDefault();
-    if (sessionPending || sessionExpired || promptBusy || runStopping || (agentId && !agentRunning)) return;
+    if (sessionPending || sessionExpired || promptBusy || runStopping || agentReadOnly || (agentId && !agentRunning)) return;
     formError.textContent = '';
     const prompt = promptBox.value.trim();
     if (!prompt) {
@@ -1800,7 +1816,7 @@
       if (starting) {
         const record = getSessionRecord(id);
         if (!record.agents.some(agent => agent.agent_id === body.agent_id)) {
-          record.agents.push({ agent_id: body.agent_id, phase: 'starting', error: null });
+          record.agents.push({ agent_id: body.agent_id, phase: 'starting', error: null, read_only: false });
         }
         record.loaded = true;
         renderAgentSelector();
@@ -1822,7 +1838,7 @@
   });
 
   stopButton.addEventListener('click', async () => {
-    if (!sessionId || !agentId || sessionExpired || stopBusy || runStopping) return;
+    if (!sessionId || !agentId || sessionExpired || agentReadOnly || stopBusy || runStopping) return;
     stopBusy = true;
     stopButton.disabled = true;
     formError.textContent = '';

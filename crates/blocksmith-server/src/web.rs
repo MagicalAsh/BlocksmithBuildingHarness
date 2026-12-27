@@ -220,7 +220,8 @@ impl Default for UiData {
     }
 }
 
-struct WebIo {
+pub(crate) struct WebIo {
+    read_only: bool,
     lifecycle: Mutex<()>,
     data: Mutex<UiData>,
     directions: Mutex<VecDeque<String>>,
@@ -285,7 +286,16 @@ impl WebIo {
     }
 
     fn with_resources(resources: Arc<RenderResources>) -> Self {
+        Self::with_resources_mode(resources, false)
+    }
+
+    pub(crate) fn for_subagent(resources: Arc<RenderResources>) -> Self {
+        Self::with_resources_mode(resources, true)
+    }
+
+    fn with_resources_mode(resources: Arc<RenderResources>, read_only: bool) -> Self {
         Self {
+            read_only,
             lifecycle: Mutex::new(()),
             data: Mutex::new(UiData::default()),
             directions: Mutex::new(VecDeque::new()),
@@ -326,7 +336,11 @@ impl WebIo {
             .clear();
     }
 
-    fn record(&self, kind: &str, message: impl AsRef<str>, changes_world: bool) {
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub(crate) fn record(&self, kind: &str, message: impl AsRef<str>, changes_world: bool) {
         self.record_with_positions(kind, message, changes_world, None);
     }
 
@@ -337,7 +351,7 @@ impl WebIo {
             .take();
     }
 
-    fn set_agent_record(&self, record: &Arc<AgentRecord>) {
+    pub(crate) fn set_agent_record(&self, record: &Arc<AgentRecord>) {
         *self
             .agent_record
             .lock()
@@ -482,7 +496,7 @@ impl WebIo {
         }
     }
 
-    fn set_phase(&self, phase: &str, error: Option<String>) {
+    pub(crate) fn set_phase(&self, phase: &str, error: Option<String>) {
         let mut data = self.data.lock().unwrap_or_else(PoisonError::into_inner);
         data.phase = phase.to_string();
         data.error = error;
@@ -2401,6 +2415,13 @@ fn resolve_agent(
         .unwrap_or_else(PoisonError::into_inner)
         .get(agent)
         .cloned()
+        .or_else(|| {
+            build
+                .build
+                .runtime()
+                .agent(agent)
+                .and_then(|record| record.web_io())
+        })
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "agent not found".into()))?;
     Ok((handle, build, io))
 }
@@ -2500,6 +2521,7 @@ struct AgentSummary {
     agent_id: String,
     phase: String,
     error: Option<String>,
+    read_only: bool,
 }
 
 async fn session_state(
@@ -2516,7 +2538,7 @@ async fn session_state(
             world.saved_schematic_summaries(),
         )
     };
-    let agents = build
+    let mut agents: Vec<AgentSummary> = build
         .agents
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -2527,9 +2549,25 @@ async fn session_state(
                 agent_id: id.clone(),
                 phase: data.phase,
                 error: data.error,
+                read_only: io.is_read_only(),
             }
         })
         .collect();
+    for record in build.build.runtime().agents() {
+        let Some(io) = record.web_io() else {
+            continue;
+        };
+        if agents.iter().any(|item| item.agent_id == record.id()) {
+            continue;
+        }
+        let data = io.snapshot();
+        agents.push(AgentSummary {
+            agent_id: record.id().to_owned(),
+            phase: data.phase,
+            error: data.error,
+            read_only: io.is_read_only(),
+        });
+    }
     Ok(Json(SessionStateResponse {
         session_id: id,
         revision,
@@ -2692,6 +2730,7 @@ struct AgentEventsResponse {
     directions: Vec<String>,
     usage: UsageTotals,
     events: Vec<UiEvent>,
+    read_only: bool,
 }
 
 async fn agent_events(
@@ -2714,6 +2753,7 @@ async fn agent_events(
         directions,
         usage: data.usage,
         events: data.events.into_iter().collect(),
+        read_only: io.is_read_only(),
     }))
 }
 
@@ -2747,6 +2787,12 @@ async fn agent_prompt(
     validate_max_turns(request.max_turns.clone())
         .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
     let (handle, build, io) = resolve_agent(&state, &session, &agent)?;
+    if io.is_read_only() {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "subagents are view-only in the web UI".into(),
+        ));
+    }
     let _lifecycle = io.lifecycle.lock().unwrap_or_else(PoisonError::into_inner);
     let record = build
         .build
@@ -2792,6 +2838,12 @@ async fn agent_stop(
 ) -> Result<(StatusCode, Json<StopResponse>), ApiError> {
     require_web_request_header(&headers)?;
     let (handle, build, io) = resolve_agent(&state, &session, &agent)?;
+    if io.is_read_only() {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "subagents are view-only in the web UI".into(),
+        ));
+    }
     let _lifecycle = io.lifecycle.lock().unwrap_or_else(PoisonError::into_inner);
     let record = build
         .build
@@ -3582,6 +3634,72 @@ mod tests {
         ));
         run.finish(AgentStatus::Stopped);
         tokio::fs::remove_dir(&output_root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn subagent_observers_are_listed_read_only_and_reject_interaction() {
+        let state = test_state();
+        let Json(created) = create_session(State(state.clone())).await.unwrap();
+        let (_, build) = resolve_session(&state, &created.session_id).unwrap();
+        let web_io = Arc::new(WebIo::for_subagent(Arc::new(RenderResources::new())));
+        let io: Arc<dyn HarnessIo> = web_io.clone();
+        let run = build.build.runtime().reserve_agent(io).unwrap();
+        let record = run.record().clone();
+        web_io.set_agent_record(&record);
+        record.set_web_io(web_io.clone());
+        web_io.set_phase("running", None);
+        web_io.record("user", "build a cabin", false);
+        run.mark_running();
+
+        let Json(summary) =
+            session_state(State(state.clone()), AxumPath(created.session_id.clone()))
+                .await
+                .unwrap();
+        assert_eq!(summary.agents.len(), 1);
+        assert_eq!(summary.agents[0].agent_id, record.id());
+        assert_eq!(summary.agents[0].phase, "running");
+        assert!(summary.agents[0].read_only);
+
+        let Json(events) = agent_events(
+            State(state.clone()),
+            AxumPath((created.session_id.clone(), record.id().to_owned())),
+        )
+        .await
+        .unwrap();
+        assert!(events.read_only);
+        assert_eq!(events.phase, "running");
+
+        let Err(prompt_error) = agent_prompt(
+            State(state.clone()),
+            AxumPath((created.session_id.clone(), record.id().to_owned())),
+            Json(PromptRequest {
+                prompt: "change it".into(),
+                thinking_effort: ThinkingEffort::default(),
+                model: None,
+                temperature: None,
+                max_turns: None,
+            }),
+        )
+        .await
+        else {
+            panic!("prompt should be rejected for a read-only subagent");
+        };
+        assert_eq!(prompt_error.0, StatusCode::FORBIDDEN);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-requested-with",
+            HeaderValue::from_static("MinecraftBuildHarness"),
+        );
+        let stop_error = agent_stop(
+            State(state),
+            AxumPath((created.session_id, record.id().to_owned())),
+            headers,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(stop_error.0, StatusCode::FORBIDDEN);
+        run.finish(AgentStatus::Stopped);
     }
 
     #[tokio::test]

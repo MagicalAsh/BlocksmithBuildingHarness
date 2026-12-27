@@ -26,6 +26,8 @@ pub struct AgentRecord {
     registry: SessionRegistry,
     lease: Mutex<Option<AgentLease>>,
     status: Mutex<AgentStatus>,
+    #[cfg(feature = "web")]
+    web_io: Mutex<Option<Arc<crate::web::WebIo>>>,
 }
 
 impl AgentRecord {
@@ -43,6 +45,19 @@ impl AgentRecord {
 
     pub fn output_path(&self) -> &Path {
         &self.output_path
+    }
+
+    #[cfg(feature = "web")]
+    pub(crate) fn set_web_io(&self, io: Arc<crate::web::WebIo>) {
+        *self.web_io.lock().unwrap_or_else(PoisonError::into_inner) = Some(io);
+    }
+
+    #[cfg(feature = "web")]
+    pub(crate) fn web_io(&self) -> Option<Arc<crate::web::WebIo>> {
+        self.web_io
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     pub fn status(&self) -> AgentStatus {
@@ -139,6 +154,8 @@ impl BuildRuntime {
             registry: self.registry.clone(),
             lease: Mutex::new(Some(lease)),
             status: Mutex::new(AgentStatus::Starting),
+            #[cfg(feature = "web")]
+            web_io: Mutex::new(None),
         });
         agents.insert(id, record.clone());
         Ok(RunningAgent {

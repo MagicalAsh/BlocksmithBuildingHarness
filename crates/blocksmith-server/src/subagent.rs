@@ -12,6 +12,7 @@ use blocksmith_harness::session::{
 use blocksmith_harness::tools::{
     validate_building_region, BuildingSubagentRequest, BuildingSubagentSpawner, HarnessToolPolicy,
 };
+use blocksmith_world_manager::world::AffectedPositions;
 use rig::providers::openai::OpenAIConfig;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -107,10 +108,22 @@ impl SubagentRuntime {
             .reserve_agent(trait_io.clone())
             .map_err(|error| error.to_string())?;
         let record = run.record().clone();
+        #[cfg(all(feature = "render", feature = "web"))]
+        {
+            record.set_web_io(io.observer.clone());
+            io.observer.set_agent_record(&record);
+            io.observer.set_phase("running", None);
+            io.observer.record("user", &request.prompt, false);
+        }
         let path = record.output_path().to_path_buf();
         if let Some(parent) = path.parent() {
             if let Err(error) = tokio::fs::create_dir_all(parent).await {
                 let error = format!("cannot create subagent output directory: {error}");
+                #[cfg(all(feature = "render", feature = "web"))]
+                {
+                    io.observer.set_phase("error", Some(error.clone()));
+                    io.observer.record("error", &error, false);
+                }
                 run.finish(AgentStatus::Failed(error.clone()));
                 return Err(error);
             }
@@ -154,6 +167,8 @@ impl SubagentRuntime {
                 let message = io
                     .finish_message()
                     .unwrap_or_else(|| "The building subagent finished.".to_string());
+                #[cfg(all(feature = "render", feature = "web"))]
+                io.observer.set_phase("completed", None);
                 run.finish(AgentStatus::Completed(actual));
                 Ok(json!({
                     "agent_id": id,
@@ -163,6 +178,11 @@ impl SubagentRuntime {
             }
             Err(error) => {
                 let error = error.to_string();
+                #[cfg(all(feature = "render", feature = "web"))]
+                {
+                    io.observer.set_phase("error", Some(error.clone()));
+                    io.observer.record("error", &error, false);
+                }
                 run.finish(AgentStatus::Failed(error.clone()));
                 Err(error)
             }
@@ -218,16 +238,20 @@ struct SubagentIo {
     yield_message: Mutex<Option<String>>,
     #[cfg(all(feature = "render", feature = "web"))]
     resources: Arc<RenderResources>,
+    #[cfg(all(feature = "render", feature = "web"))]
+    observer: Arc<crate::web::WebIo>,
 }
 
 impl SubagentIo {
     #[cfg(all(feature = "render", feature = "web"))]
     fn new(resources: Arc<RenderResources>) -> Self {
+        let observer = Arc::new(crate::web::WebIo::for_subagent(resources.clone()));
         Self {
             cancellation: SessionCancellation::default(),
             yield_signal: Notify::new(),
             yield_message: Mutex::new(None),
             resources,
+            observer,
         }
     }
 
@@ -264,9 +288,53 @@ impl HarnessIo for SubagentIo {
         Some(self.resources.render_lock.clone())
     }
 
-    fn on_tool_call(&self, _tool: &str, _args: &Value) {}
-    fn on_tool_result(&self, _tool: &str, _result: &Value) {}
-    fn on_assistant_text(&self, _text: &str) {}
+    fn on_tool_call(&self, tool: &str, args: &Value) {
+        #[cfg(all(feature = "render", feature = "web"))]
+        self.observer.on_tool_call(tool, args);
+    }
+
+    fn on_tool_result(&self, tool: &str, result: &Value) {
+        #[cfg(all(feature = "render", feature = "web"))]
+        self.observer.on_tool_result(tool, result);
+    }
+
+    fn affected_positions_limit(&self) -> Option<usize> {
+        #[cfg(all(feature = "render", feature = "web"))]
+        return self.observer.affected_positions_limit();
+        #[cfg(not(all(feature = "render", feature = "web")))]
+        None
+    }
+
+    fn on_tool_result_with_positions(
+        &self,
+        tool: &str,
+        result: &Value,
+        affected: Option<AffectedPositions>,
+    ) {
+        #[cfg(all(feature = "render", feature = "web"))]
+        self.observer
+            .on_tool_result_with_positions(tool, result, affected);
+    }
+
+    fn on_assistant_text(&self, text: &str) {
+        #[cfg(all(feature = "render", feature = "web"))]
+        self.observer.on_assistant_text(text);
+    }
+
+    fn on_reasoning_update(&self, turn: u64, part: usize, text: &str) {
+        #[cfg(all(feature = "render", feature = "web"))]
+        self.observer.on_reasoning_update(turn, part, text);
+    }
+
+    fn on_completion_usage(&self, usage: &rig::completion::Usage) {
+        #[cfg(all(feature = "render", feature = "web"))]
+        self.observer.on_completion_usage(usage);
+    }
+
+    fn on_reasoning_discard(&self, turn: u64) {
+        #[cfg(all(feature = "render", feature = "web"))]
+        self.observer.on_reasoning_discard(turn);
+    }
 
     fn read_line(&self, _prompt: &str) -> Option<String> {
         Some(String::new())
