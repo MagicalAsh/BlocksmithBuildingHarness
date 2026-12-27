@@ -14,6 +14,7 @@ use std::time::Duration;
 
 const DEFAULT_CONFIG_FILE: &str = "server.toml";
 const DEFAULT_MCP_MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
+pub const DEFAULT_MAX_UPLOAD_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionPolicy {
@@ -42,6 +43,7 @@ pub struct ServerPolicy {
     pub tool_max_width: usize,
     pub tool_max_height: usize,
     pub web_max_pixels: usize,
+    pub max_upload_bytes: usize,
     pub public_sessions: bool,
     pub sessions: SessionPolicy,
     pub mcp: McpPolicy,
@@ -146,6 +148,7 @@ impl Default for ServerPolicy {
             tool_max_width: 960,
             tool_max_height: 540,
             web_max_pixels: 786_432,
+            max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
             public_sessions: false,
             sessions: SessionPolicy {
                 max_sessions: 32,
@@ -211,12 +214,13 @@ impl ServerPolicy {
         mcp_listen_addr_override: Option<SocketAddr>,
     ) -> Result<Self, String> {
         let mut policy = Self::default();
-        if let Some(public_sessions) = file
-            .server
-            .as_ref()
-            .and_then(|server| server.public_sessions)
-        {
-            policy.public_sessions = public_sessions;
+        if let Some(server) = file.server.as_ref() {
+            if let Some(public_sessions) = server.public_sessions {
+                policy.public_sessions = public_sessions;
+            }
+            if let Some(max_upload_bytes) = server.max_upload_bytes {
+                policy.max_upload_bytes = max_upload_bytes;
+            }
         }
         if let Some(tools) = file.tools {
             if let Some(disabled) = tools.disabled {
@@ -282,6 +286,11 @@ impl ServerPolicy {
         apply_env_usize(
             &mut policy.sessions.max_sessions,
             "WEB_MAX_SESSIONS",
+            &environment,
+        )?;
+        apply_env_nonnegative_usize(
+            &mut policy.max_upload_bytes,
+            "WEB_MAX_UPLOAD_BYTES",
             &environment,
         )?;
         apply_env_usize(
@@ -416,6 +425,19 @@ fn apply_env_usize(
     Ok(())
 }
 
+fn apply_env_nonnegative_usize(
+    value: &mut usize,
+    key: &str,
+    environment: &impl Fn(&str) -> Option<String>,
+) -> Result<(), String> {
+    if let Some(raw) = environment(key) {
+        *value = raw
+            .parse::<usize>()
+            .map_err(|_| format!("{key} must be zero or a positive number"))?;
+    }
+    Ok(())
+}
+
 fn apply_env_duration(
     value: &mut Duration,
     key: &str,
@@ -450,6 +472,7 @@ struct FileSettings {
 struct ListenerSettings {
     web_enabled: Option<bool>,
     mcp_enabled: Option<bool>,
+    max_upload_bytes: Option<usize>,
     #[serde(alias = "publicSessions")]
     public_sessions: Option<bool>,
 }
@@ -631,16 +654,18 @@ mod tests {
     fn explicit_cli_and_environment_values_override_file_values_in_order() {
         let environment = HashMap::from([
             ("WEB_MAX_SESSIONS", "16"),
+            ("WEB_MAX_UPLOAD_BYTES", "0"),
             ("MCP_LISTEN_ADDR", "127.0.0.1:9090"),
             ("MCP_SESSION_IDLE_SECS", "60"),
         ]);
         let policy = resolve_toml(
-            "[sessions]\nmax_sessions = 8\nmax_agents_per_session = 2\n[mcp]\nlisten_addr = '127.0.0.1:8082'\nmax_transport_sessions = 10\nidle_timeout_secs = 120\n",
+            "[server]\nmax_upload_bytes = 4096\n[sessions]\nmax_sessions = 8\nmax_agents_per_session = 2\n[mcp]\nlisten_addr = '127.0.0.1:8082'\nmax_transport_sessions = 10\nidle_timeout_secs = 120\n",
             environment,
             Some("0.0.0.0:1234".parse().unwrap()),
         )
         .unwrap();
         assert_eq!(policy.sessions.max_sessions, 16);
+        assert_eq!(policy.max_upload_bytes, 0);
         assert_eq!(policy.sessions.max_agents_per_session, 2);
         assert_eq!(policy.mcp.listen_addr, "0.0.0.0:1234".parse().unwrap());
         assert_eq!(policy.mcp.max_transport_sessions, 10);
@@ -663,6 +688,22 @@ mod tests {
         assert!(policy.mcp.management_only);
         let policy = resolve_toml("[mcp]\nmanagementOnly = true\n", HashMap::new(), None).unwrap();
         assert!(policy.mcp.management_only);
+    }
+
+    #[test]
+    fn server_max_upload_bytes_is_parsed() {
+        let policy =
+            resolve_toml("[server]\nmax_upload_bytes = 0\n", HashMap::new(), None).unwrap();
+        assert_eq!(policy.max_upload_bytes, 0);
+        let policy =
+            resolve_toml("[server]\nmax_upload_bytes = 1234\n", HashMap::new(), None).unwrap();
+        assert_eq!(policy.max_upload_bytes, 1234);
+        let policy = resolve_toml("", HashMap::new(), None).unwrap();
+        assert_eq!(policy.max_upload_bytes, DEFAULT_MAX_UPLOAD_BYTES);
+        let environment = HashMap::from([("WEB_MAX_UPLOAD_BYTES", "not-a-number")]);
+        assert!(resolve_toml("", environment, None)
+            .unwrap_err()
+            .contains("WEB_MAX_UPLOAD_BYTES"));
     }
 
     #[test]

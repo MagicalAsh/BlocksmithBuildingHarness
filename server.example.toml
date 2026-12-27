@@ -7,6 +7,9 @@
 web_enabled = false
 # Start the MCP endpoint when this build includes the `mcp` feature.
 mcp_enabled = false
+# Maximum schematic upload size accepted by the browser interface, in bytes.
+# Set to 0 to disable schematic uploads and hide the upload control.
+max_upload_bytes = 1048576
 # Expose all active build sessions to the browser interface so users can open
 # sessions without knowing their IDs. For trusted internal deployments only.
 public_sessions = false

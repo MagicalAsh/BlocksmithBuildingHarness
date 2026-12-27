@@ -63,9 +63,7 @@ const MAX_AFFECTED_TOTAL: usize = 131_072;
 #[cfg(test)]
 const MAX_RENDER_PIXELS: u64 = 786_432;
 const MAX_RESOURCE_PACK_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_COMPLETION_SCHEMATIC_BYTES: usize = 16 * 1024 * 1024;
-const MAX_COMPLETION_BODY_BYTES: usize =
-    MAX_COMPLETION_SCHEMATIC_BYTES + MAX_PROMPT_BYTES + 64 * 1024;
+const COMPLETION_BODY_OVERHEAD_BYTES: usize = MAX_PROMPT_BYTES + 64 * 1024;
 const COMPLETION_IMAGE_WIDTH: u32 = 1024;
 const COMPLETION_IMAGE_HEIGHT: u32 = 768;
 const CAMERA_VERTICAL_FOV_RADIANS: f64 = std::f64::consts::FRAC_PI_4;
@@ -1079,6 +1077,12 @@ where
 }
 
 fn router(state: WebState) -> Router {
+    let max_upload_bytes = state.0.coordinator.policy().max_upload_bytes;
+    let upload_body_limit = if max_upload_bytes == 0 {
+        crate::config::DEFAULT_MAX_UPLOAD_BYTES
+    } else {
+        max_upload_bytes
+    };
     Router::new()
         .route("/", get(index))
         .route("/app.css", get(stylesheet))
@@ -1118,12 +1122,13 @@ fn router(state: WebState) -> Router {
         )
         .route(
             "/api/sessions/{session}/completion",
-            post(session_completion).layer(DefaultBodyLimit::max(MAX_COMPLETION_BODY_BYTES)),
+            post(session_completion).layer(DefaultBodyLimit::max(
+                upload_body_limit.saturating_add(COMPLETION_BODY_OVERHEAD_BYTES),
+            )),
         )
         .route(
             "/api/schematic-preview",
-            post(schematic_preview_handler)
-                .layer(DefaultBodyLimit::max(MAX_COMPLETION_SCHEMATIC_BYTES)),
+            post(schematic_preview_handler).layer(DefaultBodyLimit::max(upload_body_limit)),
         )
         .route(
             "/api/resource-pack",
@@ -1421,7 +1426,10 @@ fn resolve_max_turns(max_turns: Option<Value>, configured: usize) -> Result<usiz
     Ok(validate_max_turns(max_turns)?.unwrap_or(configured))
 }
 
-async fn parse_completion_request(mut multipart: Multipart) -> Result<CompletionRequest, ApiError> {
+async fn parse_completion_request(
+    mut multipart: Multipart,
+    max_upload_bytes: usize,
+) -> Result<CompletionRequest, ApiError> {
     let mut prompt = None;
     let mut thinking_effort = None;
     let mut model = None;
@@ -1467,13 +1475,8 @@ async fn parse_completion_request(mut multipart: Multipart) -> Result<Completion
                         format!("could not read schematic upload: {error}"),
                     )
                 })? {
-                    if bytes.len().saturating_add(chunk.len()) > MAX_COMPLETION_SCHEMATIC_BYTES {
-                        return Err(ApiError(
-                            StatusCode::PAYLOAD_TOO_LARGE,
-                            format!(
-                                "schematic upload must be at most {MAX_COMPLETION_SCHEMATIC_BYTES} bytes"
-                            ),
-                        ));
+                    if bytes.len().saturating_add(chunk.len()) > max_upload_bytes {
+                        return Err(schematic_upload_limit_error(max_upload_bytes));
                     }
                     bytes.extend_from_slice(&chunk);
                 }
@@ -1609,6 +1612,20 @@ async fn parse_completion_request(mut multipart: Multipart) -> Result<Completion
             )
         })?,
     })
+}
+
+fn schematic_upload_limit_error(max_upload_bytes: usize) -> ApiError {
+    if max_upload_bytes == 0 {
+        ApiError(
+            StatusCode::FORBIDDEN,
+            "schematic uploads are disabled".to_string(),
+        )
+    } else {
+        ApiError(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("schematic upload must be at most {max_upload_bytes} bytes"),
+        )
+    }
 }
 
 fn validate_completion_image_support(model: &str, support: Option<bool>) -> Result<(), String> {
@@ -1993,6 +2010,10 @@ async fn schematic_preview_handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<SchematicPreviewResponse>, ApiError> {
+    let max_upload_bytes = state.0.coordinator.policy().max_upload_bytes;
+    if max_upload_bytes == 0 {
+        return Err(schematic_upload_limit_error(0));
+    }
     if headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
@@ -2009,11 +2030,8 @@ async fn schematic_preview_handler(
             "schematic upload is empty".to_string(),
         ));
     }
-    if body.len() > MAX_COMPLETION_SCHEMATIC_BYTES {
-        return Err(ApiError(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            format!("schematic upload must be at most {MAX_COMPLETION_SCHEMATIC_BYTES} bytes"),
-        ));
+    if body.len() > max_upload_bytes {
+        return Err(schematic_upload_limit_error(max_upload_bytes));
     }
 
     let schematics_dir = state.0.schematics_dir.clone();
@@ -2144,7 +2162,11 @@ async fn completion_handler(
     State(state): State<WebState>,
     multipart: Multipart,
 ) -> Result<Json<PromptResponse>, ApiError> {
-    let request = parse_completion_request(multipart).await?;
+    let max_upload_bytes = state.0.coordinator.policy().max_upload_bytes;
+    if max_upload_bytes == 0 {
+        return Err(schematic_upload_limit_error(0));
+    }
+    let request = parse_completion_request(multipart, max_upload_bytes).await?;
     let prompt = validate_prompt(&request.prompt)
         .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
     let max_turns = resolve_max_turns(request.max_turns.clone(), state.0.max_turns)
@@ -2507,6 +2529,7 @@ async fn join_session(
 #[derive(Serialize)]
 struct SessionStateResponse {
     session_id: String,
+    max_upload_bytes: usize,
     revision: u64,
     block_count: usize,
     download_ready: bool,
@@ -2528,6 +2551,7 @@ async fn session_state(
     State(state): State<WebState>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<SessionStateResponse>, ApiError> {
+    let max_upload_bytes = state.0.coordinator.policy().max_upload_bytes;
     let (handle, build) = resolve_session(&state, &id)?;
     let (revision, block_count, layers, saved_builds) = {
         let world = handle.lock_world()?;
@@ -2570,6 +2594,7 @@ async fn session_state(
     }
     Ok(Json(SessionStateResponse {
         session_id: id,
+        max_upload_bytes,
         revision,
         block_count,
         download_ready: download_ready(block_count),
@@ -2894,8 +2919,12 @@ async fn session_completion(
     AxumPath(id): AxumPath<String>,
     multipart: Multipart,
 ) -> Result<Json<AgentIdResponse>, ApiError> {
+    let max_upload_bytes = state.0.coordinator.policy().max_upload_bytes;
+    if max_upload_bytes == 0 {
+        return Err(schematic_upload_limit_error(0));
+    }
     let (handle, build) = resolve_session(&state, &id)?;
-    let request = parse_completion_request(multipart).await?;
+    let request = parse_completion_request(multipart, max_upload_bytes).await?;
     let prompt = validate_prompt(&request.prompt)
         .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
     validate_max_turns(request.max_turns.clone())
@@ -3223,7 +3252,7 @@ mod tests {
             .body(axum::body::Body::from(body))
             .unwrap();
         let multipart = Multipart::from_request(request, &()).await.unwrap();
-        parse_completion_request(multipart).await
+        parse_completion_request(multipart, crate::config::DEFAULT_MAX_UPLOAD_BYTES).await
     }
 
     fn read_downloaded_blocks(bytes: &[u8]) -> Vec<([i32; 3], String)> {
@@ -4955,6 +4984,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn schematic_uploads_can_be_disabled_or_capped() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+
+        let mut policy = crate::config::ServerPolicy::default();
+        policy.max_upload_bytes = 0;
+        let coordinator = ServerCoordinator::from_policy(policy).unwrap();
+        let state = test_state_with_coordinator(None, coordinator);
+        let Json(created) = create_session(State(state.clone())).await.unwrap();
+        let Json(summary) =
+            session_state(State(state.clone()), AxumPath(created.session_id.clone()))
+                .await
+                .unwrap();
+        assert_eq!(summary.max_upload_bytes, 0);
+        let error = match schematic_preview_handler(
+            State(state.clone()),
+            headers.clone(),
+            Bytes::from_static(&[0]),
+        )
+        .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("disabled uploads must be rejected"),
+        };
+        assert_eq!(error.0, StatusCode::FORBIDDEN);
+        assert!(error.1.contains("disabled"));
+
+        let mut policy = crate::config::ServerPolicy::default();
+        policy.max_upload_bytes = 4;
+        let coordinator = ServerCoordinator::from_policy(policy).unwrap();
+        let state = test_state_with_coordinator(None, coordinator);
+        let error = match schematic_preview_handler(
+            State(state.clone()),
+            headers.clone(),
+            Bytes::from_static(&[0; 5]),
+        )
+        .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("uploads above the cap must be rejected"),
+        };
+        assert_eq!(error.0, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(error.1.contains("4 bytes"));
+        let error =
+            match schematic_preview_handler(State(state), headers, Bytes::from_static(&[0; 4]))
+                .await
+            {
+                Err(error) => error,
+                Ok(_) => panic!("malformed uploads must be rejected"),
+            };
+        assert_eq!(error.0, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
     async fn schematic_preview_enforces_the_upload_size_limit() {
         let state = test_state();
         let mut headers = HeaderMap::new();
@@ -4966,7 +5052,7 @@ mod tests {
         let error = match schematic_preview_handler(
             State(state),
             headers,
-            Bytes::from(vec![0; MAX_COMPLETION_SCHEMATIC_BYTES + 1]),
+            Bytes::from(vec![0; crate::config::DEFAULT_MAX_UPLOAD_BYTES + 1]),
         )
         .await
         {

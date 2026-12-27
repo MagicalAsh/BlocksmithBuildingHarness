@@ -59,6 +59,7 @@
   let publicSessionsEnabled = false;
   let publicSessionsChecked = false;
   let publicSessionsBusy = false;
+  let maxUploadBytes = 1024 * 1024;
   let sessionId = '';
   let agentId = '';
   let sessionGeneration = 0;
@@ -468,6 +469,26 @@
         renderLayers(latestLayerState, true, statusText, statusError);
       }
     }
+  }
+
+  function uploadLimitLabel() {
+    if (maxUploadBytes % (1024 * 1024) === 0) return `${maxUploadBytes / (1024 * 1024)} MiB`;
+    if (maxUploadBytes % 1024 === 0) return `${maxUploadBytes / 1024} KiB`;
+    return `${maxUploadBytes} bytes`;
+  }
+
+  function uploadLimitMessage() {
+    return maxUploadBytes === 0
+      ? 'Schematic uploads are disabled.'
+      : `The schematic file must be at most ${uploadLimitLabel()}.`;
+  }
+
+  function updateUploadVisibility() {
+    const uploadsDisabled = maxUploadBytes === 0;
+    uploadSchematic.hidden = uploadsDisabled || Boolean(agentId);
+    uploadSchematic.setAttribute('aria-label', uploadsDisabled
+      ? 'Schematic uploads are disabled'
+      : `Upload a .litematic schematic, up to ${uploadLimitLabel()}`);
   }
 
   function updateSchematicSelection() {
@@ -963,8 +984,8 @@
       finishSchematicPreviewError(sequence, 'Choose a file with the .litematic extension.');
       return;
     }
-    if (file.size > 16 * 1024 * 1024) {
-      finishSchematicPreviewError(sequence, 'The schematic file must be at most 16 MiB.');
+    if (maxUploadBytes === 0 || file.size > maxUploadBytes) {
+      finishSchematicPreviewError(sequence, uploadLimitMessage());
       return;
     }
 
@@ -1316,6 +1337,18 @@
   }
 
   function displaySessionState(state) {
+    if (Number.isSafeInteger(state.max_upload_bytes) && state.max_upload_bytes >= 0) {
+      if (state.max_upload_bytes !== maxUploadBytes) {
+        maxUploadBytes = state.max_upload_bytes;
+        if (maxUploadBytes === 0 && schematicFile.files && schematicFile.files.length) {
+          schematicFile.value = '';
+          updateSchematicSelection();
+          previewSchematic(null);
+        }
+        updateSchematicControls();
+      }
+      updateUploadVisibility();
+    }
     connection.classList.add('connected');
     connection.innerHTML = '<i></i> Connected';
     blockCount.textContent = state.block_count.toLocaleString();
@@ -1381,7 +1414,7 @@
     promptBox.disabled = agentReadOnly;
     updateSchematicControls();
     stopButton.hidden = agentReadOnly || (!agentBusy && !runStopping);
-    uploadSchematic.hidden = Boolean(agentId);
+    updateUploadVisibility();
     stopButton.disabled = agentReadOnly || runStopping || stopBusy;
     stopButton.textContent = runStopping ? 'Stopping…' : 'Stop agent';
     updateSendButton();
@@ -1758,8 +1791,8 @@
         uploadSchematic.focus();
         return;
       }
-      if (selectedSchematic.size > 16 * 1024 * 1024) {
-        formError.textContent = 'The schematic file must be at most 16 MiB.';
+      if (maxUploadBytes === 0 || selectedSchematic.size > maxUploadBytes) {
+        formError.textContent = uploadLimitMessage();
         activateInputTab(inputTabs[0]);
         uploadSchematic.focus();
         return;

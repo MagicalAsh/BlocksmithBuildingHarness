@@ -122,6 +122,10 @@ The file supports these settings (all values shown in the example are the defaul
   and `join_session`. Direct world-building and render tools stay hidden
   and are rejected if called. Defaults to `false`.
 - `server.web_enabled` and `server.mcp_enabled`: whether the respective listeners start from file configuration; both default to `false`.
+- `server.max_upload_bytes`: maximum schematic upload size for the
+  browser interface, in bytes. Defaults to `1048576` (1 MiB). Set to `0`
+  to disable schematic uploads; the upload button is hidden and uploads
+  are rejected.
 - `server.public_sessions`: when `true`, the browser interface lists every
   active session so users can open sessions without knowing their IDs.
   This is for trusted internal deployments. Defaults to `false`.
@@ -133,7 +137,14 @@ The file supports these settings (all values shown in the example are the defaul
   secret: restrict its filesystem permissions and do not commit it; the
   generated example contains no credentials.
 
-The existing environment overrides `WEB_MAX_SESSIONS`, `WEB_MAX_AGENTS_PER_SESSION`, `WEB_SESSION_IDLE_SECS`, `MCP_LISTEN_ADDR`, `MCP_MAX_TRANSPORT_SESSIONS`, and `MCP_SESSION_IDLE_SECS` take precedence over their corresponding file settings. Session and transport counts/timeouts, operation caps, and render caps must be positive. Increasing operation or render limits can increase server CPU, memory, or GPU usage.
+The existing environment overrides `WEB_MAX_SESSIONS`,
+`WEB_MAX_AGENTS_PER_SESSION`, `WEB_SESSION_IDLE_SECS`,
+`WEB_MAX_UPLOAD_BYTES`, `MCP_LISTEN_ADDR`, `MCP_MAX_TRANSPORT_SESSIONS`,
+and `MCP_SESSION_IDLE_SECS` take precedence over their corresponding file
+settings. Session and transport counts/timeouts, operation caps, and
+render caps must be positive; `WEB_MAX_UPLOAD_BYTES` may be zero to disable
+uploads. Increasing operation, render, or upload limits can increase
+server CPU, memory, or GPU usage.
 
 ## Browser interface
 
@@ -171,13 +182,29 @@ Enter a prompt to start an agent in a new build session automatically, or join a
 
 Manage agents from multiple sessions with the selector: choosing an agent in another session joins that build and loads its conversation, while agents in the background continue running. Start multiple agents in one session to work on its shared world; each has separate feedback, queued directions, usage, errors, and stop control, and switching sessions does not reset or stop them. Tool calls serialize within a session, but its selected active layer and undo history are shared: another agent may change the layer or undo an edit. Separate sessions have separate harnesses and worlds. Model and thinking settings apply to each new agent. Model suggestions may not be available from every provider, but you can enter a model ID manually or leave the field blank to use `MODEL` from your environment.
 
-Session IDs identify builds, **not security boundaries**. The server binds to loopback only; there is no authentication or persistence. Do not expose it to untrusted networks. Defaults can be changed with `WEB_SESSION_IDLE_SECS` (1800), `WEB_MAX_SESSIONS` (32), and `WEB_MAX_AGENTS_PER_SESSION` (4); all must be positive integers.
+Session IDs identify builds, **not security boundaries**. The server binds
+to loopback only; there is no authentication or persistence. Do not
+expose it to untrusted networks. Defaults can be changed with
+`WEB_SESSION_IDLE_SECS` (1800), `WEB_MAX_SESSIONS` (32), and
+`WEB_MAX_AGENTS_PER_SESSION` (4); all must be positive integers.
+Schematic uploads default to a 1 MiB cap; set `server.max_upload_bytes`
+or `WEB_MAX_UPLOAD_BYTES` to another byte limit, or `0` to disable uploads
+and hide the upload button.
 
 Use the controls in the page to orbit (drag), pan (right-drag or Shift-drag), and zoom (scroll); focus the world view and use W/A/S/D to move, Shift to descend, and Space to ascend.
 
 ### Continue from a schematic or save a snapshot
 
-To extend an existing build, upload a `.litematic` file (up to 16 MiB) before starting an agent in a new or empty session, and describe the changes. An established or active session cannot be replaced by an upload. The file must contain blocks that fit within the harness's world bounds. The uploaded build is used as a read-only base, and downloaded snapshots include that base and the agents' additions. Continuing an uploaded build requires a model that accepts image input and a working graphics adapter on the server for the initial views.
+To extend an existing build, upload a `.litematic` file (up to the
+configured upload cap, 1 MiB by default) before starting an agent in a
+new or empty session, and describe the changes. When the cap is `0`,
+uploads are disabled and the upload button is hidden. An established or
+active session cannot be replaced by an upload. The file must contain
+blocks that fit within the harness's world bounds. The uploaded build is
+used as a read-only base, and downloaded snapshots include that base and
+the agents' additions. Continuing an uploaded build requires a model that
+accepts image input and a working graphics adapter on the server for the
+initial views.
 
 **Download current schematic** saves a snapshot of the selected session's current composite world, including a partial build. It is available while an agent is building, after it yields, after a stop, or after an error; downloading does not stop or complete an agent run. Respond to a yielded agent in the prompt box to start another turn set, or start a separate agent in the same session. Web builds do not write model-managed schematic files; download the snapshot to keep a copy.
 
