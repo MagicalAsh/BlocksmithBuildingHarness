@@ -3,7 +3,7 @@
 #[cfg(all(feature = "render", feature = "web"))]
 use crate::coordinator::RenderResources;
 use crate::coordinator::{BuildSession, ServerCoordinator};
-use crate::runtime::AgentStatus;
+use crate::runtime::{AgentRecord, AgentStatus, RunningAgent};
 use blocksmith_harness::io::{HarnessIo, IoFuture, SessionCancellation};
 use blocksmith_harness::session::{
     build_agent_for_session_with_tool_policy, run_session_with_completion, SessionConfig,
@@ -11,9 +11,11 @@ use blocksmith_harness::session::{
 };
 use blocksmith_harness::tools::{
     validate_building_region, BuildingSubagentRequest, BuildingSubagentSpawner, HarnessToolPolicy,
+    SharedWorld,
 };
 use blocksmith_world_manager::world::AffectedPositions;
 use rig::providers::openai::OpenAIConfig;
+use rig::Agent;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::Notify;
@@ -72,6 +74,44 @@ impl SubagentRuntime {
         self: &Arc<Self>,
         request: BuildingSubagentRequest,
     ) -> Result<Value, String> {
+        let started = self.start(request).await?;
+        started.finish().await
+    }
+
+    /// Starts a subagent job and returns its job id without waiting for it to
+    /// finish. Callers poll [`Self::job_status`] to observe progress.
+    pub async fn spawn_job(
+        self: &Arc<Self>,
+        request: BuildingSubagentRequest,
+    ) -> Result<Value, String> {
+        let started = self.start(request).await?;
+        let job_id = started.agent_id().to_owned();
+        tokio::spawn(async move {
+            let _ = started.finish().await;
+        });
+        Ok(json!({
+            "job_id": job_id,
+            "status": "running",
+        }))
+    }
+
+    pub fn job_status(&self, job_id: &str) -> Result<Value, String> {
+        self.build
+            .handle()
+            .record_activity()
+            .map_err(|error| error.to_string())?;
+        let record = self
+            .build
+            .runtime()
+            .agent(job_id)
+            .ok_or_else(|| format!("unknown subagent job id '{job_id}'"))?;
+        Ok(job_status_payload(&record))
+    }
+
+    async fn start(
+        self: &Arc<Self>,
+        request: BuildingSubagentRequest,
+    ) -> Result<StartedSubagent, String> {
         let world_policy = self.coordinator.policy().world_policy();
         validate_building_region(
             &request.region,
@@ -152,8 +192,52 @@ impl SubagentRuntime {
             max_rounds: self.max_rounds,
             export_path: path.to_string_lossy().into_owned(),
         };
-        let id = record.id().to_owned();
         run.mark_running();
+        Ok(StartedSubagent {
+            run,
+            record,
+            io,
+            agent,
+            world,
+            config,
+        })
+    }
+
+    fn subagent_tool_policy(self: &Arc<Self>, allow_subagents: bool) -> HarnessToolPolicy {
+        let spawner = allow_subagents.then(|| self.spawner());
+        let mut tool_policy = harness_tool_policy(&self.coordinator, spawner);
+        tool_policy
+            .disabled_tools
+            .insert("request_feedback".to_string());
+        tool_policy
+    }
+}
+
+struct StartedSubagent {
+    run: RunningAgent,
+    record: Arc<AgentRecord>,
+    io: Arc<SubagentIo>,
+    agent: Agent,
+    world: SharedWorld,
+    config: SessionConfig,
+}
+
+impl StartedSubagent {
+    fn agent_id(&self) -> &str {
+        self.record.id()
+    }
+
+    async fn finish(self) -> Result<Value, String> {
+        let StartedSubagent {
+            run,
+            record,
+            io,
+            agent,
+            world,
+            config,
+        } = self;
+        let id = record.id().to_owned();
+        let trait_io: Arc<dyn HarnessIo> = io.clone();
         let result = run_session_with_completion(
             &agent,
             &world,
@@ -167,6 +251,7 @@ impl SubagentRuntime {
                 let message = io
                     .finish_message()
                     .unwrap_or_else(|| "The building subagent finished.".to_string());
+                record.set_message(message.clone());
                 #[cfg(all(feature = "render", feature = "web"))]
                 io.observer.set_phase("completed", None);
                 run.finish(AgentStatus::Completed(actual));
@@ -188,15 +273,36 @@ impl SubagentRuntime {
             }
         }
     }
+}
 
-    fn subagent_tool_policy(self: &Arc<Self>, allow_subagents: bool) -> HarnessToolPolicy {
-        let spawner = allow_subagents.then(|| self.spawner());
-        let mut tool_policy = harness_tool_policy(&self.coordinator, spawner);
-        tool_policy
-            .disabled_tools
-            .insert("request_feedback".to_string());
-        tool_policy
+fn job_status_payload(record: &AgentRecord) -> Value {
+    let (status, done, output_path, error) = match record.status() {
+        AgentStatus::Starting => ("starting", false, None, None),
+        AgentStatus::Running => ("running", false, None, None),
+        AgentStatus::Completed(path) => (
+            "completed",
+            true,
+            Some(path.to_string_lossy().into_owned()),
+            None,
+        ),
+        AgentStatus::Failed(error) => ("failed", true, None, Some(error)),
+        AgentStatus::Stopped => ("stopped", true, None, None),
+    };
+    let mut payload = json!({
+        "job_id": record.id(),
+        "status": status,
+        "done": done,
+    });
+    if let Some(path) = output_path {
+        payload["output_path"] = json!(path);
     }
+    if let Some(error) = error {
+        payload["error"] = json!(error);
+    }
+    if let Some(message) = record.message() {
+        payload["message"] = json!(message);
+    }
+    payload
 }
 
 struct CoordinatorSubagentSpawner {
@@ -288,11 +394,13 @@ impl HarnessIo for SubagentIo {
         Some(self.resources.render_lock.clone())
     }
 
+    #[cfg_attr(not(all(feature = "render", feature = "web")), allow(unused_variables))]
     fn on_tool_call(&self, tool: &str, args: &Value) {
         #[cfg(all(feature = "render", feature = "web"))]
         self.observer.on_tool_call(tool, args);
     }
 
+    #[cfg_attr(not(all(feature = "render", feature = "web")), allow(unused_variables))]
     fn on_tool_result(&self, tool: &str, result: &Value) {
         #[cfg(all(feature = "render", feature = "web"))]
         self.observer.on_tool_result(tool, result);
@@ -305,6 +413,7 @@ impl HarnessIo for SubagentIo {
         None
     }
 
+    #[cfg_attr(not(all(feature = "render", feature = "web")), allow(unused_variables))]
     fn on_tool_result_with_positions(
         &self,
         tool: &str,
@@ -316,21 +425,25 @@ impl HarnessIo for SubagentIo {
             .on_tool_result_with_positions(tool, result, affected);
     }
 
+    #[cfg_attr(not(all(feature = "render", feature = "web")), allow(unused_variables))]
     fn on_assistant_text(&self, text: &str) {
         #[cfg(all(feature = "render", feature = "web"))]
         self.observer.on_assistant_text(text);
     }
 
+    #[cfg_attr(not(all(feature = "render", feature = "web")), allow(unused_variables))]
     fn on_reasoning_update(&self, turn: u64, part: usize, text: &str) {
         #[cfg(all(feature = "render", feature = "web"))]
         self.observer.on_reasoning_update(turn, part, text);
     }
 
+    #[cfg_attr(not(all(feature = "render", feature = "web")), allow(unused_variables))]
     fn on_completion_usage(&self, usage: &rig::completion::Usage) {
         #[cfg(all(feature = "render", feature = "web"))]
         self.observer.on_completion_usage(usage);
     }
 
+    #[cfg_attr(not(all(feature = "render", feature = "web")), allow(unused_variables))]
     fn on_reasoning_discard(&self, turn: u64) {
         #[cfg(all(feature = "render", feature = "web"))]
         self.observer.on_reasoning_discard(turn);
@@ -414,5 +527,54 @@ mod tests {
         assert!(prompt.contains("Build a watchtower."));
         assert!(prompt.contains("from_pos [-2, 0, 1] to_pos [4, 12, 8]"));
         assert!(prompt.contains("x[-2..=4], y[0..=12], z[1..=8]"));
+    }
+
+    #[test]
+    fn job_status_reports_agent_lifecycle_without_waiting() {
+        let coordinator = ServerCoordinator::from_policy(Default::default()).unwrap();
+        let build = coordinator.create(World::new()).unwrap();
+        let runtime = SubagentRuntime::new(
+            coordinator,
+            build.clone(),
+            "schematics",
+            DEFAULT_SUBAGENT_MAX_TURNS,
+            DEFAULT_SUBAGENT_MAX_ROUNDS,
+        );
+        assert!(runtime
+            .job_status("missing")
+            .unwrap_err()
+            .contains("unknown subagent job id 'missing'"));
+
+        let io: Arc<dyn HarnessIo> = Arc::new(blocksmith_harness::io::NullIo::default());
+        let run = build.runtime().reserve_agent(io).unwrap();
+        let record = run.record().clone();
+        let starting = runtime.job_status(record.id()).unwrap();
+        assert_eq!(starting["job_id"], record.id());
+        assert_eq!(starting["status"], "starting");
+        assert_eq!(starting["done"], false);
+
+        run.mark_running();
+        let running = runtime.job_status(record.id()).unwrap();
+        assert_eq!(running["status"], "running");
+        assert_eq!(running["done"], false);
+
+        record.set_message("built the watchtower");
+        let output = std::path::PathBuf::from("outputs/watchtower.litematic");
+        run.finish(AgentStatus::Completed(output.clone()));
+        let completed = runtime.job_status(record.id()).unwrap();
+        assert_eq!(completed["status"], "completed");
+        assert_eq!(completed["done"], true);
+        assert_eq!(completed["message"], "built the watchtower");
+        assert_eq!(completed["output_path"], output.to_string_lossy().as_ref());
+
+        let io: Arc<dyn HarnessIo> = Arc::new(blocksmith_harness::io::NullIo::default());
+        let run = build.runtime().reserve_agent(io).unwrap();
+        let failed_record = run.record().clone();
+        run.finish(AgentStatus::Failed("model error".into()));
+        let failed = runtime.job_status(failed_record.id()).unwrap();
+        assert_eq!(failed["status"], "failed");
+        assert_eq!(failed["done"], true);
+        assert_eq!(failed["error"], "model error");
+        assert!(failed.get("output_path").is_none());
     }
 }

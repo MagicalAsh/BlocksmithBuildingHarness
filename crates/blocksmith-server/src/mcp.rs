@@ -7,8 +7,7 @@ use axum::Router;
 #[cfg(feature = "render")]
 use base64::Engine as _;
 use blocksmith_harness::tools::{
-    building_subagent_description, building_subagent_schema, parse_building_subagent_request,
-    BUILDING_SUBAGENT_TOOL,
+    building_subagent_schema, parse_building_subagent_request, BUILDING_SUBAGENT_TOOL,
 };
 #[cfg(feature = "render")]
 use blocksmith_render::{render_to_png_with_pack, CameraSpec, RenderScene};
@@ -41,6 +40,11 @@ use tokio::sync::Mutex as AsyncMutex;
 const DEFAULT_TRANSPORT_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const DEFAULT_MAX_TRANSPORT_SESSIONS: usize = 128;
 const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
+const SUBAGENT_STATUS_TOOL: &str = "subagent_status";
+const MCP_BUILDING_SUBAGENT_DESCRIPTION: &str =
+    "Start a building subagent for an inclusive region of the shared world and return a job_id immediately. The subagent has its own model run and build tools and edits the shared world concurrently. Poll subagent_status with the returned job_id to check progress. subagent_status is non-blocking, so wait using your own method between polls instead of calling it in a tight loop. By default the subagent cannot spawn further subagents; set allow_subagents to true to allow it.";
+const SUBAGENT_STATUS_DESCRIPTION: &str =
+    "Check the status of a building subagent started by building_subagent. This tool never waits for the subagent; poll it only after waiting using your own method or doing other work. Returns job_id, status (starting, running, completed, failed, or stopped), done, and any message, error, or output_path.";
 #[cfg(all(feature = "render", test))]
 const DEFAULT_RENDER_WIDTH: i64 = 960;
 #[cfg(all(feature = "render", test))]
@@ -315,7 +319,6 @@ impl McpHandler {
     }
 
     fn tool_definitions(&self) -> Vec<Tool> {
-        #[cfg(feature = "render")]
         let policy = self.coordinator.policy();
         let mut tools = vec![
             control_tool(
@@ -341,17 +344,19 @@ impl McpHandler {
                 }),
             ),
         ];
-        if !self
-            .coordinator
-            .policy()
-            .disabled_tools
-            .contains(BUILDING_SUBAGENT_TOOL)
-        {
+        if !policy.disabled_tools.contains(BUILDING_SUBAGENT_TOOL) {
             tools.push(control_tool(
                 BUILDING_SUBAGENT_TOOL,
-                building_subagent_description(),
+                MCP_BUILDING_SUBAGENT_DESCRIPTION,
                 building_subagent_schema(),
             ));
+            if !policy.disabled_tools.contains(SUBAGENT_STATUS_TOOL) {
+                tools.push(control_tool(
+                    SUBAGENT_STATUS_TOOL,
+                    SUBAGENT_STATUS_DESCRIPTION,
+                    subagent_status_schema(),
+                ));
+            }
         }
         #[cfg(feature = "render")]
         if !policy.mcp.management_only && !policy.disabled_tools.contains("render") {
@@ -444,15 +449,25 @@ impl McpHandler {
 
     async fn spawn_building_subagent(&self, arguments: Value) -> Result<Value, String> {
         let request = parse_building_subagent_request(&arguments)?;
+        let runtime = self.subagent_runtime()?;
+        runtime.spawn_job(request).await
+    }
+
+    async fn subagent_status(&self, arguments: Value) -> Result<Value, String> {
+        let job_id = parse_subagent_status_args(&arguments)?;
+        let runtime = self.subagent_runtime()?;
+        runtime.job_status(&job_id)
+    }
+
+    fn subagent_runtime(&self) -> Result<Arc<SubagentRuntime>, String> {
         let build = self.bound_build()?;
-        let runtime = SubagentRuntime::new(
+        Ok(SubagentRuntime::new(
             self.coordinator.clone(),
             build,
             self.schematics_dir.clone(),
             self.max_turns,
             self.max_rounds,
-        );
-        runtime.spawn(request).await
+        ))
     }
 
     #[cfg(feature = "render")]
@@ -621,6 +636,37 @@ fn execute_world_tool(
         }
         Err(error) => Err(error.to_string()),
     }
+}
+
+fn subagent_status_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "job_id": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The job_id returned by building_subagent"
+            }
+        },
+        "required": ["job_id"],
+        "additionalProperties": false
+    })
+}
+
+fn parse_subagent_status_args(arguments: &Value) -> Result<String, String> {
+    let object = arguments
+        .as_object()
+        .ok_or_else(|| "subagent_status arguments must be a JSON object".to_string())?;
+    if object.len() != 1 {
+        return Err("subagent_status requires only the job_id argument".into());
+    }
+    object
+        .get("job_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|job_id| !job_id.is_empty())
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| "job_id must be a non-empty string".to_string())
 }
 
 fn result_to_mcp(result: Result<Value, String>) -> CallToolResult {
@@ -845,6 +891,19 @@ impl ServerHandler for McpHandler {
                 }
                 return Ok(result_to_mcp(self.spawn_building_subagent(arguments).await).into());
             }
+            SUBAGENT_STATUS_TOOL => {
+                let policy = self.coordinator.policy();
+                if policy.disabled_tools.contains(BUILDING_SUBAGENT_TOOL)
+                    || policy.disabled_tools.contains(SUBAGENT_STATUS_TOOL)
+                {
+                    return Err(McpError::new(
+                        ErrorCode::METHOD_NOT_FOUND,
+                        format!("unknown tool '{SUBAGENT_STATUS_TOOL}'"),
+                        None,
+                    ));
+                }
+                return Ok(result_to_mcp(self.subagent_status(arguments).await).into());
+            }
             #[cfg(feature = "render")]
             "render" => {
                 let policy = self.coordinator.policy();
@@ -929,6 +988,55 @@ mod tests {
         assert_eq!(world.max_shape_blocks(), 19);
     }
 
+    #[test]
+    fn subagent_status_arguments_require_only_job_id() {
+        assert_eq!(
+            parse_subagent_status_args(&json!({"job_id": "abc"})).unwrap(),
+            "abc"
+        );
+        assert_eq!(
+            parse_subagent_status_args(&json!({"job_id": " abc "})).unwrap(),
+            "abc"
+        );
+        assert!(parse_subagent_status_args(&json!({})).is_err());
+        assert!(parse_subagent_status_args(&json!({"job_id": ""})).is_err());
+        assert!(parse_subagent_status_args(&json!({"job_id": 4})).is_err());
+        assert!(parse_subagent_status_args(&json!({
+            "job_id": "abc",
+            "wait": true
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn subagent_status_tool_respects_disabled_tools() {
+        let mut policy = ServerPolicy::default();
+        policy
+            .disabled_tools
+            .insert(SUBAGENT_STATUS_TOOL.to_string());
+        let coordinator = ServerCoordinator::from_policy(policy).unwrap();
+        let handler = McpHandler::new(coordinator, &McpServerConfig::default());
+        let names: Vec<_> = handler
+            .tool_definitions()
+            .into_iter()
+            .map(|tool| tool.name.as_ref().to_owned())
+            .collect();
+        assert!(names.contains(&BUILDING_SUBAGENT_TOOL.to_string()));
+        assert!(!names.contains(&SUBAGENT_STATUS_TOOL.to_string()));
+    }
+
+    #[tokio::test]
+    async fn subagent_status_reports_unknown_job_without_waiting() {
+        let coordinator = ServerCoordinator::from_policy(ServerPolicy::default()).unwrap();
+        let handler = McpHandler::new(coordinator, &McpServerConfig::default());
+        handler.create_build_session(&json!({})).await.unwrap();
+        let error = handler
+            .subagent_status(json!({"job_id": "missing"}))
+            .await
+            .unwrap_err();
+        assert!(error.contains("unknown subagent job id 'missing'"));
+    }
+
     #[tokio::test]
     async fn management_only_exposes_only_session_and_subagent_tools() {
         let mut policy = ServerPolicy::default();
@@ -951,6 +1059,9 @@ mod tests {
         assert!(listed_tools
             .iter()
             .any(|tool| tool["name"] == BUILDING_SUBAGENT_TOOL));
+        assert!(listed_tools
+            .iter()
+            .any(|tool| tool["name"] == SUBAGENT_STATUS_TOOL));
         assert!(listed_tools
             .iter()
             .any(|tool| tool["name"] == "create_build_session"));
@@ -1008,6 +1119,9 @@ mod tests {
         assert!(!listed_tools
             .iter()
             .any(|tool| tool["name"] == BUILDING_SUBAGENT_TOOL));
+        assert!(!listed_tools
+            .iter()
+            .any(|tool| tool["name"] == SUBAGENT_STATUS_TOOL));
         assert!(listed_tools
             .iter()
             .any(|tool| tool["name"] == "create_build_session"));

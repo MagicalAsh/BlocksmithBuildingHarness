@@ -242,17 +242,23 @@ The `building_subagent` tool is available in MCP and to web-started agents
 when not listed in `tools.disabled`. It accepts `prompt`, an inclusive
 `region` with `from_pos` and `to_pos` corners, and optional
 `allow_subagents` (default `false`). The spawned subagent shares the build
-world and runs with its own model turns while the caller waits for its
-`agent_id`, status, and final message. Subagents cannot spawn further
-subagents unless `allow_subagents` is `true`. Like browser runs, the first
-subagent call resolves `MODEL`, `OPENAI_BASE_URL`, and `OPENAI_API_KEY`
-from the environment or `[env]`; MCP startup remains model-independent.
+world and runs with its own model turns. Web-started agents wait for the
+subagent's `agent_id`, status, and final message. In MCP,
+`building_subagent` returns a `job_id` immediately; callers poll
+`subagent_status` with that `job_id` to check progress, waiting with their
+own method between polls because `subagent_status` never blocks. Subagents
+cannot spawn further subagents unless `allow_subagents` is `true`. Like
+browser runs, the first subagent call resolves `MODEL`, `OPENAI_BASE_URL`,
+and `OPENAI_API_KEY` from the environment or `[env]`; MCP startup remains
+model-independent.
 
 Set `mcp.management_only = true` to make the MCP server a management-only
-entry point. It then lists only `create_build_session`, `join_session`, and
-`building_subagent`, hiding direct world-building tools such as `cone` and
-the `render` tool. Calling a hidden tool is rejected. `tools.disabled`
-still applies to `building_subagent`.
+entry point. It then lists only `create_build_session`, `join_session`,
+`building_subagent`, and `subagent_status`, hiding direct world-building
+tools such as `cone` and the `render` tool. Calling a hidden tool is
+rejected. `tools.disabled` still applies to `building_subagent` and
+`subagent_status`; disabling `building_subagent` also hides
+`subagent_status`.
 
 ## Troubleshooting
 

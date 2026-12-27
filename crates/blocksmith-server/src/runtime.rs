@@ -26,6 +26,7 @@ pub struct AgentRecord {
     registry: SessionRegistry,
     lease: Mutex<Option<AgentLease>>,
     status: Mutex<AgentStatus>,
+    message: Mutex<Option<String>>,
     #[cfg(feature = "web")]
     web_io: Mutex<Option<Arc<crate::web::WebIo>>>,
 }
@@ -62,6 +63,17 @@ impl AgentRecord {
 
     pub fn status(&self) -> AgentStatus {
         self.status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn set_message(&self, message: impl Into<String>) {
+        *self.message.lock().unwrap_or_else(PoisonError::into_inner) = Some(message.into());
+    }
+
+    pub fn message(&self) -> Option<String> {
+        self.message
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -154,6 +166,7 @@ impl BuildRuntime {
             registry: self.registry.clone(),
             lease: Mutex::new(Some(lease)),
             status: Mutex::new(AgentStatus::Starting),
+            message: Mutex::new(None),
             #[cfg(feature = "web")]
             web_io: Mutex::new(None),
         });
