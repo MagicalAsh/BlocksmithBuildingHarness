@@ -122,6 +122,9 @@ The file supports these settings (all values shown in the example are the defaul
   and `join_session`. Direct world-building and render tools stay hidden
   and are rejected if called. Defaults to `false`.
 - `server.web_enabled` and `server.mcp_enabled`: whether the respective listeners start from file configuration; both default to `false`.
+- `server.public_sessions`: when `true`, the browser interface lists every
+  active session so users can open sessions without knowing their IDs.
+  This is for trusted internal deployments. Defaults to `false`.
 - `[env]` supports `model`, `openai_base_url`, `openai_api_key`,
   `default_resource_pack`, and `web_port`. They provide the corresponding
   environment variables when those are not already set in the inherited

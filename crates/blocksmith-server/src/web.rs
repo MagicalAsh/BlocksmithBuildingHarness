@@ -1071,7 +1071,7 @@ fn router(state: WebState) -> Router {
         .route("/app.js", get(script))
         .route("/api/models", get(models_handler))
         .route("/api/model-capabilities", get(model_capabilities_handler))
-        .route("/api/sessions", post(create_session))
+        .route("/api/sessions", get(list_sessions).post(create_session))
         .route("/api/sessions/{session}/join", post(join_session))
         .route("/api/sessions/{session}/state", get(session_state))
         .route("/api/sessions/{session}/scene", get(session_scene))
@@ -2434,6 +2434,28 @@ struct SessionIdResponse {
     session_id: String,
 }
 
+#[derive(Serialize)]
+struct SessionListResponse {
+    sessions: Vec<String>,
+    public_sessions: bool,
+}
+
+async fn list_sessions(
+    State(state): State<WebState>,
+) -> Result<Json<SessionListResponse>, ApiError> {
+    if !state.0.coordinator.policy().public_sessions {
+        return Ok(Json(SessionListResponse {
+            sessions: Vec::new(),
+            public_sessions: false,
+        }));
+    }
+    let sessions = state.0.coordinator.registry().active_ids()?;
+    Ok(Json(SessionListResponse {
+        sessions,
+        public_sessions: true,
+    }))
+}
+
 async fn create_session(
     State(state): State<WebState>,
 ) -> Result<Json<SessionIdResponse>, ApiError> {
@@ -3634,6 +3656,67 @@ mod tests {
         )
         .await
         .starts_with("HTTP/1.1 404"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn public_sessions_listing_is_gated_by_config() {
+        use std::io::{Read, Write};
+        async fn request(address: SocketAddr, path: &'static str) -> String {
+            tokio::task::spawn_blocking(move || {
+                let mut stream = std::net::TcpStream::connect(address).unwrap();
+                write!(
+                    stream,
+                    "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                )
+                .unwrap();
+                let mut response = String::new();
+                stream.read_to_string(&mut response).unwrap();
+                response
+            })
+            .await
+            .unwrap()
+        }
+        async fn listed(address: SocketAddr) -> serde_json::Value {
+            let response = request(address, "/api/sessions").await;
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            let body = response.split("\r\n\r\n").nth(1).unwrap();
+            serde_json::from_str(body).unwrap()
+        }
+
+        let state = test_state();
+        let hidden = state.0.coordinator.create(World::new()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router(state)).await.unwrap();
+        });
+        let body = listed(address).await;
+        assert_eq!(body["public_sessions"], false);
+        assert_eq!(body["sessions"], json!([]));
+        assert_ne!(hidden.id(), "");
+        server.abort();
+
+        let mut policy = crate::config::ServerPolicy::default();
+        policy.public_sessions = true;
+        let coordinator = ServerCoordinator::from_policy(policy).unwrap();
+        let first = coordinator.create(World::new()).unwrap();
+        let second = coordinator.create(World::new()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router(test_state_with_coordinator(None, coordinator)),
+            )
+            .await
+            .unwrap();
+        });
+        let body = listed(address).await;
+        assert_eq!(body["public_sessions"], true);
+        let sessions = body["sessions"].as_array().unwrap();
+        assert!(sessions.iter().any(|id| id == first.id()));
+        assert!(sessions.iter().any(|id| id == second.id()));
         server.abort();
     }
 

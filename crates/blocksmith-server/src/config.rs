@@ -42,6 +42,7 @@ pub struct ServerPolicy {
     pub tool_max_width: usize,
     pub tool_max_height: usize,
     pub web_max_pixels: usize,
+    pub public_sessions: bool,
     pub sessions: SessionPolicy,
     pub mcp: McpPolicy,
 }
@@ -106,9 +107,16 @@ impl ServerConfig {
         environment: impl Fn(&str) -> Option<String>,
         mcp_listen_addr_override: Option<SocketAddr>,
     ) -> Result<Self, String> {
-        let listeners = file.server.take().unwrap_or_default();
-        let web_enabled = listeners.web_enabled.unwrap_or(false);
-        let mcp_enabled = listeners.mcp_enabled.unwrap_or(false);
+        let (web_enabled, mcp_enabled) = file
+            .server
+            .as_ref()
+            .map(|listeners| {
+                (
+                    listeners.web_enabled.unwrap_or(false),
+                    listeners.mcp_enabled.unwrap_or(false),
+                )
+            })
+            .unwrap_or((false, false));
         let configured_environment = file
             .env
             .take()
@@ -138,6 +146,7 @@ impl Default for ServerPolicy {
             tool_max_width: 960,
             tool_max_height: 540,
             web_max_pixels: 786_432,
+            public_sessions: false,
             sessions: SessionPolicy {
                 max_sessions: 32,
                 max_agents_per_session: 4,
@@ -202,6 +211,13 @@ impl ServerPolicy {
         mcp_listen_addr_override: Option<SocketAddr>,
     ) -> Result<Self, String> {
         let mut policy = Self::default();
+        if let Some(public_sessions) = file
+            .server
+            .as_ref()
+            .and_then(|server| server.public_sessions)
+        {
+            policy.public_sessions = public_sessions;
+        }
         if let Some(tools) = file.tools {
             if let Some(disabled) = tools.disabled {
                 policy.disabled_tools = disabled.into_iter().collect();
@@ -433,6 +449,8 @@ struct FileSettings {
 struct ListenerSettings {
     web_enabled: Option<bool>,
     mcp_enabled: Option<bool>,
+    #[serde(alias = "publicSessions")]
+    public_sessions: Option<bool>,
 }
 
 #[derive(Default, Deserialize)]
@@ -543,6 +561,7 @@ mod tests {
         assert_eq!(policy.max_shape_blocks, 4096);
         assert_eq!((policy.tool_max_width, policy.tool_max_height), (960, 540));
         assert_eq!(policy.web_max_pixels, 786_432);
+        assert!(!policy.public_sessions);
         assert_eq!(policy.sessions.max_sessions, 32);
         assert_eq!(policy.sessions.max_agents_per_session, 4);
         assert_eq!(policy.sessions.idle_timeout, Duration::from_secs(1800));
@@ -643,6 +662,16 @@ mod tests {
         assert!(policy.mcp.management_only);
         let policy = resolve_toml("[mcp]\nmanagementOnly = true\n", HashMap::new(), None).unwrap();
         assert!(policy.mcp.management_only);
+    }
+
+    #[test]
+    fn server_public_sessions_is_parsed() {
+        let policy =
+            resolve_toml("[server]\npublic_sessions = true\n", HashMap::new(), None).unwrap();
+        assert!(policy.public_sessions);
+        let policy =
+            resolve_toml("[server]\npublicSessions = true\n", HashMap::new(), None).unwrap();
+        assert!(policy.public_sessions);
     }
 
     #[test]

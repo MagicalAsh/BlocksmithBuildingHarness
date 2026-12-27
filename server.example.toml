@@ -7,6 +7,9 @@
 web_enabled = false
 # Start the MCP endpoint when this build includes the `mcp` feature.
 mcp_enabled = false
+# Expose all active build sessions to the browser interface so users can open
+# sessions without knowing their IDs. For trusted internal deployments only.
+public_sessions = false
 
 [tools]
 # Optional world and render tool names to hide from discovery and reject if

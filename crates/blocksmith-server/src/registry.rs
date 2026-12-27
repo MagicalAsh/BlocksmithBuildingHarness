@@ -212,6 +212,14 @@ impl SessionRegistry {
         Ok(self.lock_state()?.sessions.len())
     }
 
+    pub fn active_ids(&self) -> Result<Vec<String>, SessionError> {
+        let mut state = self.lock_state()?;
+        remove_expired(&mut state, Instant::now(), self.inner.config.idle_timeout);
+        let mut ids: Vec<String> = state.sessions.keys().cloned().collect();
+        ids.sort();
+        Ok(ids)
+    }
+
     pub fn is_empty(&self) -> Result<bool, SessionError> {
         Ok(self.lock_state()?.sessions.is_empty())
     }

@@ -56,6 +56,9 @@
   const sessionRecords = new Map();
   const knownSessionIds = [];
   const hiddenLayersBySession = new Map();
+  let publicSessionsEnabled = false;
+  let publicSessionsChecked = false;
+  let publicSessionsBusy = false;
   let sessionId = '';
   let agentId = '';
   let sessionGeneration = 0;
@@ -1461,6 +1464,35 @@
     }
   }
 
+  async function refreshPublicSessions() {
+    if (publicSessionsBusy) return;
+    publicSessionsBusy = true;
+    try {
+      const response = await fetch('/api/sessions', { cache: 'no-store' });
+      if (!response.ok) return;
+      const body = await response.json();
+      publicSessionsChecked = true;
+      publicSessionsEnabled = Boolean(body.public_sessions);
+      if (!publicSessionsEnabled || !Array.isArray(body.sessions)) return;
+      let added = false;
+      for (const id of body.sessions) {
+        if (typeof id !== 'string' || !id.trim() || knownSessionIds.includes(id)) continue;
+        knownSessionIds.push(id);
+        getSessionRecord(id);
+        added = true;
+      }
+      if (added) {
+        saveKnownSessionIds();
+        renderAgentSelector();
+        await refreshKnownSessions();
+      }
+    } catch {
+      // Public session discovery retries on the next interval.
+    } finally {
+      publicSessionsBusy = false;
+    }
+  }
+
   async function refreshKnownSessions() {
     const ids = knownSessionIds.filter(id => id !== sessionId && !getSessionRecord(id).expired);
     await Promise.all(ids.map(async id => {
@@ -1891,6 +1923,7 @@
   updateSessionControls();
   loadKnownSessions();
   renderAgentSelector();
+  refreshPublicSessions();
   const savedSession = new URL(window.location.href).searchParams.get('session');
   if (savedSession) {
     sessionInput.value = savedSession;
@@ -1900,4 +1933,7 @@
   }
   window.setInterval(pollState, 1100);
   window.setInterval(refreshKnownSessions, 5000);
+  window.setInterval(() => {
+    if (!publicSessionsChecked || publicSessionsEnabled) refreshPublicSessions();
+  }, 5000);
 })();
