@@ -1701,15 +1701,26 @@ fn validate_render_query(query: RenderQuery) -> Result<(CameraSpec, u32, u32), S
     validate_render_query_with_pixel_limit(query, MAX_RENDER_PIXELS)
 }
 
+#[cfg(test)]
 fn harness_tool_policy(coordinator: &ServerCoordinator) -> HarnessToolPolicy {
-    let policy = coordinator.policy();
-    HarnessToolPolicy {
-        disabled_tools: policy.disabled_tools.clone(),
-        render_max_width: u32::try_from(policy.tool_max_width)
-            .expect("validated render width cap must fit in u32"),
-        render_max_height: u32::try_from(policy.tool_max_height)
-            .expect("validated render height cap must fit in u32"),
-    }
+    crate::subagent::harness_tool_policy(coordinator, None)
+}
+
+fn harness_tool_policy_with_spawner(
+    coordinator: &ServerCoordinator,
+    build: Arc<BuildSession>,
+    schematics_dir: &str,
+    max_turns: usize,
+    max_rounds: usize,
+) -> HarnessToolPolicy {
+    let runtime = crate::subagent::SubagentRuntime::new(
+        coordinator.clone(),
+        build,
+        schematics_dir,
+        max_turns,
+        max_rounds,
+    );
+    crate::subagent::harness_tool_policy(coordinator, Some(runtime.spawner()))
 }
 
 fn validate_render_query_with_pixel_limit(
@@ -2927,7 +2938,13 @@ async fn start_agent(
         support,
         record.completion().clone(),
         Some(Arc::new(handle.clone())),
-        harness_tool_policy(&state.0.coordinator),
+        harness_tool_policy_with_spawner(
+            &state.0.coordinator,
+            build.build.clone(),
+            &state.0.schematics_dir,
+            state.0.max_turns,
+            state.0.max_rounds,
+        ),
     );
     let config = SessionConfig {
         initial_prompt: prompt.clone(),
@@ -3149,6 +3166,24 @@ mod tests {
 
     fn test_state() -> WebState {
         test_state_with_openrouter_catalog(None)
+    }
+
+    #[tokio::test]
+    async fn web_agent_tool_policy_enables_building_subagent_spawning() {
+        let state = test_state();
+        let build = state.0.coordinator.create(World::new()).unwrap();
+        let policy = harness_tool_policy_with_spawner(
+            &state.0.coordinator,
+            build,
+            &state.0.schematics_dir,
+            state.0.max_turns,
+            state.0.max_rounds,
+        );
+        assert!(policy.building_subagent.is_some());
+        assert_eq!(
+            policy.disabled_tools,
+            state.0.coordinator.policy().disabled_tools
+        );
     }
 
     #[tokio::test]

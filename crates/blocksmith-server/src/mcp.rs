@@ -2,9 +2,14 @@
 
 use crate::config::ServerPolicy;
 use crate::coordinator::{BuildSession, ServerCoordinator};
+use crate::subagent::{SubagentRuntime, DEFAULT_SUBAGENT_MAX_ROUNDS, DEFAULT_SUBAGENT_MAX_TURNS};
 use axum::Router;
 #[cfg(feature = "render")]
 use base64::Engine as _;
+use blocksmith_harness::tools::{
+    building_subagent_description, building_subagent_schema, parse_building_subagent_request,
+    BUILDING_SUBAGENT_TOOL,
+};
 #[cfg(feature = "render")]
 use blocksmith_render::{render_to_png_with_pack, CameraSpec, RenderScene};
 use blocksmith_world_manager::tools::{world_tools_with_limits, WorldTool};
@@ -47,6 +52,9 @@ pub struct McpServerConfig {
     pub transport_idle_timeout: Duration,
     pub max_transport_sessions: usize,
     pub max_request_body_bytes: usize,
+    pub schematics_dir: String,
+    pub max_turns: usize,
+    pub max_rounds: usize,
 }
 
 impl Default for McpServerConfig {
@@ -56,6 +64,9 @@ impl Default for McpServerConfig {
             transport_idle_timeout: DEFAULT_TRANSPORT_IDLE_TIMEOUT,
             max_transport_sessions: DEFAULT_MAX_TRANSPORT_SESSIONS,
             max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
+            schematics_dir: "schematics".to_string(),
+            max_turns: DEFAULT_SUBAGENT_MAX_TURNS,
+            max_rounds: DEFAULT_SUBAGENT_MAX_ROUNDS,
         }
     }
 }
@@ -67,6 +78,7 @@ impl McpServerConfig {
             transport_idle_timeout: policy.mcp.idle_timeout,
             max_transport_sessions: policy.mcp.max_transport_sessions,
             max_request_body_bytes: policy.mcp.max_request_body_bytes,
+            ..Self::default()
         };
         config.validate()?;
         Ok(config)
@@ -109,6 +121,12 @@ impl McpServerConfig {
         }
         if self.max_request_body_bytes > DEFAULT_MAX_REQUEST_BODY_BYTES {
             return Err("MCP request body limit cannot exceed 1 MiB".into());
+        }
+        if self.schematics_dir.trim().is_empty() {
+            return Err("MCP schematics directory must not be empty".into());
+        }
+        if self.max_turns == 0 || self.max_rounds == 0 {
+            return Err("MCP subagent turn and round limits must be greater than zero".into());
         }
         Ok(())
     }
@@ -184,8 +202,14 @@ pub fn router(coordinator: ServerCoordinator, config: McpServerConfig) -> Result
         });
     }
     let handler_coordinator = coordinator;
+    let handler_config = config.clone();
     let service = StreamableHttpService::new(
-        move || Ok(McpHandler::new(handler_coordinator.clone())),
+        move || {
+            Ok(McpHandler::new(
+                handler_coordinator.clone(),
+                &handler_config,
+            ))
+        },
         manager,
         transport_config(&config),
     );
@@ -207,10 +231,13 @@ struct McpHandler {
     binding: Mutex<Option<String>>,
     bind_gate: AsyncMutex<()>,
     tools: Vec<WorldTool>,
+    schematics_dir: String,
+    max_turns: usize,
+    max_rounds: usize,
 }
 
 impl McpHandler {
-    fn new(coordinator: ServerCoordinator) -> Self {
+    fn new(coordinator: ServerCoordinator, config: &McpServerConfig) -> Self {
         let policy = coordinator.policy();
         let tools = world_tools_with_limits(policy.max_fill_blocks, policy.max_shape_blocks)
             .into_iter()
@@ -223,6 +250,9 @@ impl McpHandler {
             binding: Mutex::new(None),
             bind_gate: AsyncMutex::new(()),
             tools,
+            schematics_dir: config.schematics_dir.clone(),
+            max_turns: config.max_turns,
+            max_rounds: config.max_rounds,
         }
     }
 
@@ -324,6 +354,18 @@ impl McpHandler {
                 }),
             ),
         ];
+        if !self
+            .coordinator
+            .policy()
+            .disabled_tools
+            .contains(BUILDING_SUBAGENT_TOOL)
+        {
+            tools.push(control_tool(
+                BUILDING_SUBAGENT_TOOL,
+                building_subagent_description(),
+                building_subagent_schema(),
+            ));
+        }
         #[cfg(feature = "render")]
         if !policy.disabled_tools.contains("render") {
             let width_min = 16.min(policy.tool_max_width);
@@ -411,6 +453,19 @@ impl McpHandler {
             mutation.establish();
         }
         Ok(result_to_mcp(result))
+    }
+
+    async fn spawn_building_subagent(&self, arguments: Value) -> Result<Value, String> {
+        let request = parse_building_subagent_request(&arguments)?;
+        let build = self.bound_build()?;
+        let runtime = SubagentRuntime::new(
+            self.coordinator.clone(),
+            build,
+            self.schematics_dir.clone(),
+            self.max_turns,
+            self.max_rounds,
+        );
+        runtime.spawn(request).await
     }
 
     #[cfg(feature = "render")]
@@ -788,6 +843,21 @@ impl ServerHandler for McpHandler {
         let result = match name {
             "create_build_session" => self.create_build_session(&arguments).await,
             "join_session" => self.join_session(&arguments).await,
+            BUILDING_SUBAGENT_TOOL => {
+                if self
+                    .coordinator
+                    .policy()
+                    .disabled_tools
+                    .contains(BUILDING_SUBAGENT_TOOL)
+                {
+                    return Err(McpError::new(
+                        ErrorCode::METHOD_NOT_FOUND,
+                        format!("unknown tool '{BUILDING_SUBAGENT_TOOL}'"),
+                        None,
+                    ));
+                }
+                return Ok(result_to_mcp(self.spawn_building_subagent(arguments).await).into());
+            }
             #[cfg(feature = "render")]
             "render" => {
                 if self.coordinator.policy().disabled_tools.contains("render") {
@@ -861,7 +931,7 @@ mod tests {
         policy.max_fill_blocks = 23;
         policy.max_shape_blocks = 19;
         let coordinator = ServerCoordinator::from_policy(policy).unwrap();
-        let handler = McpHandler::new(coordinator.clone());
+        let handler = McpHandler::new(coordinator.clone(), &McpServerConfig::default());
         handler.create_build_session(&json!({})).await.unwrap();
 
         let build = handler.bound_build().unwrap();
@@ -874,9 +944,11 @@ mod tests {
     #[tokio::test]
     async fn disabled_tools_are_hidden_and_direct_mcp_calls_are_rejected() {
         let mut policy = ServerPolicy::default();
-        policy
-            .disabled_tools
-            .extend(["place".to_string(), "render".to_string()]);
+        policy.disabled_tools.extend([
+            "place".to_string(),
+            "render".to_string(),
+            BUILDING_SUBAGENT_TOOL.to_string(),
+        ]);
         let coordinator = ServerCoordinator::from_policy(policy).unwrap();
         let (url, server) = start_server(coordinator, McpServerConfig::default()).await;
         let client = reqwest::Client::new();
@@ -894,6 +966,9 @@ mod tests {
         let listed_tools = listed["result"]["tools"].as_array().unwrap();
         assert!(!listed_tools.iter().any(|tool| tool["name"] == "place"));
         assert!(!listed_tools.iter().any(|tool| tool["name"] == "render"));
+        assert!(!listed_tools
+            .iter()
+            .any(|tool| tool["name"] == BUILDING_SUBAGENT_TOOL));
         assert!(listed_tools
             .iter()
             .any(|tool| tool["name"] == "create_build_session"));
@@ -911,6 +986,19 @@ mod tests {
         )
         .await;
         assert!(disabled_call.get("error").is_some());
+        let disabled_subagent = call_tool(
+            &client,
+            &url,
+            &transport_session,
+            20,
+            BUILDING_SUBAGENT_TOOL,
+            json!({
+                "prompt": "Build",
+                "region": {"from_pos": [0, 0, 0], "to_pos": [1, 1, 1]}
+            }),
+        )
+        .await;
+        assert!(disabled_subagent.get("error").is_some());
         #[cfg(feature = "render")]
         {
             let disabled_render =
@@ -1063,6 +1151,22 @@ mod tests {
         assert!(listed_tools
             .iter()
             .any(|tool| tool["name"] == "join_session"));
+        let listed_subagent = listed_tools
+            .iter()
+            .find(|tool| tool["name"] == BUILDING_SUBAGENT_TOOL)
+            .unwrap();
+        assert_eq!(
+            listed_subagent["inputSchema"]["required"],
+            json!(["prompt", "region"])
+        );
+        assert_eq!(
+            listed_subagent["inputSchema"]["properties"]["region"]["required"],
+            json!(["from_pos", "to_pos"])
+        );
+        assert_eq!(
+            listed_subagent["inputSchema"]["properties"]["allow_subagents"]["default"],
+            false
+        );
         #[cfg(feature = "render")]
         {
             let render = listed_tools
@@ -1104,6 +1208,20 @@ mod tests {
         )
         .await;
         assert!(tool_error(&unbound));
+        let unbound_subagent = call_tool(
+            &client,
+            &url,
+            &transport_session,
+            21,
+            BUILDING_SUBAGENT_TOOL,
+            json!({
+                "prompt": "Build",
+                "region": {"from_pos": [0, 0, 0], "to_pos": [1, 1, 1]}
+            }),
+        )
+        .await;
+        assert!(tool_error(&unbound_subagent));
+        assert!(result_content(&unbound_subagent).contains("create_build_session"));
 
         let created = call_tool(
             &client,
@@ -1144,6 +1262,34 @@ mod tests {
         assert!(tool_error(&second_create));
 
         let mcp_build = coordinator.lookup(&mcp_build_id).unwrap();
+        let invalid_subagent_args = call_tool(
+            &client,
+            &url,
+            &transport_session,
+            22,
+            BUILDING_SUBAGENT_TOOL,
+            json!({
+                "prompt": "Build",
+                "region": {"from_pos": [0, 0, 0], "to_pos": [1, 1, 1]},
+                "extra": true
+            }),
+        )
+        .await;
+        assert!(tool_error(&invalid_subagent_args));
+        let out_of_bounds_subagent = call_tool(
+            &client,
+            &url,
+            &transport_session,
+            23,
+            BUILDING_SUBAGENT_TOOL,
+            json!({
+                "prompt": "Build",
+                "region": {"from_pos": [100, 0, 0], "to_pos": [101, 1, 1]}
+            }),
+        )
+        .await;
+        assert!(tool_error(&out_of_bounds_subagent));
+        assert!(result_content(&out_of_bounds_subagent).contains("world bounds"));
         let invalid_place = call_tool(
             &client,
             &url,
@@ -1448,7 +1594,10 @@ mod tests {
         let mut policy = ServerPolicy::default();
         policy.tool_max_width = 320;
         policy.tool_max_height = 200;
-        let handler = McpHandler::new(ServerCoordinator::from_policy(policy).unwrap());
+        let handler = McpHandler::new(
+            ServerCoordinator::from_policy(policy).unwrap(),
+            &McpServerConfig::default(),
+        );
         let render = handler
             .tool_definitions()
             .into_iter()

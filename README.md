@@ -107,7 +107,11 @@ cargo run --features 'web,mcp' -- --server-config .\server.toml
 
 The file supports these settings (all values shown in the example are the defaults):
 
-- `tools.disabled`: names of optional world/render tools to hide and reject. An empty or omitted list preserves current availability. MCP session-control tools and the agent's `yield` and `request_feedback` controls cannot be disabled this way; existing adapter-specific restrictions still apply.
+- `tools.disabled`: names of optional world/render/subagent tools to hide and
+  reject. An empty or omitted list preserves current availability. MCP
+  session-control tools and the agent's `yield` and `request_feedback`
+  controls cannot be disabled this way; existing adapter-specific
+  restrictions still apply.
 - `world.min` and `world.max`: inclusive `[x, y, z]` corners, defaulting to `[-64, 0, -64]` and `[64, 32, 64]`. Y remains within `-64..=319`; X and Z may use the full i32 range. The configured region limits where models can read and modify, even when it is very large.
 - `world.max_fill_blocks` and `world.max_shape_blocks`: separate positive block-count limits for fill operations and derived shapes, each defaulting to `4096`.
 - `render.tool_max_width` and `render.tool_max_height`: positive maximum dimensions for native/harness and MCP render tools, defaulting to `960` by `540`. `render.web_max_pixels` separately limits browser render requests and defaults to `786432` pixels. Fixed completion images and rendering availability are unchanged.
@@ -200,9 +204,33 @@ In VS Code, open **Chat: Open Customizations**, choose **MCP Servers**, select *
 
 Builds are in-memory and isolated per build ID. They expire after 30 minutes without explicit create/join or successful tool activity by default; MCP initialization and tool discovery do not refresh build activity. MCP transports independently expire after 30 minutes idle, with a default maximum of 128 concurrent transport sessions. Build limits remain 32 sessions and 4 browser agents per build by default. Override build limits with `WEB_SESSION_IDLE_SECS`, `WEB_MAX_SESSIONS`, and `WEB_MAX_AGENTS_PER_SESSION`; MCP transport limits can be changed with `MCP_SESSION_IDLE_SECS` and `MCP_MAX_TRANSPORT_SESSIONS`. The default MCP request-body limit is 1 MiB.
 
-MCP access has **no authentication, authorization, TLS, or persistence**. Session IDs identify builds but are not credentials. The default listener is loopback-only; do not bind MCP to an untrusted network. For example, `--mcp-address 0.0.0.0:8081` exposes the unsecured MCP service to remote hosts and prints a prominent warning; it does not change the browser listener. Use MCP only on trusted networks. Browser schematic upload/download remains available, but MCP schematic import/export tools (including `paste` and `export_litematic`) are intentionally deferred; MCP also does not expose `request_feedback`.
+MCP access has **no authentication, authorization, TLS, or persistence**.
+Session IDs identify builds but are not credentials. The default listener
+is loopback-only; do not bind MCP to an untrusted network. For example,
+`--mcp-address 0.0.0.0:8081` exposes the unsecured MCP service to remote
+hosts and prints a prominent warning; it does not change the browser
+listener. Use MCP only on trusted networks. Browser schematic
+upload/download remains available, but MCP schematic import/export tools
+(including `paste` and `export_litematic`) are intentionally deferred; MCP
+also does not expose `request_feedback`.
 
-The MCP `render` tool is omitted unless rendering is compiled. Enable it with `cargo run --features 'mcp,render' -- --mcp`; it returns text and PNG image content and requires a working server-side graphics adapter. Rendering dimensions are limited to `16..=960` pixels wide and `16..=540` pixels high (540p maximum); smaller dimensions are allowed. VS Code connection steps are documented here, but a manual VS Code connection smoke test has not been performed.
+The MCP `render` tool is omitted unless rendering is compiled. Enable it
+with `cargo run --features 'mcp,render' -- --mcp`; it returns text and PNG
+image content and requires a working server-side graphics adapter.
+Rendering dimensions are limited to `16..=960` pixels wide and
+`16..=540` pixels high (540p maximum); smaller dimensions are allowed. VS
+Code connection steps are documented here, but a manual VS Code
+connection smoke test has not been performed.
+
+The `building_subagent` tool is available in MCP and to web-started agents
+when not listed in `tools.disabled`. It accepts `prompt`, an inclusive
+`region` with `from_pos` and `to_pos` corners, and optional
+`allow_subagents` (default `false`). The spawned subagent shares the build
+world and runs with its own model turns while the caller waits for its
+`agent_id`, status, and final message. Subagents cannot spawn further
+subagents unless `allow_subagents` is `true`. Like browser runs, the first
+subagent call resolves `MODEL`, `OPENAI_BASE_URL`, and `OPENAI_API_KEY`
+from the environment or `[env]`; MCP startup remains model-independent.
 
 ## Troubleshooting
 
@@ -215,7 +243,14 @@ The MCP `render` tool is omitted unless rendering is compiled. Enable it with `c
 - **Browser preview does not start:** use a browser and graphics driver that support WebGPU; WebGL fallback is unavailable.
 - **No CLI output file:** check the terminal log for an error or round limit. Interactive CLI runs save after a blank response to a yield; headless prompt-file runs save at the first yield. Browser builds are saved with **Download current schematic**.
 
-The `blocksmith-harness` library runs independently of the web server. `blocksmith-cli` supplies the command-line launcher, and `blocksmith-server` owns web hosting and in-memory sessions. The server's `mcp` feature uses `blocksmith-world-manager` directly and does not compile `blocksmith-harness`; its `web` feature enables the harness for model-driven agents. The `blocksmith-cli` package still depends directly on the harness for its standalone CLI mode, so building that binary with `mcp` does not remove its harness dependency.
+The `blocksmith-harness` library runs independently of the web server.
+`blocksmith-cli` supplies the command-line launcher, and
+`blocksmith-server` owns web hosting and in-memory sessions. Both the
+server's `mcp` and `web` features compile `blocksmith-harness`; the `mcp`
+feature uses it for `building_subagent` while keeping MCP startup
+model-independent. The `blocksmith-cli` package still depends directly on
+the harness for its standalone CLI mode, so building that binary with
+`mcp` does not remove its harness dependency.
 
 Model usage and cost information may be shown during a run. Cost figures are estimates and can differ from the amount billed by your provider.
 

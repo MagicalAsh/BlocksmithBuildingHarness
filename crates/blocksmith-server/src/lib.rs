@@ -5,7 +5,9 @@ pub mod coordinator;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 pub mod registry;
-#[cfg(feature = "web")]
+#[cfg(any(feature = "web", feature = "mcp"))]
 pub mod runtime;
+#[cfg(any(feature = "web", feature = "mcp"))]
+pub mod subagent;
 #[cfg(feature = "web")]
 pub mod web;

@@ -364,6 +364,7 @@ impl ServerPolicy {
             .into_iter()
             .map(|tool| tool.name())
             .chain(std::iter::once("render"))
+            .chain(std::iter::once("building_subagent"))
             .collect();
         if let Some(unknown) = self
             .disabled_tools

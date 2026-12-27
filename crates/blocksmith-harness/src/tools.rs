@@ -1,12 +1,12 @@
 //! Rig adapter for the shared world-tool registry.
 
-use crate::io::HarnessIo;
+use crate::io::{HarnessIo, IoFuture};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 #[cfg(feature = "render")]
 use blocksmith_render::{CameraSpec, RenderScene};
 use blocksmith_world_manager::tools::{world_tool_names, world_tools_with_limits, WorldTool};
-use blocksmith_world_manager::world::{HarnessError, World};
+use blocksmith_world_manager::world::{HarnessError, Pos, World, COORD_MAX, COORD_MIN};
 use rig::message::ToolName;
 #[cfg(feature = "render")]
 use rig::message::{DocumentSourceKind, Image, ImageMediaType, ToolResultContent};
@@ -20,12 +20,44 @@ use std::sync::{Arc, Mutex};
 /// The world state shared between the agent loop and every tool callback.
 pub type SharedWorld = Arc<Mutex<World>>;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct HarnessToolPolicy {
     pub disabled_tools: BTreeSet<String>,
     pub render_max_width: u32,
     pub render_max_height: u32,
+    /// Present only when this agent is allowed to spawn building subagents.
+    pub building_subagent: Option<Arc<dyn BuildingSubagentSpawner>>,
 }
+
+impl std::fmt::Debug for HarnessToolPolicy {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("HarnessToolPolicy")
+            .field("disabled_tools", &self.disabled_tools)
+            .field("render_max_width", &self.render_max_width)
+            .field("render_max_height", &self.render_max_height)
+            .field(
+                "building_subagent",
+                &self.building_subagent.as_ref().map(|_| "<spawner>"),
+            )
+            .finish()
+    }
+}
+
+impl PartialEq for HarnessToolPolicy {
+    fn eq(&self, other: &Self) -> bool {
+        self.disabled_tools == other.disabled_tools
+            && self.render_max_width == other.render_max_width
+            && self.render_max_height == other.render_max_height
+            && match (&self.building_subagent, &other.building_subagent) {
+                (None, None) => true,
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                _ => false,
+            }
+    }
+}
+
+impl Eq for HarnessToolPolicy {}
 
 impl Default for HarnessToolPolicy {
     fn default() -> Self {
@@ -33,8 +65,172 @@ impl Default for HarnessToolPolicy {
             disabled_tools: BTreeSet::new(),
             render_max_width: MAX_RENDER_WIDTH,
             render_max_height: MAX_RENDER_HEIGHT,
+            building_subagent: None,
         }
     }
+}
+
+/// Inclusive normalized region for a building subagent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BuildingRegion {
+    pub min: Pos,
+    pub max: Pos,
+}
+
+/// Validated model-facing arguments for `building_subagent`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildingSubagentRequest {
+    pub prompt: String,
+    pub region: BuildingRegion,
+    pub allow_subagents: bool,
+}
+
+/// Launches one building subagent for the current shared build. Transports
+/// implement this without coupling the harness to server lifecycle types.
+pub trait BuildingSubagentSpawner: Send + Sync {
+    fn spawn<'a>(&'a self, request: BuildingSubagentRequest)
+        -> IoFuture<'a, Result<Value, String>>;
+}
+
+pub const BUILDING_SUBAGENT_TOOL: &str = "building_subagent";
+const MAX_SUBAGENT_PROMPT_BYTES: usize = 4_000;
+
+pub fn building_subagent_description() -> &'static str {
+    "Spawn a building subagent to work on an inclusive region of the shared world. The subagent has its own model run and build tools. By default the subagent cannot spawn further subagents; set allow_subagents to true to allow it."
+}
+
+pub fn building_subagent_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "prompt": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": MAX_SUBAGENT_PROMPT_BYTES,
+                "description": "Task instructions for the building subagent"
+            },
+            "region": {
+                "type": "object",
+                "properties": {
+                    "from_pos": position_schema("Region corner [x,y,z], inclusive"),
+                    "to_pos": position_schema("Other region corner [x,y,z], inclusive")
+                },
+                "required": ["from_pos", "to_pos"],
+                "additionalProperties": false,
+                "description": "Inclusive region the subagent should work within"
+            },
+            "allow_subagents": {
+                "type": "boolean",
+                "default": false,
+                "description": "Allow the spawned subagent to spawn further building subagents (default false)"
+            }
+        },
+        "required": ["prompt", "region"],
+        "additionalProperties": false
+    })
+}
+
+/// Parse and validate model-facing `building_subagent` arguments. World
+/// bounds are checked separately once the target world is known.
+pub fn parse_building_subagent_request(args: &Value) -> Result<BuildingSubagentRequest, String> {
+    let object = args
+        .as_object()
+        .ok_or_else(|| "building_subagent arguments must be a JSON object".to_string())?;
+    for key in object.keys() {
+        if !matches!(key.as_str(), "prompt" | "region" | "allow_subagents") {
+            return Err(format!("unknown building_subagent argument '{key}'"));
+        }
+    }
+    let prompt = object
+        .get("prompt")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing required string argument 'prompt'".to_string())?
+        .trim();
+    if prompt.is_empty() {
+        return Err("prompt must not be empty".to_string());
+    }
+    if prompt.len() > MAX_SUBAGENT_PROMPT_BYTES {
+        return Err(format!(
+            "prompt must be at most {MAX_SUBAGENT_PROMPT_BYTES} bytes"
+        ));
+    }
+    let region = parse_building_region(
+        object
+            .get("region")
+            .ok_or_else(|| "missing required region argument".to_string())?,
+    )?;
+    let allow_subagents = match object.get("allow_subagents") {
+        None => false,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| "allow_subagents must be a boolean".to_string())?,
+    };
+    Ok(BuildingSubagentRequest {
+        prompt: prompt.to_string(),
+        region,
+        allow_subagents,
+    })
+}
+
+fn parse_building_region(value: &Value) -> Result<BuildingRegion, String> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| "region must be an object with from_pos and to_pos".to_string())?;
+    if object.len() != 2 {
+        return Err("region requires only from_pos and to_pos".to_string());
+    }
+    let from = object
+        .get("from_pos")
+        .ok_or_else(|| "region requires from_pos and to_pos".to_string())?;
+    let to = object
+        .get("to_pos")
+        .ok_or_else(|| "region requires from_pos and to_pos".to_string())?;
+    let from = parse_building_pos(from, "from_pos")?;
+    let to = parse_building_pos(to, "to_pos")?;
+    Ok(BuildingRegion {
+        min: std::array::from_fn(|axis| from[axis].min(to[axis])),
+        max: std::array::from_fn(|axis| from[axis].max(to[axis])),
+    })
+}
+
+fn parse_building_pos(value: &Value, name: &str) -> Result<Pos, String> {
+    let array = value
+        .as_array()
+        .filter(|array| array.len() == 3)
+        .ok_or_else(|| format!("{name} must be a [x,y,z] integer array"))?;
+    let mut pos = [0i32; 3];
+    for (axis, value) in array.iter().enumerate() {
+        pos[axis] = value
+            .as_i64()
+            .and_then(|number| i32::try_from(number).ok())
+            .ok_or_else(|| format!("{name}[{axis}] must be an integer"))?;
+    }
+    Ok(pos)
+}
+
+/// Ensure a parsed region lies inside the target world's validated bounds.
+pub fn validate_building_region(
+    region: &BuildingRegion,
+    bounds_min: Pos,
+    bounds_max: Pos,
+) -> Result<(), String> {
+    for axis in 0..3 {
+        if axis == 1
+            && (!(COORD_MIN..=COORD_MAX).contains(&region.min[axis])
+                || !(COORD_MIN..=COORD_MAX).contains(&region.max[axis]))
+        {
+            return Err(format!(
+                "building_subagent region on axis {axis} must be within {COORD_MIN}..={COORD_MAX}"
+            ));
+        }
+        if region.min[axis] < bounds_min[axis] || region.max[axis] > bounds_max[axis] {
+            return Err(format!(
+                "building_subagent region on axis {axis} must be within world bounds {}..={}",
+                bounds_min[axis], bounds_max[axis]
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Observes successful world tool operations without coupling the harness to a
@@ -94,7 +290,10 @@ fn tools_for_agent_context(
     observer: Option<Arc<dyn WorldObserver>>,
     tool_policy: HarnessToolPolicy,
 ) -> Vec<DynamicTool> {
-    let mut tools = vec![make_feedback_tool(io), make_yield_tool(io)];
+    let mut tools = vec![make_yield_tool(io)];
+    if !tool_policy.disabled_tools.contains("request_feedback") {
+        tools.insert(0, make_feedback_tool(io));
+    }
     let policy = world
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -120,6 +319,11 @@ fn tools_for_agent_context(
             tool_policy.render_max_height,
         ));
     }
+    if let Some(spawner) = tool_policy.building_subagent.clone() {
+        if !tool_policy.disabled_tools.contains(BUILDING_SUBAGENT_TOOL) {
+            tools.push(make_building_subagent_tool(world, io, spawner));
+        }
+    }
     #[cfg(not(feature = "render"))]
     let _ = render_available;
     tools
@@ -135,6 +339,56 @@ pub fn tool_names() -> Vec<&'static str> {
     #[cfg(feature = "render")]
     names.push("render");
     names
+}
+
+fn make_building_subagent_tool(
+    world: &SharedWorld,
+    io: &Arc<dyn HarnessIo>,
+    spawner: Arc<dyn BuildingSubagentSpawner>,
+) -> DynamicTool {
+    let world = world.clone();
+    let io = io.clone();
+    DynamicTool::new_with_context(
+        ToolName::new(BUILDING_SUBAGENT_TOOL).expect("static tool names are valid"),
+        building_subagent_description().to_string(),
+        building_subagent_schema(),
+        move |_context, args| {
+            let world = world.clone();
+            let io = io.clone();
+            let spawner = spawner.clone();
+            Box::pin(async move {
+                io.on_tool_call(BUILDING_SUBAGENT_TOOL, &args);
+                let request = match parse_building_subagent_request(&args) {
+                    Ok(request) => request,
+                    Err(error) => {
+                        io.on_tool_result(BUILDING_SUBAGENT_TOOL, &json!({"error": error}));
+                        return Err(ToolExecutionError::invalid_args(error));
+                    }
+                };
+                let bounds = {
+                    let world = world
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let policy = world.policy();
+                    (policy.bounds_min, policy.bounds_max)
+                };
+                if let Err(error) = validate_building_region(&request.region, bounds.0, bounds.1) {
+                    io.on_tool_result(BUILDING_SUBAGENT_TOOL, &json!({"error": error}));
+                    return Err(ToolExecutionError::invalid_args(error));
+                }
+                match spawner.spawn(request).await {
+                    Ok(value) => {
+                        io.on_tool_result(BUILDING_SUBAGENT_TOOL, &value);
+                        Ok(ToolOutput::json(value))
+                    }
+                    Err(error) => {
+                        io.on_tool_result(BUILDING_SUBAGENT_TOOL, &json!({"error": error}));
+                        Err(ToolExecutionError::other(error))
+                    }
+                }
+            })
+        },
+    )
 }
 
 fn make_world_tool(
@@ -667,6 +921,89 @@ mod tests {
         assert!(!names.iter().any(|name| name.as_ref() == "export_litematic"));
         assert!(tool_names().contains(&"yield"));
         assert!(!tool_names().contains(&"export_litematic"));
+    }
+
+    #[test]
+    fn building_subagent_tool_requires_policy_spawner_and_valid_arguments() {
+        let world = shared_world(World::new());
+        let io: Arc<dyn HarnessIo> = Arc::new(crate::io::NullIo::default());
+        let default_tools =
+            tools_for_model_with_policy(&world, &io, false, HarnessToolPolicy::default());
+        assert!(!default_tools
+            .iter()
+            .any(|tool| tool.name().as_str() == BUILDING_SUBAGENT_TOOL));
+
+        let policy = HarnessToolPolicy {
+            building_subagent: Some(Arc::new(StubSubagentSpawner)),
+            ..HarnessToolPolicy::default()
+        };
+        let tools = tools_for_model_with_policy(&world, &io, false, policy.clone());
+        assert!(tools
+            .iter()
+            .any(|tool| tool.name().as_str() == BUILDING_SUBAGENT_TOOL));
+        let mut disabled = policy;
+        disabled
+            .disabled_tools
+            .insert(BUILDING_SUBAGENT_TOOL.to_string());
+        let tools = tools_for_model_with_policy(&world, &io, false, disabled);
+        assert!(!tools
+            .iter()
+            .any(|tool| tool.name().as_str() == BUILDING_SUBAGENT_TOOL));
+
+        let request = parse_building_subagent_request(&json!({
+            "prompt": "Build a small tower.",
+            "region": {"from_pos": [3, 4, 5], "to_pos": [-1, 0, 2]}
+        }))
+        .unwrap();
+        assert_eq!(request.prompt, "Build a small tower.");
+        assert_eq!(request.region.min, [-1, 0, 2]);
+        assert_eq!(request.region.max, [3, 4, 5]);
+        assert!(!request.allow_subagents);
+
+        let allowed = parse_building_subagent_request(&json!({
+            "prompt": "Build a tower.",
+            "region": {"from_pos": [0, 0, 0], "to_pos": [1, 1, 1]},
+            "allow_subagents": true
+        }))
+        .unwrap();
+        assert!(allowed.allow_subagents);
+
+        for invalid in [
+            json!({"region": {"from_pos": [0, 0, 0], "to_pos": [1, 1, 1]}}),
+            json!({"prompt": "   ", "region": {"from_pos": [0, 0, 0], "to_pos": [1, 1, 1]}}),
+            json!({"prompt": "Build", "region": {"from_pos": [0, 0], "to_pos": [1, 1, 1]}}),
+            json!({"prompt": "Build", "region": {"from_pos": [0, 0, 0], "to_pos": [1, 1, 1], "extra": 1}}),
+            json!({"prompt": "Build", "region": {"from_pos": [0, 0, 0], "to_pos": [1, 1, 1]}, "allow_subagents": "yes"}),
+            json!({"prompt": "Build", "region": [[0, 0, 0], [1, 1, 1]]}),
+        ] {
+            assert!(
+                parse_building_subagent_request(&invalid).is_err(),
+                "{invalid}"
+            );
+        }
+
+        let region = BuildingRegion {
+            min: [0, -64, 0],
+            max: [1, 320, 1],
+        };
+        assert!(validate_building_region(&region, [-64, -64, -64], [319, 319, 319]).is_err());
+        let region = BuildingRegion {
+            min: [-1, 0, 0],
+            max: [1, 1, 1],
+        };
+        assert!(validate_building_region(&region, [0, 0, 0], [16, 16, 16]).is_err());
+        assert!(validate_building_region(&region, [-1, 0, 0], [16, 16, 16]).is_ok());
+    }
+
+    struct StubSubagentSpawner;
+
+    impl BuildingSubagentSpawner for StubSubagentSpawner {
+        fn spawn<'a>(
+            &'a self,
+            request: BuildingSubagentRequest,
+        ) -> IoFuture<'a, Result<Value, String>> {
+            Box::pin(async move { Ok(json!({"prompt": request.prompt})) })
+        }
     }
 
     #[test]

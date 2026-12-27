@@ -278,7 +278,7 @@ async fn run_async(
     if mcp_enabled {
         #[cfg(feature = "mcp")]
         {
-            return run_mcp_server(resource_pack_path, _policy).await;
+            return run_mcp_server(&cli, resource_pack_path, _policy).await;
         }
         #[cfg(not(feature = "mcp"))]
         {
@@ -407,6 +407,7 @@ fn save_snapshot(
 
 #[cfg(feature = "mcp")]
 async fn run_mcp_server(
+    cli: &Cli,
     resource_pack_path: Option<PathBuf>,
     policy: blocksmith_server::config::ServerPolicy,
 ) -> Result<(), String> {
@@ -425,7 +426,8 @@ async fn run_mcp_server(
         ));
     }
 
-    let config = blocksmith_server::mcp::McpServerConfig::from_policy(&policy)?;
+    let mut config = blocksmith_server::mcp::McpServerConfig::from_policy(&policy)?;
+    apply_mcp_cli_settings(&mut config, cli);
     let result = blocksmith_server::mcp::serve_with_shutdown(coordinator, config, async {
         let _ = tokio::signal::ctrl_c().await;
     })
@@ -469,7 +471,8 @@ async fn run_web_and_mcp(
     if let Some(path) = resource_pack_path.as_deref() {
         coordinator.set_default_resource_pack_from_path(path)?;
     }
-    let mcp_config = blocksmith_server::mcp::McpServerConfig::from_policy(&policy)?;
+    let mut mcp_config = blocksmith_server::mcp::McpServerConfig::from_policy(&policy)?;
+    apply_mcp_cli_settings(&mut mcp_config, cli);
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let web = tokio::spawn(blocksmith_server::web::serve_with_coordinator_and_shutdown(
@@ -514,6 +517,13 @@ async fn run_web_and_mcp(
     };
     let _ = tokio::fs::remove_dir_all(output_root).await;
     result
+}
+
+#[cfg(feature = "mcp")]
+fn apply_mcp_cli_settings(config: &mut blocksmith_server::mcp::McpServerConfig, cli: &Cli) {
+    config.schematics_dir = cli.schematics.clone();
+    config.max_turns = cli.max_turns;
+    config.max_rounds = cli.max_rounds;
 }
 
 #[cfg(all(feature = "web", feature = "mcp"))]

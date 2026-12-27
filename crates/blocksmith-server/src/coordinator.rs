@@ -4,9 +4,9 @@ use crate::config::ServerPolicy;
 use crate::registry::{
     SessionError, SessionHandle, SessionRegistry, SessionRegistryConfig, SharedWorld,
 };
-#[cfg(feature = "web")]
+#[cfg(any(feature = "web", feature = "mcp"))]
 use crate::runtime::{BuildRuntime, RunningAgent};
-#[cfg(feature = "web")]
+#[cfg(any(feature = "web", feature = "mcp"))]
 use blocksmith_harness::io::HarnessIo;
 use blocksmith_world_manager::World;
 use std::collections::HashMap;
@@ -310,18 +310,18 @@ struct StartupState {
 /// One build's transport-independent runtime and initialization state.
 pub struct BuildSession {
     session: SessionHandle,
-    #[cfg(feature = "web")]
+    #[cfg(any(feature = "web", feature = "mcp"))]
     runtime: BuildRuntime,
     startup: Mutex<StartupState>,
 }
 
 impl BuildSession {
     fn new(session: SessionHandle, _registry: SessionRegistry, _output_root: PathBuf) -> Self {
-        #[cfg(feature = "web")]
+        #[cfg(any(feature = "web", feature = "mcp"))]
         let runtime = BuildRuntime::new(session.clone(), _registry, _output_root);
         Self {
             session,
-            #[cfg(feature = "web")]
+            #[cfg(any(feature = "web", feature = "mcp"))]
             runtime,
             startup: Mutex::new(StartupState {
                 established: false,
@@ -339,7 +339,7 @@ impl BuildSession {
         &self.session
     }
 
-    #[cfg(feature = "web")]
+    #[cfg(any(feature = "web", feature = "mcp"))]
     pub fn runtime(&self) -> &BuildRuntime {
         &self.runtime
     }
@@ -391,7 +391,7 @@ impl BuildSession {
             .established
     }
 
-    #[cfg(feature = "web")]
+    #[cfg(any(feature = "web", feature = "mcp"))]
     pub fn reserve_agent(&self, io: Arc<dyn HarnessIo>) -> Result<RunningAgent, SessionError> {
         self.runtime.reserve_agent(io)
     }

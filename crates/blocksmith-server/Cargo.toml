@@ -8,7 +8,7 @@ build = "build.rs"
 default = []
 render = ["dep:base64", "dep:blocksmith-render", "dep:tokio"]
 web = ["dep:axum", "dep:blocksmith-harness", "dep:flate2", "dep:rig", "dep:serde_json", "dep:tokio", "blocksmith-harness/render", "render"]
-mcp = ["dep:axum", "dep:futures", "dep:rmcp", "dep:serde_json", "dep:tokio"]
+mcp = ["dep:axum", "dep:blocksmith-harness", "dep:futures", "dep:rig", "dep:rmcp", "dep:serde_json", "dep:tokio"]
 
 [dependencies]
 base64 = { version = "0.22", optional = true }

@@ -1,6 +1,6 @@
 //! In-memory build sessions managed by the server.
 
-#[cfg(feature = "web")]
+#[cfg(any(feature = "web", feature = "mcp"))]
 use blocksmith_harness::tools::WorldObserver;
 use blocksmith_world_manager::World;
 use std::collections::HashMap;
@@ -461,7 +461,7 @@ impl Drop for SessionOperation {
     }
 }
 
-#[cfg(feature = "web")]
+#[cfg(any(feature = "web", feature = "mcp"))]
 impl WorldObserver for SessionHandle {
     fn on_success(&self, _tool: &str, _world: &World) {
         self.core.revision.fetch_add(1, Ordering::Release);

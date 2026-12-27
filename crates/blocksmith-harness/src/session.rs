@@ -6,7 +6,7 @@
 //! can later reuse it verbatim with a socket-backed `HarnessIo`.
 
 use crate::io::HarnessIo;
-use crate::tools::{HarnessToolPolicy, SharedWorld, WorldObserver};
+use crate::tools::{HarnessToolPolicy, SharedWorld, WorldObserver, BUILDING_SUBAGENT_TOOL};
 use crate::world::{World, WorldPolicy};
 use futures_util::StreamExt;
 use rig::agent::MultiTurnStreamItem;
@@ -192,6 +192,18 @@ fn system_prompt_with_tool_policy(
     } else {
         ""
     };
+    let subagent_line = if tool_policy.building_subagent.is_some()
+        && enabled(BUILDING_SUBAGENT_TOOL)
+    {
+        "- Use building_subagent(prompt, region) when delegating a well-scoped part of the work to a building subagent that shares this world; region is an inclusive box with from_pos and to_pos. Subagents cannot spawn further subagents unless allow_subagents is true.\n"
+    } else {
+        ""
+    };
+    let feedback_line = if enabled("request_feedback") {
+        "- Use request_feedback(question) only when a necessary ambiguity blocks correct completion; it pauses work until the user replies. Do not guess or continue before the answer, and do not ask optional questions.\n"
+    } else {
+        ""
+    };
     let fill_tools = tool_list(&[
         "fill",
         "shell",
@@ -299,8 +311,7 @@ fn system_prompt_with_tool_policy(
          Simple builds need only the default layer.\n\
          Rules:\n\
          - Do only the work the user requested and what is necessary to complete it; do not add unrelated features or extra work. Ask for clarification if the requested scope is unclear.\n\
-         - Before making edits, review the current composite world and existing layers when available. This may be a shared session; continue from existing work and do not assume the world is empty unless the user explicitly requests a clean start.\n\
-         - Use request_feedback(question) only when a necessary ambiguity blocks correct completion; it pauses work until the user replies. Do not guess or continue before the answer, and do not ask optional questions.\n\
+         {feedback_line}- Before making edits, review the current composite world and existing layers when available. This may be a shared session; continue from existing work and do not assume the world is empty unless the user explicitly requests a clean start.\n\
          - When multiple tool calls are independent and all arguments are known, call them together in one response to avoid unnecessary round trips. Wait for results before any call that depends on a prior result or world change; keep feedback, review/fix cycles, and validation in their required sequence.\n\
          - Block arguments accept Minecraft ids with or without the minecraft: namespace, such as stone or oak_stairs[facing=north,half=bottom]. \
            {block_state_line} \
@@ -314,7 +325,7 @@ fn system_prompt_with_tool_policy(
          - Build tools write to the active layer; queries read the composite of enabled layers.\n\
          - If the read-only user_provided layer is present, it is the user's original build at the bottom of the stack; never select, alter, disable, clear, or delete it. Make all changes in an editable layer.\n\
          - The first user message may include front and elevated views of the original build; inspect both as visual context before making changes.\n\
-         {weighted_line}{schematic_line}{render_line}{inspection_line}\
+         {weighted_line}{schematic_line}{render_line}{subagent_line}{inspection_line}\
          When you have completed the requested changes for now, call yield as your final tool call with a brief message to the user. This ends the current agentic turn set and waits for the user's next instruction; after they respond, continue from the existing shared world. {reuse_line}",
         mnx = policy.bounds_min[0],
         mxx = policy.bounds_max[0],
@@ -330,6 +341,8 @@ fn system_prompt_with_tool_policy(
         weighted_line = weighted_line,
         schematic_line = schematic_line,
         render_line = render_line,
+        subagent_line = subagent_line,
+        feedback_line = feedback_line,
         inspection_line = inspection_line,
         reuse_line = reuse_line,
     )
@@ -1244,6 +1257,8 @@ mod tests {
                 "save",
                 "load",
                 "paste",
+                "request_feedback",
+                "building_subagent",
             ]
             .into_iter()
             .map(str::to_string)
@@ -1258,6 +1273,8 @@ mod tests {
         assert!(!prompt.contains("save(name"));
         assert!(!prompt.contains("load(name"));
         assert!(!prompt.contains("paste reads"));
+        assert!(!prompt.contains("request_feedback(question)"));
+        assert!(!prompt.contains("building_subagent("));
         assert!(prompt.contains("call yield as your final tool call"));
     }
 
