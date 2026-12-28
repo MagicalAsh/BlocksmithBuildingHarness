@@ -61,7 +61,7 @@ Options:
   --max-rounds <N>    Prompt rounds before giving up (default: 20 interactive, 6 headless)
   --web               Start the localhost browser UI (build with --features web)
   --mcp               Start the Streamable HTTP MCP server (build with --features mcp)
-  --mcp-address <IP:PORT> MCP listen address (default: 127.0.0.1:8081; requires MCP enabled)
+  --mcp-address <IP:PORT> Standalone MCP listen address (default: 127.0.0.1:8081; requires MCP enabled; ignored with --web)
   --server-config <FILE> Load settings from FILE; may enable web/MCP (default: optional ./server.toml)
   --write-config <FILE> Write documented default server settings to FILE, then exit
   -h, --help          Show this help
@@ -463,8 +463,6 @@ async fn run_web_and_mcp(
     resource_pack_path: Option<PathBuf>,
     policy: blocksmith_server::config::ServerPolicy,
 ) -> Result<(), String> {
-    use tokio::sync::watch;
-
     let coordinator =
         blocksmith_server::coordinator::ServerCoordinator::from_policy(policy.clone())?;
     let output_root = coordinator.output_root().to_path_buf();
@@ -474,47 +472,19 @@ async fn run_web_and_mcp(
     let mut mcp_config = blocksmith_server::mcp::McpServerConfig::from_policy(&policy)?;
     apply_mcp_cli_settings(&mut mcp_config, cli);
 
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let web = tokio::spawn(blocksmith_server::web::serve_with_coordinator_and_shutdown(
-        coordinator.clone(),
+    let result = blocksmith_server::web::serve_with_coordinator_and_mcp_and_shutdown(
+        coordinator,
         cli.output.clone(),
         cli.schematics.clone(),
         cli.max_turns,
         cli.max_rounds,
         None,
-        wait_for_shutdown(shutdown_rx),
-    ));
-    let mcp = tokio::spawn(blocksmith_server::mcp::serve_with_shutdown(
-        coordinator,
         mcp_config,
-        wait_for_shutdown(shutdown_tx.subscribe()),
-    ));
-    tokio::pin!(web);
-    tokio::pin!(mcp);
-
-    let result = tokio::select! {
-        web_result = &mut web => {
-            let _ = shutdown_tx.send(true);
-            let web_result = task_result("web", web_result);
-            let mcp_result = task_result("MCP", mcp.await);
-            combine_server_results(web_result, mcp_result)
-        }
-        mcp_result = &mut mcp => {
-            let _ = shutdown_tx.send(true);
-            let mcp_result = task_result("MCP", mcp_result);
-            let web_result = task_result("web", web.await);
-            combine_server_results(web_result, mcp_result)
-        }
-        signal = tokio::signal::ctrl_c() => {
-            let _ = shutdown_tx.send(true);
-            let web_result = task_result("web", web.await);
-            let mcp_result = task_result("MCP", mcp.await);
-            match signal {
-                Ok(()) => combine_server_results(web_result, mcp_result),
-                Err(error) => Err(format!("failed to listen for Ctrl+C: {error}")),
-            }
-        }
-    };
+        async {
+            let _ = tokio::signal::ctrl_c().await;
+        },
+    )
+    .await;
     let _ = tokio::fs::remove_dir_all(output_root).await;
     result
 }
@@ -524,28 +494,6 @@ fn apply_mcp_cli_settings(config: &mut blocksmith_server::mcp::McpServerConfig, 
     config.schematics_dir = cli.schematics.clone();
     config.max_turns = cli.max_turns;
     config.max_rounds = cli.max_rounds;
-}
-
-#[cfg(all(feature = "web", feature = "mcp"))]
-async fn wait_for_shutdown(mut receiver: tokio::sync::watch::Receiver<bool>) {
-    while !*receiver.borrow() {
-        if receiver.changed().await.is_err() {
-            break;
-        }
-    }
-}
-
-#[cfg(all(feature = "web", feature = "mcp"))]
-fn task_result(
-    name: &str,
-    result: Result<Result<(), String>, tokio::task::JoinError>,
-) -> Result<(), String> {
-    result.map_err(|error| format!("{name} listener task failed: {error}"))?
-}
-
-#[cfg(all(feature = "web", feature = "mcp"))]
-fn combine_server_results(web: Result<(), String>, mcp: Result<(), String>) -> Result<(), String> {
-    web.and(mcp)
 }
 
 fn default_temperature(supports_temperature: Option<bool>) -> Option<f64> {

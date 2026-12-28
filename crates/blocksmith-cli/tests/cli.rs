@@ -253,7 +253,7 @@ fn both_listeners_can_be_enabled_by_server_config() {
     let dir = TestDir::new();
     dir.write(
         "server.toml",
-        "[server]\nweb_enabled = true\nmcp_enabled = true\n[mcp]\nlisten_addr = '127.0.0.1:0'\n[env]\nmodel = 'config-model'\nopenai_base_url = 'http://127.0.0.1:9/v1'\nopenai_api_key = 'config-key'\nweb_port = '0'\n",
+        "[server]\nweb_enabled = true\nmcp_enabled = true\n[mcp]\nlisten_addr = '192.0.2.1:1'\n[env]\nmodel = 'config-model'\nopenai_base_url = 'http://127.0.0.1:9/v1'\nopenai_api_key = 'config-key'\nweb_port = '0'\n",
     );
     let mut child = ChildCleanup(
         Command::new(env!("CARGO_BIN_EXE_blocksmith-harness"))
@@ -286,12 +286,18 @@ fn both_listeners_can_be_enabled_by_server_config() {
         }
         lines.push(line);
     }
+    let ui_line = lines
+        .iter()
+        .find(|line| line.starts_with("Minecraft Build Harness UI:"))
+        .expect("server should report the web UI address");
+    let address = ui_line
+        .trim()
+        .strip_prefix("Minecraft Build Harness UI: http://")
+        .and_then(|address| address.strip_suffix('/'))
+        .expect("web UI line should contain its address");
     assert!(lines
         .iter()
-        .any(|line| line.starts_with("Minecraft Build Harness UI:")));
-    assert!(lines
-        .iter()
-        .any(|line| line.starts_with("MCP listening at http://")));
+        .any(|line| line.trim() == format!("MCP listening at http://{address}/mcp")));
 }
 
 fn assert_reached_openai_config(output: &Output) {

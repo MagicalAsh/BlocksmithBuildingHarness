@@ -63,7 +63,7 @@ The default output path is `build.litematic`. The CLI application writes the sna
 | `--resource-pack <ZIP>` | Select a Java resource-pack ZIP; requires `--features render`, `--features web`, or `--features 'mcp,render'`. |
 | `--web` | Start the browser interface; requires building with `--features web`. |
 | `--mcp` | Start the model-independent Streamable HTTP MCP server; requires building with `--features mcp`. |
-| `--mcp-address <IP:PORT>` | Set the MCP listener address independently of `WEB_PORT`; defaults to `127.0.0.1:8081`. Requires `--mcp` or `server.mcp_enabled = true`. |
+| `--mcp-address <IP:PORT>` | Set the standalone MCP listener address; defaults to `127.0.0.1:8081`. Requires `--mcp` or `server.mcp_enabled = true`. Ignored when web is enabled; MCP then shares `WEB_PORT`. |
 | `--server-config <FILE>` | Load shared server settings from a TOML file, including listener enablement and environment defaults. Without it, an optional `server.toml` in the working directory is used. |
 | `--write-config <FILE>` | Write a documented default server configuration to a new file and exit; does not require server features and never overwrites an existing file. |
 | `--help` | Print all available options. |
@@ -97,9 +97,16 @@ error. Settings are loaded once at startup and shared by browser and MCP
 sessions; restart the server to apply changes. Existing environment values
 take precedence over `[env]` in the TOML file, which in turn supplies values
 not otherwise set. Explicit `--mcp-address` takes precedence over
-`MCP_LISTEN_ADDR` and `mcp.listen_addr`.
+`MCP_LISTEN_ADDR` and `mcp.listen_addr` when MCP runs alone.
 
-Set `server.web_enabled` and/or `server.mcp_enabled` to `true` to start the corresponding listeners without passing `--web` or `--mcp`; both are `false` by default. CLI flags can still enable listeners, and the executable must include the corresponding Cargo feature. For example, after putting the desired settings and provider credentials in `server.toml`, start both configured listeners with:
+Set `server.web_enabled` and/or `server.mcp_enabled` to `true` to start the
+corresponding listeners without passing `--web` or `--mcp`; both are `false`
+by default. CLI flags can still enable listeners, and the executable must
+include the corresponding Cargo feature. When both are enabled, MCP is
+served on the browser port at `/mcp`, and the standalone MCP listen address
+is ignored. For example, after putting the desired settings and provider
+credentials in `server.toml`, start the browser server with MCP mounted on
+the same port:
 
 ```powershell
 cargo run --features 'web,mcp' -- --server-config .\server.toml
@@ -116,7 +123,12 @@ The file supports these settings (all values shown in the example are the defaul
 - `world.max_fill_blocks` and `world.max_shape_blocks`: separate positive block-count limits for fill operations and derived shapes, each defaulting to `4096`.
 - `render.tool_max_width` and `render.tool_max_height`: positive maximum dimensions for native/harness and MCP render tools, defaulting to `960` by `540`. `render.web_max_pixels` separately limits browser render requests and defaults to `786432` pixels. Fixed completion images and rendering availability are unchanged.
 - `sessions.max_sessions`, `sessions.max_agents_per_session`, and `sessions.idle_timeout_secs`: shared session capacity and idle lifetime; defaults are `32`, `4`, and `1800` seconds.
-- `mcp.listen_addr`, `mcp.max_transport_sessions`, `mcp.idle_timeout_secs`, and `mcp.max_request_body_bytes`: MCP listener and transport settings; defaults are `127.0.0.1:8081`, `128`, `1800` seconds, and `1048576` bytes. The request body ceiling cannot exceed 1 MiB.
+- `mcp.listen_addr`, `mcp.max_transport_sessions`,
+  `mcp.idle_timeout_secs`, and `mcp.max_request_body_bytes`: MCP listener
+  and transport settings; defaults are `127.0.0.1:8081`, `128`, `1800`
+  seconds, and `1048576` bytes. `mcp.listen_addr` applies only when MCP
+  runs alone; with web enabled, MCP shares `WEB_PORT`. The request body
+  ceiling cannot exceed 1 MiB.
 - `mcp.management_only`: when `true`, the MCP server exposes only
   management tools such as `building_subagent`, `create_build_session`,
   and `join_session`. Direct world-building and render tools stay hidden
@@ -141,7 +153,8 @@ The existing environment overrides `WEB_MAX_SESSIONS`,
 `WEB_MAX_AGENTS_PER_SESSION`, `WEB_SESSION_IDLE_SECS`,
 `WEB_MAX_UPLOAD_BYTES`, `MCP_LISTEN_ADDR`, `MCP_MAX_TRANSPORT_SESSIONS`,
 and `MCP_SESSION_IDLE_SECS` take precedence over their corresponding file
-settings. Session and transport counts/timeouts, operation caps, and
+settings. `MCP_LISTEN_ADDR` applies only when MCP runs alone. Session and
+transport counts/timeouts, operation caps, and
 render caps must be positive; `WEB_MAX_UPLOAD_BYTES` may be zero to disable
 uploads. Increasing operation, render, or upload limits can increase
 server CPU, memory, or GPU usage.
@@ -220,7 +233,10 @@ The optional native `render` tool is disabled in the default build. To enable it
 
 ## MCP server
 
-The optional MCP server uses stateful Streamable HTTP at `http://127.0.0.1:8081/mcp` by default. It is model-independent: MCP-only startup does not construct an agent and does not require `MODEL`, `OPENAI_BASE_URL`, or `OPENAI_API_KEY`.
+The optional MCP server uses stateful Streamable HTTP at
+`http://127.0.0.1:8081/mcp` when it runs alone. It is model-independent:
+MCP-only startup does not construct an agent and does not require `MODEL`,
+`OPENAI_BASE_URL`, or `OPENAI_API_KEY`.
 
 Build and start MCP by itself:
 
@@ -228,34 +244,43 @@ Build and start MCP by itself:
 cargo run --features mcp -- --mcp
 ```
 
-To run it alongside the browser server, build both features and pass both flags, or enable both listeners in the server config. The browser remains loopback-only on `WEB_PORT` (default `8080`); MCP uses its separate listener:
+To run it alongside the browser server, build both features and pass both
+flags, or enable both listeners in the server config. The browser remains
+loopback-only, and MCP shares its `WEB_PORT` listener (default `8080`), so
+the combined endpoint is `http://127.0.0.1:8080/mcp`:
 
 ```powershell
 cargo run --features 'web,mcp' -- --web --mcp
 ```
 
+MCP uses `mcp.listen_addr` (or `MCP_LISTEN_ADDR` / `--mcp-address`) only
+when running without the browser server.
+
 In VS Code, open **Chat: Open Customizations**, choose **MCP Servers**,
 select **Add Server**, choose **HTTP**, and enter
-`http://127.0.0.1:8081/mcp` with a server name. The same endpoint can be
-configured through the VS Code MCP Servers UI. After connecting, call
-`create_build_session` to create a build or `join_session` with a saved
-session ID. Browser-created sessions can be joined from MCP, and
-MCP-created sessions can be opened in the browser in the same process. A
-newly connected MCP transport must call either tool before using build
+`http://127.0.0.1:8080/mcp` for the combined server or
+`http://127.0.0.1:8081/mcp` for standalone MCP, with a server name. The same
+endpoint can be configured through the VS Code MCP Servers UI. After
+connecting, call `create_build_session` to create a build or `join_session`
+with a saved session ID. Browser-created sessions can be joined from MCP,
+and MCP-created sessions can be opened in the browser in the same process.
+A newly connected MCP transport must call either tool before using build
 tools, and can call either tool again later to create a new session or
 switch to another session.
 
 Builds are in-memory and isolated per build ID. They expire after 30 minutes without explicit create/join or successful tool activity by default; MCP initialization and tool discovery do not refresh build activity. MCP transports independently expire after 30 minutes idle, with a default maximum of 128 concurrent transport sessions. Build limits remain 32 sessions and 4 browser agents per build by default. Override build limits with `WEB_SESSION_IDLE_SECS`, `WEB_MAX_SESSIONS`, and `WEB_MAX_AGENTS_PER_SESSION`; MCP transport limits can be changed with `MCP_SESSION_IDLE_SECS` and `MCP_MAX_TRANSPORT_SESSIONS`. The default MCP request-body limit is 1 MiB.
 
 MCP access has **no authentication, authorization, TLS, or persistence**.
-Session IDs identify builds but are not credentials. The default listener
-is loopback-only; do not bind MCP to an untrusted network. For example,
-`--mcp-address 0.0.0.0:8081` exposes the unsecured MCP service to remote
-hosts and prints a prominent warning; it does not change the browser
-listener. Use MCP only on trusted networks. Browser schematic
-upload/download remains available, but MCP schematic import/export tools
-(including `paste` and `export_litematic`) are intentionally deferred; MCP
-also does not expose `request_feedback`.
+Session IDs identify builds but are not credentials. The default MCP
+listener is loopback-only; do not bind MCP to an untrusted network. For
+example, `--mcp-address 0.0.0.0:8081` exposes the unsecured standalone MCP
+service to remote hosts and prints a prominent warning; it does not change
+the browser listener. When both servers are enabled, MCP shares the
+loopback browser listener and ignores the MCP listen address. Use MCP only
+on trusted networks. Browser schematic upload/download remains available,
+but MCP schematic import/export tools (including `paste` and
+`export_litematic`) are intentionally deferred; MCP also does not expose
+`request_feedback`.
 
 The MCP `render` tool is omitted unless rendering is compiled. Enable it
 with `cargo run --features 'mcp,render' -- --mcp`; it returns text and PNG

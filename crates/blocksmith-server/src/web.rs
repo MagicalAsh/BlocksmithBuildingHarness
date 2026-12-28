@@ -1004,6 +1004,77 @@ pub async fn serve_with_coordinator_and_shutdown<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    serve_with_coordinator_and_routes(
+        coordinator,
+        _output_path,
+        schematics_dir,
+        max_turns,
+        max_rounds,
+        resource_pack_path,
+        None,
+        None,
+        shutdown,
+    )
+    .await
+}
+
+/// Start the browser interface and mount the MCP endpoint on the same
+/// listener and port.
+#[cfg(feature = "mcp")]
+pub async fn serve_with_coordinator_and_mcp_and_shutdown<F>(
+    coordinator: ServerCoordinator,
+    _output_path: String,
+    schematics_dir: String,
+    max_turns: usize,
+    max_rounds: usize,
+    resource_pack_path: Option<PathBuf>,
+    mut mcp_config: crate::mcp::McpServerConfig,
+    shutdown: F,
+) -> Result<(), String>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let address = web_listen_address()?;
+    mcp_config.listen_addr = address;
+    let mcp_router = crate::mcp::router(coordinator.clone(), mcp_config)?;
+    serve_with_coordinator_and_routes(
+        coordinator,
+        _output_path,
+        schematics_dir,
+        max_turns,
+        max_rounds,
+        resource_pack_path,
+        Some(mcp_router),
+        Some(address),
+        shutdown,
+    )
+    .await
+}
+
+fn web_listen_address() -> Result<SocketAddr, String> {
+    let port = match std::env::var("WEB_PORT") {
+        Ok(value) => value
+            .parse::<u16>()
+            .map_err(|_| "WEB_PORT must be a valid port number".to_string())?,
+        Err(_) => 8080,
+    };
+    Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))
+}
+
+async fn serve_with_coordinator_and_routes<F>(
+    coordinator: ServerCoordinator,
+    _output_path: String,
+    schematics_dir: String,
+    max_turns: usize,
+    max_rounds: usize,
+    resource_pack_path: Option<PathBuf>,
+    extra_router: Option<Router>,
+    mcp_address: Option<SocketAddr>,
+    shutdown: F,
+) -> Result<(), String>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     let model_name = std::env::var("MODEL")
         .ok()
         .filter(|model| !model.trim().is_empty())
@@ -1016,13 +1087,7 @@ where
     let openrouter_catalog =
         OpenRouterCatalog::load_if_openrouter(&base_url, api_key.as_deref()).await;
 
-    let port = match std::env::var("WEB_PORT") {
-        Ok(value) => value
-            .parse::<u16>()
-            .map_err(|_| "WEB_PORT must be a valid port number".to_string())?,
-        Err(_) => 8080,
-    };
-    let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let address = web_listen_address()?;
     let default_resource_pack = resource_pack_path
         .as_deref()
         .map(read_default_resource_pack)
@@ -1054,7 +1119,11 @@ where
         max_rounds,
     }));
 
-    let app = router(state.clone());
+    let web_app = router(state.clone());
+    let app = match extra_router {
+        Some(extra_router) => web_app.merge(extra_router),
+        None => web_app,
+    };
     let listener = TcpListener::bind(address)
         .await
         .map_err(|error| format!("cannot bind web UI to {address}: {error}"))?;
@@ -1068,6 +1137,10 @@ where
     });
 
     println!("Minecraft Build Harness UI: http://{address}/");
+    if mcp_address.is_some() {
+        println!("MCP listening at http://{address}/mcp");
+    }
+    let _ = std::io::Write::flush(&mut std::io::stdout());
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
         .await

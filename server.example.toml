@@ -48,7 +48,8 @@ max_agents_per_session = 4
 idle_timeout_secs = 1800
 
 [mcp]
-# MCP HTTP listener address. --mcp-address and MCP_LISTEN_ADDR override this.
+# Standalone MCP HTTP listener address. --mcp-address and MCP_LISTEN_ADDR
+# override this. Ignored when web is enabled; MCP then shares WEB_PORT.
 listen_addr = "127.0.0.1:8081"
 # Maximum simultaneous MCP transport sessions.
 max_transport_sessions = 128
