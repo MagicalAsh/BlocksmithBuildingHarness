@@ -1,0 +1,99 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build and test (${{ matrix.os }})
+    if: startsWith(github.event.head_commit.message, "release: ")
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: blocksmith-harness-linux
+            binary: target/release/blocksmith-harness
+          - os: windows-latest
+            artifact: blocksmith-harness-windows
+            binary: target/release/blocksmith-harness.exe
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+      - name: Install Linux dependencies
+        if: runner.os == "Linux'
+        run: sudo apt-get update && sudo apt-get install -y libwayland-dev
+      - name: Build
+        run: cargo build --workspace --release --locked
+      - name: Test
+        run: cargo test --workspace --release --locked
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.binary }}
+          if-no-files-found: error
+
+  release:
+    name: Create GitHub release
+    needs: build
+    if: startsWith(github.event.head_commit.message, 'release: ')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+      - name: Download build artifacts
+        uses: actions/download-artifact@v7
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Determine release tag
+        id: tag
+        shell: bash
+        env:
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          subject="${COMMIT_MESSAGE%%$'\n'*}"
+          version="${subject#release: }"
+          version="$(printf '%s' "$version" | tr -d '[:space:]')"
+          if [[ "$version" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            tag="v${version#v}"
+          else
+            version="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/blocksmith-cli/Cargo.toml | head -n1)"
+            tag="v${version}"
+          fi
+          if [ -z "$version" ]; then
+            echo "Unable to determine release version" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Prepare release assets
+        run: |
+          mkdir -p release
+          cp dist/blocksmith-harness release/blocksmith-harness-linux
+          cp dist/blocksmith-harness.exe release/blocksmith-harness-windows.exe
+          chmod +x release/blocksmith-harness-linux
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          gh release create "$TAG" release/* \
+            --target "$GITHUB_SHA" \
+            --title "$TAG" \
+            --generate-notes
