@@ -57,6 +57,7 @@ async fn harness_tool_order_exposes_yield_but_not_schematic_export() {
     assert_eq!(names.first().map(String::as_str), Some("request_feedback"));
     assert_eq!(names.get(1).map(String::as_str), Some("yield"));
     assert!(!names.iter().any(|name| name == "export_litematic"));
+    assert!(!names.iter().any(|name| name == "export_json"));
     #[cfg(feature = "render")]
     assert!(names.iter().any(|name| name == "render"));
     #[cfg(not(feature = "render"))]

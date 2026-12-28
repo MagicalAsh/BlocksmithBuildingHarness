@@ -2,12 +2,16 @@
 
 use crate::config::ServerPolicy;
 use crate::coordinator::{BuildSession, ServerCoordinator};
+use crate::export::DirectoryExporter;
 use crate::subagent::{SubagentRuntime, DEFAULT_SUBAGENT_MAX_ROUNDS, DEFAULT_SUBAGENT_MAX_TURNS};
 use axum::Router;
 #[cfg(feature = "render")]
 use base64::Engine as _;
+use blocksmith_harness::litematic_io::SnapshotLayout;
 use blocksmith_harness::tools::{
-    building_subagent_schema, parse_building_subagent_request, BUILDING_SUBAGENT_TOOL,
+    building_subagent_schema, export_schema, export_tool_description,
+    parse_building_subagent_request, parse_export_arguments, BuildExporter, BUILDING_SUBAGENT_TOOL,
+    EXPORT_JSON_TOOL, EXPORT_LITEMATIC_TOOL,
 };
 #[cfg(feature = "render")]
 use blocksmith_render::{render_to_png_with_pack, CameraSpec, RenderScene};
@@ -57,6 +61,7 @@ pub struct McpServerConfig {
     pub max_transport_sessions: usize,
     pub max_request_body_bytes: usize,
     pub schematics_dir: String,
+    pub export_dir: String,
     pub max_turns: usize,
     pub max_rounds: usize,
 }
@@ -69,6 +74,7 @@ impl Default for McpServerConfig {
             max_transport_sessions: DEFAULT_MAX_TRANSPORT_SESSIONS,
             max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
             schematics_dir: "schematics".to_string(),
+            export_dir: "exports".to_string(),
             max_turns: DEFAULT_SUBAGENT_MAX_TURNS,
             max_rounds: DEFAULT_SUBAGENT_MAX_ROUNDS,
         }
@@ -82,6 +88,7 @@ impl McpServerConfig {
             transport_idle_timeout: policy.mcp.idle_timeout,
             max_transport_sessions: policy.mcp.max_transport_sessions,
             max_request_body_bytes: policy.mcp.max_request_body_bytes,
+            export_dir: policy.mcp.export_dir.clone(),
             ..Self::default()
         };
         config.validate()?;
@@ -128,6 +135,9 @@ impl McpServerConfig {
         }
         if self.schematics_dir.trim().is_empty() {
             return Err("MCP schematics directory must not be empty".into());
+        }
+        if self.export_dir.trim().is_empty() {
+            return Err("MCP export directory must not be empty".into());
         }
         if self.max_turns == 0 || self.max_rounds == 0 {
             return Err("MCP subagent turn and round limits must be greater than zero".into());
@@ -236,6 +246,7 @@ struct McpHandler {
     bind_gate: AsyncMutex<()>,
     tools: Vec<WorldTool>,
     schematics_dir: String,
+    export_dir: String,
     max_turns: usize,
     max_rounds: usize,
 }
@@ -259,6 +270,7 @@ impl McpHandler {
             bind_gate: AsyncMutex::new(()),
             tools,
             schematics_dir: config.schematics_dir.clone(),
+            export_dir: config.export_dir.clone(),
             max_turns: config.max_turns,
             max_rounds: config.max_rounds,
         }
@@ -316,6 +328,26 @@ impl McpHandler {
         self.coordinator
             .lookup(&id)
             .map_err(|error| error.to_string())
+    }
+
+    fn export_build(&self, arguments: &Value, litematic: bool) -> Result<Value, String> {
+        let build = self.bound_build()?;
+        let name = parse_export_arguments(arguments, litematic)?;
+        let operation = build
+            .handle()
+            .begin_operation()
+            .map_err(|error| error.to_string())?;
+        let blocks = {
+            let world = build.handle().shared_world();
+            let world = world.lock().unwrap_or_else(PoisonError::into_inner);
+            world.composite()
+        };
+        let (layout, _) = SnapshotLayout::try_from_blocks(blocks)?
+            .ok_or_else(|| "cannot export an empty build".to_string())?;
+        let exporter = DirectoryExporter::for_build(self.export_dir.clone(), build);
+        let result = exporter.export(litematic, &name, &layout)?;
+        drop(operation);
+        Ok(result)
     }
 
     fn tool_definitions(&self) -> Vec<Tool> {
@@ -381,6 +413,16 @@ impl McpHandler {
                     },
                     "additionalProperties": false
                 }),
+            ));
+        }
+        for (name, litematic) in [(EXPORT_LITEMATIC_TOOL, true), (EXPORT_JSON_TOOL, false)] {
+            if policy.disabled_tools.contains(name) {
+                continue;
+            }
+            tools.push(control_tool(
+                name,
+                export_tool_description(litematic),
+                export_schema(),
             ));
         }
         tools.extend(self.tools.iter().map(|world_tool| {
@@ -904,6 +946,20 @@ impl ServerHandler for McpHandler {
                 }
                 return Ok(result_to_mcp(self.subagent_status(arguments).await).into());
             }
+            EXPORT_LITEMATIC_TOOL | EXPORT_JSON_TOOL => {
+                let policy = self.coordinator.policy();
+                if policy.disabled_tools.contains(name) {
+                    return Err(McpError::new(
+                        ErrorCode::METHOD_NOT_FOUND,
+                        format!("unknown tool '{name}'"),
+                        None,
+                    ));
+                }
+                return Ok(result_to_mcp(
+                    self.export_build(&arguments, name == EXPORT_LITEMATIC_TOOL),
+                )
+                .into());
+            }
             #[cfg(feature = "render")]
             "render" => {
                 let policy = self.coordinator.policy();
@@ -988,6 +1044,63 @@ mod tests {
         assert_eq!(world.max_shape_blocks(), 19);
     }
 
+    #[tokio::test]
+    async fn export_tools_write_files_to_the_configured_directory() {
+        let export_dir =
+            std::env::temp_dir().join(format!("blocksmith-mcp-export-{}", uuid::Uuid::new_v4()));
+        let coordinator = test_coordinator();
+        let mut config = McpServerConfig::default();
+        config.export_dir = export_dir.display().to_string();
+        let handler = McpHandler::new(coordinator, &config);
+        let names: Vec<_> = handler
+            .tool_definitions()
+            .into_iter()
+            .map(|tool| tool.name.to_string())
+            .collect();
+        assert!(names.contains(&"export_litematic".to_string()));
+        assert!(names.contains(&"export_json".to_string()));
+        handler.create_build_session(&json!({})).await.unwrap();
+        let place = handler
+            .tools
+            .iter()
+            .find(|tool| tool.name() == "place")
+            .unwrap();
+        let placed = handler
+            .call_world_tool(
+                place,
+                json!({"block": "oak_stairs[facing=east]", "pos": [1, 2, 3]}),
+            )
+            .unwrap();
+        assert!(!placed.is_error.unwrap_or(false));
+
+        let litematic = handler
+            .export_build(&json!({"name": "house"}), true)
+            .unwrap();
+        let litematic_path = std::path::PathBuf::from(litematic["path"].as_str().unwrap());
+        assert_eq!(litematic_path, export_dir.join("house.litematic"));
+        let blocks = blocksmith_harness::litematic_io::read_blocks(
+            &litematic_path,
+            &blocksmith_harness::litematic_io::RegionSelector::All,
+        )
+        .unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].1, "minecraft:oak_stairs[facing=east]");
+
+        let json_result = handler.export_build(&json!({}), false).unwrap();
+        let json_path = std::path::PathBuf::from(json_result["path"].as_str().unwrap());
+        assert_eq!(json_path, export_dir.join("build.json"));
+        let document: Value = serde_json::from_slice(&std::fs::read(&json_path).unwrap()).unwrap();
+        assert_eq!(document["blocks"][0]["pos"], json!([0, 0, 0]));
+        assert_eq!(document["blocks"][0]["block"], "minecraft:oak_stairs");
+        assert_eq!(document["blocks"][0]["properties"]["facing"], "east");
+        assert_eq!(document["origin"], json!([1, 2, 3]));
+
+        assert!(handler
+            .export_build(&json!({"name": "../escape"}), true)
+            .is_err());
+        let _ = std::fs::remove_dir_all(export_dir);
+    }
+
     #[test]
     fn subagent_status_arguments_require_only_job_id() {
         assert_eq!(
@@ -1038,7 +1151,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn management_only_exposes_only_session_and_subagent_tools() {
+    async fn management_only_exposes_session_subagent_and_export_tools() {
         let mut policy = ServerPolicy::default();
         policy.mcp.management_only = true;
         let coordinator = ServerCoordinator::from_policy(policy).unwrap();
@@ -1068,6 +1181,12 @@ mod tests {
         assert!(listed_tools
             .iter()
             .any(|tool| tool["name"] == "join_session"));
+        assert!(listed_tools
+            .iter()
+            .any(|tool| tool["name"] == EXPORT_LITEMATIC_TOOL));
+        assert!(listed_tools
+            .iter()
+            .any(|tool| tool["name"] == EXPORT_JSON_TOOL));
         for hidden in ["cone", "fill", "inspect", "render"] {
             assert!(!listed_tools.iter().any(|tool| tool["name"] == hidden));
         }
@@ -1088,6 +1207,28 @@ mod tests {
                 call_tool(&client, &url, &transport_session, 4, "render", json!({})).await;
             assert!(render_call.get("error").is_some());
         }
+        let created = call_tool(
+            &client,
+            &url,
+            &transport_session,
+            5,
+            "create_build_session",
+            json!({}),
+        )
+        .await;
+        assert!(created.get("error").is_none());
+        let export_call = call_tool(
+            &client,
+            &url,
+            &transport_session,
+            6,
+            EXPORT_JSON_TOOL,
+            json!({}),
+        )
+        .await;
+        assert!(export_call.get("error").is_none());
+        assert!(tool_error(&export_call));
+        assert!(result_content(&export_call).contains("cannot export an empty build"));
         server.abort();
     }
 
@@ -1334,7 +1475,10 @@ mod tests {
         }
         #[cfg(not(feature = "render"))]
         assert!(!listed_tools.iter().any(|tool| tool["name"] == "render"));
-        for prohibited in ["request_feedback", "paste", "export_litematic"] {
+        for expected in ["export_litematic", "export_json"] {
+            assert!(listed_tools.iter().any(|tool| tool["name"] == expected));
+        }
+        for prohibited in ["request_feedback", "paste"] {
             assert!(!listed_tools.iter().any(|tool| tool["name"] == prohibited));
         }
         let advertised: HashMap<_, _> = listed_tools

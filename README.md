@@ -58,6 +58,7 @@ The default output path is `build.litematic`. The CLI application writes the sna
 | `--prompt <FILE>` | Read the initial prompt from a file and run without ordinary between-round prompts. |
 | `--output <PATH>` | Choose where the CLI saves the schematic after the user ends a yielded run. Default: `build.litematic`. |
 | `--schematics <DIR>` | Choose the directory used when the agent pastes a schematic by name. Default: `schematics`. |
+| `--export-dir <DIR>` | Choose where MCP `export_litematic` and `export_json` write files. Default: `exports`. |
 | `--max-turns <N>` | Set the maximum model/tool turns per prompt round. Default: `100`. |
 | `--max-rounds <N>` | Set the prompt-round limit. Default: `20` for interactive runs and `6` with `--prompt`. |
 | `--resource-pack <ZIP>` | Select a Java resource-pack ZIP; requires `--features render`, `--features web`, or `--features 'mcp,render'`. |
@@ -129,10 +130,13 @@ The file supports these settings (all values shown in the example are the defaul
   seconds, and `1048576` bytes. `mcp.listen_addr` applies only when MCP
   runs alone; with web enabled, MCP shares `WEB_PORT`. The request body
   ceiling cannot exceed 1 MiB.
+- `mcp.export_dir`: directory where the MCP `export_litematic` and
+  `export_json` tools write files; default is `exports`. `--export-dir`
+  overrides this value.
 - `mcp.management_only`: when `true`, the MCP server exposes only
   management tools such as `building_subagent`, `create_build_session`,
-  and `join_session`. Direct world-building and render tools stay hidden
-  and are rejected if called. Defaults to `false`.
+  `join_session`, and the export tools. Direct world-building and render
+  tools stay hidden and are rejected if called. Defaults to `false`.
 - `server.web_enabled` and `server.mcp_enabled`: whether the respective listeners start from file configuration; both default to `false`.
 - `server.max_upload_bytes`: maximum schematic upload size for the
   browser interface, in bytes. Defaults to `1048576` (1 MiB). Set to `0`
@@ -277,9 +281,10 @@ example, `--mcp-address 0.0.0.0:8081` exposes the unsecured standalone MCP
 service to remote hosts and prints a prominent warning; it does not change
 the browser listener. When both servers are enabled, MCP shares the
 loopback browser listener and ignores the MCP listen address. Use MCP only
-on trusted networks. Browser schematic upload/download remains available,
-but MCP schematic import/export tools (including `paste` and
-`export_litematic`) are intentionally deferred; MCP also does not expose
+on trusted networks. Browser schematic upload/download remains available.
+MCP `export_litematic` and `export_json` write to the configured export
+directory (`mcp.export_dir` or `--export-dir`). MCP schematic import via
+`paste` is intentionally deferred, and MCP does not expose
 `request_feedback`.
 
 The MCP `render` tool is omitted unless rendering is compiled. Enable it
@@ -306,11 +311,11 @@ model-independent.
 
 Set `mcp.management_only = true` to make the MCP server a management-only
 entry point. It then lists only `create_build_session`, `join_session`,
-`building_subagent`, and `subagent_status`, hiding direct world-building
-tools such as `cone` and the `render` tool. Calling a hidden tool is
-rejected. `tools.disabled` still applies to `building_subagent` and
-`subagent_status`; disabling `building_subagent` also hides
-`subagent_status`.
+`building_subagent`, `subagent_status`, `export_litematic`, and
+`export_json`, hiding direct world-building tools such as `cone` and the
+`render` tool. Calling a hidden tool is rejected. `tools.disabled` still
+applies to `building_subagent` and `subagent_status`; disabling
+`building_subagent` also hides `subagent_status`.
 
 ## Troubleshooting
 

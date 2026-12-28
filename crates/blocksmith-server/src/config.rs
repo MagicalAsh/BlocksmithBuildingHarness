@@ -30,6 +30,7 @@ pub struct McpPolicy {
     pub idle_timeout: Duration,
     pub max_request_body_bytes: usize,
     pub management_only: bool,
+    pub export_dir: String,
 }
 
 /// Immutable server-wide settings shared by every transport and build session.
@@ -161,6 +162,7 @@ impl Default for ServerPolicy {
                 idle_timeout: Duration::from_secs(30 * 60),
                 max_request_body_bytes: DEFAULT_MCP_MAX_REQUEST_BODY_BYTES,
                 management_only: false,
+                export_dir: "exports".to_string(),
             },
         }
     }
@@ -281,6 +283,9 @@ impl ServerPolicy {
             if let Some(value) = mcp.management_only {
                 policy.mcp.management_only = value;
             }
+            if let Some(value) = mcp.export_dir {
+                policy.mcp.export_dir = value;
+            }
         }
 
         apply_env_usize(
@@ -389,6 +394,9 @@ impl ServerPolicy {
         {
             return Err("mcp.max_request_body_bytes must be within 1..=1048576 (1 MiB)".into());
         }
+        if self.mcp.export_dir.trim().is_empty() {
+            return Err("mcp.export_dir must not be empty".into());
+        }
 
         let known_tools: HashSet<&str> = world_tools()
             .into_iter()
@@ -396,6 +404,8 @@ impl ServerPolicy {
             .chain(std::iter::once("render"))
             .chain(std::iter::once("building_subagent"))
             .chain(std::iter::once("subagent_status"))
+            .chain(std::iter::once("export_litematic"))
+            .chain(std::iter::once("export_json"))
             .collect();
         if let Some(unknown) = self
             .disabled_tools
@@ -542,6 +552,7 @@ struct McpSettings {
     max_request_body_bytes: Option<usize>,
     #[serde(alias = "managementOnly")]
     management_only: Option<bool>,
+    export_dir: Option<String>,
 }
 
 #[cfg(test)]

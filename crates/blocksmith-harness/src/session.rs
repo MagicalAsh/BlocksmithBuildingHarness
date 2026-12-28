@@ -187,7 +187,7 @@ fn system_prompt_with_tool_policy(
             .join("/")
     };
     let render_line = if render_available && enabled("render") {
-        "- If a render tool is available, use render(camera_pos, yaw, pitch) to visually check the build before finishing; yaw 0 faces -Z, positive pitch looks up.\n\
+        "- Before yielding, you MUST render the completed build with render(camera_pos, yaw, pitch) and inspect the returned image. Check the overall shape and directional block orientations, especially stairs; fix any issues and render again before yielding. Choose a view that makes the build easy to inspect; yaw 0 faces -Z, positive pitch looks up.\n\
          "
     } else {
         ""

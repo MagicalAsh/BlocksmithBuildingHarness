@@ -7,6 +7,7 @@
 //!                         [--mcp-address IP:PORT]
 //!                         [--server-config FILE]
 //!                         [--write-config FILE]
+//!                         [--export-dir DIR]
 //!                         [PROMPT TEXT...]
 //! ```
 //!
@@ -39,6 +40,7 @@ struct Cli {
     prompt_text: Option<String>,
     output: String,
     schematics: String,
+    export_dir: Option<String>,
     max_turns: usize,
     max_rounds: usize,
     resource_pack: Option<PathBuf>,
@@ -56,6 +58,7 @@ Options:
   --prompt <FILE>     Read the initial build prompt from FILE (headless mode)
   --output <PATH>     Where the CLI saves the schematic after yield (default: build.litematic)
   --schematics <DIR>  Directory paste resolves .litematic names in (default: schematics)
+  --export-dir <DIR>  Directory for MCP export_litematic/export_json files (default: exports)
   --resource-pack <ZIP> Default Java resource pack for rendering and the web UI
   --max-turns <N>     Model/tool turns per prompt round (default: 100)
   --max-rounds <N>    Prompt rounds before giving up (default: 20 interactive, 6 headless)
@@ -76,6 +79,7 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
         prompt_text: None,
         output: "build.litematic".to_string(),
         schematics: "schematics".to_string(),
+        export_dir: None,
         max_turns: 100,
         max_rounds: 0, // resolved below
         resource_pack: None,
@@ -100,6 +104,7 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
             "--prompt" => cli.prompt_file = Some(PathBuf::from(take_value("--prompt", &mut i)?)),
             "--output" => cli.output = take_value("--output", &mut i)?,
             "--schematics" => cli.schematics = take_value("--schematics", &mut i)?,
+            "--export-dir" => cli.export_dir = Some(take_value("--export-dir", &mut i)?),
             "--resource-pack" => {
                 cli.resource_pack = Some(PathBuf::from(take_value("--resource-pack", &mut i)?))
             }
@@ -244,7 +249,13 @@ async fn run_async(
     web_enabled: bool,
     mcp_enabled: bool,
 ) -> Result<(), String> {
-    let _policy = server_config.policy;
+    let mut _policy = server_config.policy;
+    if let Some(export_dir) = &cli.export_dir {
+        if export_dir.trim().is_empty() {
+            return Err("export directory must not be empty".to_string());
+        }
+        _policy.mcp.export_dir = export_dir.clone();
+    }
     let resource_pack_path = resolve_resource_pack_path(
         cli.resource_pack.clone(),
         std::env::var_os("DEFAULT_RESOURCE_PACK"),
@@ -492,6 +503,9 @@ async fn run_web_and_mcp(
 #[cfg(feature = "mcp")]
 fn apply_mcp_cli_settings(config: &mut blocksmith_server::mcp::McpServerConfig, cli: &Cli) {
     config.schematics_dir = cli.schematics.clone();
+    if let Some(export_dir) = &cli.export_dir {
+        config.export_dir = export_dir.clone();
+    }
     config.max_turns = cli.max_turns;
     config.max_rounds = cli.max_rounds;
 }
@@ -548,6 +562,21 @@ mod tests {
         let cli = parse_args(&args(&["--max-turns", "37", "--web"])).unwrap();
         assert_eq!(cli.max_turns, 37);
         assert!(cli.web);
+    }
+
+    #[test]
+    fn export_dir_is_optional_and_parsed_when_provided() {
+        assert_eq!(parse_args(&args(&["--mcp"])).unwrap().export_dir, None);
+        assert_eq!(
+            parse_args(&args(&["--export-dir", "out/exports"]))
+                .unwrap()
+                .export_dir,
+            Some("out/exports".to_string())
+        );
+        assert_eq!(
+            parse_args(&args(&["--mcp", "--export-dir"])).unwrap_err(),
+            "--export-dir requires a value"
+        );
     }
 
     #[test]

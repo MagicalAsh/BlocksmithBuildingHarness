@@ -3,6 +3,8 @@
 pub mod config;
 pub mod coordinator;
 #[cfg(feature = "mcp")]
+pub mod export;
+#[cfg(feature = "mcp")]
 pub mod mcp;
 pub mod registry;
 #[cfg(any(feature = "web", feature = "mcp"))]

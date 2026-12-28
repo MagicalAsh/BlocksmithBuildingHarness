@@ -165,6 +165,63 @@ pub fn write_litematic_bytes(name: &str, layout: &SnapshotLayout) -> Result<Vec<
     Ok(bytes)
 }
 
+/// Write `layout` as a JSON document at `path`, creating parent directories
+/// as needed. Coordinates are local to the schematic's minimum corner; the
+/// world-space minimum is recorded as `origin`.
+pub fn write_json(path: &Path, name: &str, layout: &SnapshotLayout) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create directory {}: {e}", parent.display()))?;
+        }
+    }
+    let bytes = write_json_bytes(name, layout)?;
+    std::fs::write(path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// Serialise `layout` as a JSON representation suitable for rebuilding the
+/// build in Minecraft with a script.
+pub fn write_json_bytes(name: &str, layout: &SnapshotLayout) -> Result<Vec<u8>, String> {
+    let mut blocks: Vec<(&Pos, &String)> = layout.blocks.iter().collect();
+    blocks.sort_unstable_by_key(|(pos, _)| **pos);
+    let mut entries = Vec::with_capacity(blocks.len());
+    for (pos, state) in blocks {
+        let (id, properties) = parse_block_state(state)
+            .map_err(|e| format!("cannot serialise block state '{state}': {e}"))?;
+        let local = [
+            pos[0].saturating_sub(layout.min[0]),
+            pos[1].saturating_sub(layout.min[1]),
+            pos[2].saturating_sub(layout.min[2]),
+        ];
+        let mut entry = serde_json::Map::new();
+        entry.insert("pos".to_string(), serde_json::json!(local));
+        entry.insert("block".to_string(), serde_json::json!(id));
+        if !properties.is_empty() {
+            entry.insert("properties".to_string(), serde_json::json!(properties));
+        }
+        entries.push(serde_json::Value::Object(entry));
+    }
+    let size = [
+        layout.size.x as i32,
+        layout.size.y as i32,
+        layout.size.z as i32,
+    ];
+    let document = serde_json::json!({
+        "format": "blocksmith-schematic-json",
+        "version": 1,
+        "name": name,
+        "author": SCHEMATIC_AUTHOR,
+        "minecraft_data_version": MINECRAFT_DATA_VERSION,
+        "size": size,
+        "origin": layout.min,
+        "blocks": entries,
+    });
+    let mut bytes = serde_json::to_vec_pretty(&document)
+        .map_err(|e| format!("failed to serialise schematic JSON: {e}"))?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
 /// The world-space start corner of a parsed region, honouring a declared
 /// negative size (the region extends back from its `Position`).
 fn region_start(position: BlockPos, declared: BlockPos) -> Result<Pos, String> {
@@ -437,6 +494,32 @@ mod tests {
     fn paste_rejects_unsupported_directional_values() {
         let state = normalize_block("oak_stairs[facing=sideways]").unwrap();
         assert!(transform_blocks(vec![([0, 0, 0], state)], Some(Axis::X), 0).is_err());
+    }
+
+    #[test]
+    fn json_export_matches_the_litematic_layout() {
+        let state = normalize_block("oak_stairs[half=top,facing=east]").unwrap();
+        let layout = SnapshotLayout::new(
+            [12, 4, -7],
+            [2, 1, 1],
+            HashMap::from([
+                ([12, 4, -7], state),
+                ([13, 4, -7], "minecraft:stone".to_string()),
+            ]),
+        );
+        let bytes = write_json_bytes("json-export", &layout).unwrap();
+        let document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(document["format"], "blocksmith-schematic-json");
+        assert_eq!(document["size"], serde_json::json!([2, 1, 1]));
+        assert_eq!(document["origin"], serde_json::json!([12, 4, -7]));
+        assert_eq!(document["blocks"][0]["pos"], serde_json::json!([0, 0, 0]));
+        assert_eq!(document["blocks"][0]["block"], "minecraft:oak_stairs");
+        assert_eq!(
+            document["blocks"][0]["properties"]["half"],
+            serde_json::json!("top")
+        );
+        assert_eq!(document["blocks"][1]["pos"], serde_json::json!([1, 0, 0]));
+        assert_eq!(document["blocks"][1]["block"], "minecraft:stone");
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Rig adapter for the shared world-tool registry.
 
 use crate::io::{HarnessIo, IoFuture};
+use crate::litematic_io::SnapshotLayout;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 #[cfg(feature = "render")]
@@ -93,7 +94,67 @@ pub trait BuildingSubagentSpawner: Send + Sync {
 }
 
 pub const BUILDING_SUBAGENT_TOOL: &str = "building_subagent";
+pub const EXPORT_LITEMATIC_TOOL: &str = "export_litematic";
+pub const EXPORT_JSON_TOOL: &str = "export_json";
 const MAX_SUBAGENT_PROMPT_BYTES: usize = 4_000;
+
+/// Writes a snapshot of the current build to a transport-owned destination.
+pub trait BuildExporter: Send + Sync {
+    fn export(&self, litematic: bool, name: &str, layout: &SnapshotLayout)
+        -> Result<Value, String>;
+}
+
+pub fn export_tool_description(litematic: bool) -> &'static str {
+    if litematic {
+        "Export the current shared build as a .litematic schematic to the server export directory and return its path."
+    } else {
+        "Export the current shared build as JSON containing block coordinates, block IDs and block-state properties suitable for rebuilding it with a script, and return its path."
+    }
+}
+
+pub fn export_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "name": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Optional file name without extension; defaults to build."
+            }
+        },
+        "required": [],
+        "additionalProperties": false
+    })
+}
+
+/// Parse the optional `name` argument and return a validated plain file name
+/// without the export extension.
+pub fn parse_export_arguments(arguments: &Value, litematic: bool) -> Result<String, String> {
+    let object = arguments
+        .as_object()
+        .ok_or_else(|| "export arguments must be a JSON object".to_string())?;
+    if object.keys().any(|key| key != "name") {
+        return Err("export arguments accept only the optional name argument".to_string());
+    }
+    let requested_name = match object.get("name") {
+        None => "build".to_string(),
+        Some(value) => value
+            .as_str()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| "name must be a non-empty string".to_string())?
+            .to_string(),
+    };
+    let extension = if litematic { ".litematic" } else { ".json" };
+    let name = requested_name
+        .strip_suffix(extension)
+        .unwrap_or(&requested_name)
+        .to_string();
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', ':', '\0']) {
+        return Err("name must be a plain file name without a directory".to_string());
+    }
+    Ok(name)
+}
 
 pub fn building_subagent_description() -> &'static str {
     "Spawn a building subagent to work on an inclusive region of the shared world. The subagent has its own model run and build tools. By default the subagent cannot spawn further subagents; set allow_subagents to true to allow it."
@@ -919,8 +980,10 @@ mod tests {
         let names = tools.iter().map(DynamicTool::name).collect::<Vec<_>>();
         assert!(names.iter().any(|name| name.as_ref() == "yield"));
         assert!(!names.iter().any(|name| name.as_ref() == "export_litematic"));
+        assert!(!names.iter().any(|name| name.as_ref() == "export_json"));
         assert!(tool_names().contains(&"yield"));
         assert!(!tool_names().contains(&"export_litematic"));
+        assert!(!tool_names().contains(&"export_json"));
     }
 
     #[test]
@@ -993,6 +1056,28 @@ mod tests {
         };
         assert!(validate_building_region(&region, [0, 0, 0], [16, 16, 16]).is_err());
         assert!(validate_building_region(&region, [-1, 0, 0], [16, 16, 16]).is_ok());
+    }
+
+    #[test]
+    fn export_arguments_are_validated() {
+        assert_eq!(parse_export_arguments(&json!({}), true).unwrap(), "build");
+        assert_eq!(
+            parse_export_arguments(&json!({"name": "house.litematic"}), true).unwrap(),
+            "house"
+        );
+        assert_eq!(
+            parse_export_arguments(&json!({"name": "house.json"}), false).unwrap(),
+            "house"
+        );
+        for invalid in [
+            json!([]),
+            json!({"name": "  "}),
+            json!({"name": "../escape"}),
+            json!({"name": "dir/name"}),
+            json!({"name": "name", "extra": true}),
+        ] {
+            assert!(parse_export_arguments(&invalid, true).is_err(), "{invalid}");
+        }
     }
 
     struct StubSubagentSpawner;
