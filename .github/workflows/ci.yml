@@ -30,6 +30,9 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libwayland-dev
       - name: Build
         run: cargo build --workspace --release --locked
       - name: Test
