@@ -15,7 +15,7 @@ use rig::tool::{DynamicTool, ToolExecutionError, ToolOutput};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// The world state shared between the agent loop and every tool callback.
@@ -510,7 +510,7 @@ fn harness_schema(tool: &WorldTool) -> Value {
         "paste" => json!({
             "type": "object",
             "properties": {
-                "schematic_ref": {"type": "string", "description": "Schematic file name (or path), e.g. tower.litematic"},
+                "schematic_ref": {"type": "string", "description": "Schematic file name or relative path under the schematics directory, e.g. tower.litematic"},
                 "dest_pos": position_schema("Destination for the schematic min corner [x,y,z]"),
                 "mirror": {"type": ["string", "null"], "enum": ["x", "y", "z", null]},
                 "rotate": {"type": "integer", "enum": [0, 90, 180, 270]},
@@ -562,7 +562,7 @@ fn execute_harness_tool(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .schematics_dir()
             .to_path_buf();
-        let path = resolve_schematic(&schematics_dir, &reference);
+        let path = resolve_schematic(&schematics_dir, &reference)?;
         let bytes = fs::read(&path).map_err(|error| {
             HarnessError(format!("cannot read schematic {}: {error}", path.display()))
         })?;
@@ -620,20 +620,40 @@ fn string_argument(args: &Value, name: &str) -> Result<String, HarnessError> {
         .ok_or_else(|| HarnessError(format!("missing required string argument '{name}'")))
 }
 
-fn resolve_schematic(schematics_dir: &Path, reference: &str) -> PathBuf {
-    let direct = PathBuf::from(reference);
-    if direct.exists() {
-        return direct;
+fn resolve_schematic(schematics_dir: &Path, reference: &str) -> Result<PathBuf, HarnessError> {
+    let reference_path = Path::new(reference);
+    if reference_path.is_absolute()
+        || reference_path.has_root()
+        || reference_path.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Err(HarnessError(format!(
+            "schematic_ref must be a relative path under the schematics directory: {reference}"
+        )));
     }
-    let in_dir = schematics_dir.join(reference);
-    if in_dir.exists() {
-        return in_dir;
+    let base = fs::canonicalize(schematics_dir).map_err(|error| {
+        HarnessError(format!(
+            "cannot resolve schematics directory {}: {error}",
+            schematics_dir.display()
+        ))
+    })?;
+    let candidate = base.join(reference_path);
+    let resolved = fs::canonicalize(&candidate).map_err(|error| {
+        HarnessError(format!(
+            "cannot read schematic {}: {error}",
+            candidate.display()
+        ))
+    })?;
+    if !resolved.starts_with(&base) {
+        return Err(HarnessError(format!(
+            "schematic_ref must resolve inside the schematics directory: {reference}"
+        )));
     }
-    if Path::new(reference).components().count() == 1 {
-        in_dir
-    } else {
-        direct
-    }
+    Ok(resolved)
 }
 
 fn make_feedback_tool(io: &Arc<dyn HarnessIo>) -> DynamicTool {
@@ -1078,6 +1098,48 @@ mod tests {
         ] {
             assert!(parse_export_arguments(&invalid, true).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn schematic_paths_are_limited_to_children_of_the_schematics_directory() {
+        let root = std::env::temp_dir().join(format!(
+            "blocksmith-schematic-paths-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let schematics = root.join("schematics");
+        let nested = schematics.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        let child = schematics.join("tower.litematic");
+        let nested_child = nested.join("tower.litematic");
+        let outside = root.join("outside.litematic");
+        fs::write(&child, b"child").unwrap();
+        fs::write(&nested_child, b"nested").unwrap();
+        fs::write(&outside, b"outside").unwrap();
+
+        assert_eq!(
+            resolve_schematic(&schematics, "tower.litematic").unwrap(),
+            fs::canonicalize(&child).unwrap()
+        );
+        assert_eq!(
+            resolve_schematic(&schematics, "nested/tower.litematic").unwrap(),
+            fs::canonicalize(&nested_child).unwrap()
+        );
+        for reference in [
+            "../outside.litematic",
+            "nested/../../outside.litematic",
+            outside.to_str().unwrap(),
+        ] {
+            assert!(
+                resolve_schematic(&schematics, reference).is_err(),
+                "{reference}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(root);
     }
 
     struct StubSubagentSpawner;
