@@ -14,13 +14,18 @@ use std::time::Duration;
 
 const DEFAULT_CONFIG_FILE: &str = "server.toml";
 const DEFAULT_MCP_MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
+const DEFAULT_SCHEMATICS_DIR: &str = "schematics";
 pub const DEFAULT_MAX_UPLOAD_BYTES: usize = 1024 * 1024;
+pub const DEFAULT_MAX_TURNS: usize = 100;
+pub const DEFAULT_MAX_ROUNDS: usize = 20;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionPolicy {
     pub max_sessions: usize,
     pub max_agents_per_session: usize,
     pub idle_timeout: Duration,
+    pub max_turns: usize,
+    pub max_rounds: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,6 +45,7 @@ pub struct ServerPolicy {
     pub disabled_tools: BTreeSet<String>,
     pub world_min: [i32; 3],
     pub world_max: [i32; 3],
+    pub schematics_dir: String,
     pub max_fill_blocks: i64,
     pub max_shape_blocks: i64,
     pub tool_max_width: usize,
@@ -59,6 +65,7 @@ pub struct ServerConfig {
     pub web_enabled: bool,
     pub mcp_enabled: bool,
     environment: Vec<(String, String)>,
+    max_rounds_explicit: bool,
 }
 
 impl ServerConfig {
@@ -97,6 +104,11 @@ impl ServerConfig {
         )
     }
 
+    /// Whether the config file explicitly set `sessions.max_rounds`.
+    pub fn max_rounds_explicit(&self) -> bool {
+        self.max_rounds_explicit
+    }
+
     /// Applies configured environment defaults without overwriting inherited values.
     pub fn apply_environment_defaults(&self) {
         for (key, value) in &self.environment {
@@ -121,6 +133,10 @@ impl ServerConfig {
                 )
             })
             .unwrap_or((false, false));
+        let max_rounds_explicit = file
+            .sessions
+            .as_ref()
+            .is_some_and(|sessions| sessions.max_rounds.is_some());
         let configured_environment = file
             .env
             .take()
@@ -135,6 +151,7 @@ impl ServerConfig {
             web_enabled,
             mcp_enabled,
             environment: configured_environment,
+            max_rounds_explicit,
         })
     }
 }
@@ -145,6 +162,7 @@ impl Default for ServerPolicy {
             disabled_tools: BTreeSet::new(),
             world_min: DEFAULT_BOUNDS_MIN,
             world_max: DEFAULT_BOUNDS_MAX,
+            schematics_dir: DEFAULT_SCHEMATICS_DIR.to_string(),
             max_fill_blocks: MAX_FILL,
             max_shape_blocks: MAX_SHAPE,
             tool_max_width: 960,
@@ -156,6 +174,8 @@ impl Default for ServerPolicy {
                 max_sessions: 32,
                 max_agents_per_session: 4,
                 idle_timeout: Duration::from_secs(30 * 60),
+                max_turns: DEFAULT_MAX_TURNS,
+                max_rounds: DEFAULT_MAX_ROUNDS,
             },
             mcp: McpPolicy {
                 listen_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8081),
@@ -238,6 +258,9 @@ impl ServerPolicy {
             if let Some(value) = world.max {
                 policy.world_max = value;
             }
+            if let Some(value) = world.schematics_dir {
+                policy.schematics_dir = value;
+            }
             if let Some(value) = world.max_fill_blocks {
                 policy.max_fill_blocks = value;
             }
@@ -265,6 +288,12 @@ impl ServerPolicy {
             }
             if let Some(value) = sessions.idle_timeout_secs {
                 policy.sessions.idle_timeout = Duration::from_secs(value);
+            }
+            if let Some(value) = sessions.max_turns {
+                policy.sessions.max_turns = value;
+            }
+            if let Some(value) = sessions.max_rounds {
+                policy.sessions.max_rounds = value;
             }
         }
         if let Some(mcp) = file.mcp {
@@ -363,6 +392,9 @@ impl ServerPolicy {
         if self.max_shape_blocks <= 0 {
             return Err("world.max_shape_blocks must be greater than zero".into());
         }
+        if self.schematics_dir.trim().is_empty() {
+            return Err("world.schematics_dir must not be empty".into());
+        }
         if self.tool_max_width == 0 || self.tool_max_height == 0 {
             return Err("render tool width and height caps must be greater than zero".into());
         }
@@ -387,6 +419,12 @@ impl ServerPolicy {
         }
         if self.sessions.idle_timeout.is_zero() {
             return Err("sessions.idle_timeout_secs must be greater than zero".into());
+        }
+        if self.sessions.max_turns == 0 {
+            return Err("sessions.max_turns must be greater than zero".into());
+        }
+        if self.sessions.max_rounds == 0 {
+            return Err("sessions.max_rounds must be greater than zero".into());
         }
         if self.mcp.max_transport_sessions == 0 {
             return Err("mcp.max_transport_sessions must be greater than zero".into());
@@ -533,6 +571,7 @@ struct ToolsSettings {
 struct WorldSettings {
     min: Option<[i32; 3]>,
     max: Option<[i32; 3]>,
+    schematics_dir: Option<String>,
     max_fill_blocks: Option<i64>,
     max_shape_blocks: Option<i64>,
 }
@@ -551,6 +590,8 @@ struct SessionSettings {
     max_sessions: Option<usize>,
     max_agents_per_session: Option<usize>,
     idle_timeout_secs: Option<u64>,
+    max_turns: Option<usize>,
+    max_rounds: Option<usize>,
 }
 
 #[derive(Default, Deserialize)]
@@ -601,6 +642,7 @@ mod tests {
         let policy = resolve_toml("", HashMap::new(), None).unwrap();
         assert_eq!(policy.world_min, [-64, 0, -64]);
         assert_eq!(policy.world_max, [64, 32, 64]);
+        assert_eq!(policy.schematics_dir, "schematics");
         assert_eq!(policy.world_dimensions(), [129, 33, 129]);
         assert_eq!(policy.max_fill_blocks, 4096);
         assert_eq!(policy.max_shape_blocks, 4096);
@@ -610,6 +652,8 @@ mod tests {
         assert_eq!(policy.sessions.max_sessions, 32);
         assert_eq!(policy.sessions.max_agents_per_session, 4);
         assert_eq!(policy.sessions.idle_timeout, Duration::from_secs(1800));
+        assert_eq!(policy.sessions.max_turns, 100);
+        assert_eq!(policy.sessions.max_rounds, 20);
         let registry_config = policy.session_registry_config();
         assert_eq!(registry_config.max_sessions, 32);
         assert_eq!(registry_config.max_agents_per_session, 4);
@@ -692,6 +736,44 @@ mod tests {
         assert_eq!(policy.mcp.listen_addr, "0.0.0.0:1234".parse().unwrap());
         assert_eq!(policy.mcp.max_transport_sessions, 10);
         assert_eq!(policy.mcp.idle_timeout, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn schematics_max_turns_and_max_rounds_are_parsed() {
+        let policy = resolve_toml(
+            "[world]\nschematics_dir = 'custom-schematics'\n[sessions]\nmax_turns = 50\nmax_rounds = 7\n",
+            HashMap::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(policy.schematics_dir, "custom-schematics");
+        assert_eq!(policy.sessions.max_turns, 50);
+        assert_eq!(policy.sessions.max_rounds, 7);
+
+        let config =
+            resolve_config_toml("[sessions]\nmax_rounds = 7\n", HashMap::new(), None).unwrap();
+        assert!(config.max_rounds_explicit());
+        let config = resolve_config_toml("", HashMap::new(), None).unwrap();
+        assert!(!config.max_rounds_explicit());
+    }
+
+    #[test]
+    fn empty_schematics_and_non_positive_turn_limits_are_rejected() {
+        assert!(
+            resolve_toml("[world]\nschematics_dir = '  '\n", HashMap::new(), None)
+                .unwrap_err()
+                .contains("world.schematics_dir")
+        );
+        assert!(
+            resolve_toml("[sessions]\nmax_turns = 0\n", HashMap::new(), None)
+                .unwrap_err()
+                .contains("sessions.max_turns")
+        );
+        assert!(
+            resolve_toml("[sessions]\nmax_rounds = 0\n", HashMap::new(), None)
+                .unwrap_err()
+                .contains("sessions.max_rounds")
+        );
     }
 
     #[test]

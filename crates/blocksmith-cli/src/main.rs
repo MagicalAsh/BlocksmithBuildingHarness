@@ -39,10 +39,10 @@ struct Cli {
     prompt_file: Option<PathBuf>,
     prompt_text: Option<String>,
     output: String,
-    schematics: String,
+    schematics: Option<String>,
     export_dir: Option<String>,
-    max_turns: usize,
-    max_rounds: usize,
+    max_turns: Option<usize>,
+    max_rounds: Option<usize>,
     resource_pack: Option<PathBuf>,
     web: bool,
     mcp: bool,
@@ -78,10 +78,10 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
         prompt_file: None,
         prompt_text: None,
         output: "build.litematic".to_string(),
-        schematics: "schematics".to_string(),
+        schematics: None,
         export_dir: None,
-        max_turns: 100,
-        max_rounds: 0, // resolved below
+        max_turns: None,
+        max_rounds: None,
         resource_pack: None,
         web: false,
         mcp: false,
@@ -103,7 +103,7 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
             "-h" | "--help" => return Err(USAGE.to_string()),
             "--prompt" => cli.prompt_file = Some(PathBuf::from(take_value("--prompt", &mut i)?)),
             "--output" => cli.output = take_value("--output", &mut i)?,
-            "--schematics" => cli.schematics = take_value("--schematics", &mut i)?,
+            "--schematics" => cli.schematics = Some(take_value("--schematics", &mut i)?),
             "--export-dir" => cli.export_dir = Some(take_value("--export-dir", &mut i)?),
             "--resource-pack" => {
                 cli.resource_pack = Some(PathBuf::from(take_value("--resource-pack", &mut i)?))
@@ -124,11 +124,11 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
             }
             "--max-turns" => {
                 let v = take_value("--max-turns", &mut i)?;
-                cli.max_turns = v.parse().map_err(|_| "--max-turns must be a number")?;
+                cli.max_turns = Some(v.parse().map_err(|_| "--max-turns must be a number")?);
             }
             "--max-rounds" => {
                 let v = take_value("--max-rounds", &mut i)?;
-                cli.max_rounds = v.parse().map_err(|_| "--max-rounds must be a number")?;
+                cli.max_rounds = Some(v.parse().map_err(|_| "--max-rounds must be a number")?);
             }
             other if other.starts_with("--") => {
                 return Err(format!("unknown option '{other}'\n{USAGE}"));
@@ -143,10 +143,41 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
     if cli.prompt_file.is_some() && cli.prompt_text.is_some() {
         return Err("pass either --prompt FILE or prompt text, not both".to_string());
     }
-    if cli.max_rounds == 0 {
-        cli.max_rounds = if cli.prompt_file.is_some() { 6 } else { 20 };
+    if cli.max_turns == Some(0) {
+        return Err("--max-turns must be greater than zero".to_string());
+    }
+    if cli.max_rounds == Some(0) {
+        return Err("--max-rounds must be greater than zero".to_string());
     }
     Ok(cli)
+}
+
+fn apply_cli_settings(
+    policy: &mut blocksmith_server::config::ServerPolicy,
+    cli: &Cli,
+    max_rounds_explicit: bool,
+) -> Result<(), String> {
+    if let Some(export_dir) = &cli.export_dir {
+        if export_dir.trim().is_empty() {
+            return Err("export directory must not be empty".to_string());
+        }
+        policy.mcp.export_dir = export_dir.clone();
+    }
+    if let Some(schematics) = &cli.schematics {
+        if schematics.trim().is_empty() {
+            return Err("schematics directory must not be empty".to_string());
+        }
+        policy.schematics_dir = schematics.clone();
+    }
+    if let Some(max_turns) = cli.max_turns {
+        policy.sessions.max_turns = max_turns;
+    }
+    if let Some(max_rounds) = cli.max_rounds {
+        policy.sessions.max_rounds = max_rounds;
+    } else if !max_rounds_explicit && cli.prompt_file.is_some() {
+        policy.sessions.max_rounds = 6;
+    }
+    policy.validate()
 }
 
 fn resolve_resource_pack_path(
@@ -249,13 +280,9 @@ async fn run_async(
     web_enabled: bool,
     mcp_enabled: bool,
 ) -> Result<(), String> {
-    let mut _policy = server_config.policy;
-    if let Some(export_dir) = &cli.export_dir {
-        if export_dir.trim().is_empty() {
-            return Err("export directory must not be empty".to_string());
-        }
-        _policy.mcp.export_dir = export_dir.clone();
-    }
+    let max_rounds_explicit = server_config.max_rounds_explicit();
+    let mut policy = server_config.policy;
+    apply_cli_settings(&mut policy, &cli, max_rounds_explicit)?;
     let resource_pack_path = resolve_resource_pack_path(
         cli.resource_pack.clone(),
         std::env::var_os("DEFAULT_RESOURCE_PACK"),
@@ -265,7 +292,7 @@ async fn run_async(
     if web_enabled && mcp_enabled {
         #[cfg(all(feature = "web", feature = "mcp"))]
         {
-            return run_web_and_mcp(&cli, resource_pack_path, _policy).await;
+            return run_web_and_mcp(&cli, resource_pack_path, policy).await;
         }
         #[cfg(not(all(feature = "web", feature = "mcp")))]
         {
@@ -278,7 +305,7 @@ async fn run_async(
     if web_enabled {
         #[cfg(feature = "web")]
         {
-            return run_web_server(&cli, resource_pack_path, _policy).await;
+            return run_web_server(&cli, resource_pack_path, policy).await;
         }
         #[cfg(not(feature = "web"))]
         {
@@ -289,7 +316,7 @@ async fn run_async(
     if mcp_enabled {
         #[cfg(feature = "mcp")]
         {
-            return run_mcp_server(&cli, resource_pack_path, _policy).await;
+            return run_mcp_server(resource_pack_path, policy).await;
         }
         #[cfg(not(feature = "mcp"))]
         {
@@ -309,7 +336,7 @@ async fn run_async(
             path.display()
         ));
     }
-    let world = fresh_world(&cli.schematics);
+    let world = fresh_world(&policy.schematics_dir);
 
     // Initial prompt: file, positional text, or stdin.
     let (initial_prompt, interactive) = if let Some(file) = &cli.prompt_file {
@@ -370,7 +397,7 @@ async fn run_async(
         &world,
         &io,
         &cli.output,
-        &cli.schematics,
+        &policy.schematics_dir,
         ThinkingEffort::Default,
         default_temperature(supports_temperature),
         image_input_override,
@@ -380,8 +407,8 @@ async fn run_async(
         initial_prompt,
         initial_images: None,
         interactive,
-        max_turns: cli.max_turns,
-        max_rounds: cli.max_rounds,
+        max_turns: policy.sessions.max_turns,
+        max_rounds: policy.sessions.max_rounds,
         export_path: cli.output.clone(),
     };
     match run_session(&agent, &world, io.as_ref(), &config).await {
@@ -418,7 +445,6 @@ fn save_snapshot(
 
 #[cfg(feature = "mcp")]
 async fn run_mcp_server(
-    cli: &Cli,
     resource_pack_path: Option<PathBuf>,
     policy: blocksmith_server::config::ServerPolicy,
 ) -> Result<(), String> {
@@ -437,8 +463,7 @@ async fn run_mcp_server(
         ));
     }
 
-    let mut config = blocksmith_server::mcp::McpServerConfig::from_policy(&policy)?;
-    apply_mcp_cli_settings(&mut config, cli);
+    let config = blocksmith_server::mcp::McpServerConfig::from_policy(&policy)?;
     let result = blocksmith_server::mcp::serve_with_shutdown(coordinator, config, async {
         let _ = tokio::signal::ctrl_c().await;
     })
@@ -453,14 +478,17 @@ async fn run_web_server(
     resource_pack_path: Option<PathBuf>,
     policy: blocksmith_server::config::ServerPolicy,
 ) -> Result<(), String> {
+    let schematics_dir = policy.schematics_dir.clone();
+    let max_turns = policy.sessions.max_turns;
+    let max_rounds = policy.sessions.max_rounds;
     let coordinator = blocksmith_server::coordinator::ServerCoordinator::from_policy(policy)?;
     let output_root = coordinator.output_root().to_path_buf();
     let result = blocksmith_server::web::serve_with_coordinator(
         coordinator,
         cli.output.clone(),
-        cli.schematics.clone(),
-        cli.max_turns,
-        cli.max_rounds,
+        schematics_dir,
+        max_turns,
+        max_rounds,
         resource_pack_path,
     )
     .await;
@@ -474,21 +502,23 @@ async fn run_web_and_mcp(
     resource_pack_path: Option<PathBuf>,
     policy: blocksmith_server::config::ServerPolicy,
 ) -> Result<(), String> {
+    let schematics_dir = policy.schematics_dir.clone();
+    let max_turns = policy.sessions.max_turns;
+    let max_rounds = policy.sessions.max_rounds;
     let coordinator =
         blocksmith_server::coordinator::ServerCoordinator::from_policy(policy.clone())?;
     let output_root = coordinator.output_root().to_path_buf();
     if let Some(path) = resource_pack_path.as_deref() {
         coordinator.set_default_resource_pack_from_path(path)?;
     }
-    let mut mcp_config = blocksmith_server::mcp::McpServerConfig::from_policy(&policy)?;
-    apply_mcp_cli_settings(&mut mcp_config, cli);
+    let mcp_config = blocksmith_server::mcp::McpServerConfig::from_policy(&policy)?;
 
     let result = blocksmith_server::web::serve_with_coordinator_and_mcp_and_shutdown(
         coordinator,
         cli.output.clone(),
-        cli.schematics.clone(),
-        cli.max_turns,
-        cli.max_rounds,
+        schematics_dir,
+        max_turns,
+        max_rounds,
         None,
         mcp_config,
         async {
@@ -500,16 +530,6 @@ async fn run_web_and_mcp(
     result
 }
 
-#[cfg(feature = "mcp")]
-fn apply_mcp_cli_settings(config: &mut blocksmith_server::mcp::McpServerConfig, cli: &Cli) {
-    config.schematics_dir = cli.schematics.clone();
-    if let Some(export_dir) = &cli.export_dir {
-        config.export_dir = export_dir.clone();
-    }
-    config.max_turns = cli.max_turns;
-    config.max_rounds = cli.max_rounds;
-}
-
 fn default_temperature(supports_temperature: Option<bool>) -> Option<f64> {
     (supports_temperature != Some(false)).then_some(0.2)
 }
@@ -517,6 +537,7 @@ fn default_temperature(supports_temperature: Option<bool>) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blocksmith_server::config::ServerPolicy;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_SNAPSHOT: AtomicU64 = AtomicU64::new(0);
@@ -552,7 +573,10 @@ mod tests {
     #[test]
     fn max_turns_defaults_to_100_and_is_used_in_web_mode() {
         let cli = parse_args(&args(&["--web"])).unwrap();
-        assert_eq!(cli.max_turns, 100);
+        assert_eq!(cli.max_turns, None);
+        let mut policy = ServerPolicy::default();
+        apply_cli_settings(&mut policy, &cli, false).unwrap();
+        assert_eq!(policy.sessions.max_turns, 100);
         assert!(cli.web);
         assert!(USAGE.contains("(default: 100)"));
     }
@@ -560,8 +584,64 @@ mod tests {
     #[test]
     fn max_turns_override_is_used_in_web_mode() {
         let cli = parse_args(&args(&["--max-turns", "37", "--web"])).unwrap();
-        assert_eq!(cli.max_turns, 37);
+        assert_eq!(cli.max_turns, Some(37));
+        let mut policy = ServerPolicy::default();
+        apply_cli_settings(&mut policy, &cli, false).unwrap();
+        assert_eq!(policy.sessions.max_turns, 37);
         assert!(cli.web);
+    }
+
+    #[test]
+    fn cli_settings_override_config_values_and_preserve_headless_default() {
+        let cli = parse_args(&args(&["--prompt", "prompt.txt"])).unwrap();
+        let mut policy = ServerPolicy::default();
+        policy.schematics_dir = "from-config".to_string();
+        policy.sessions.max_turns = 80;
+        policy.sessions.max_rounds = 11;
+        apply_cli_settings(&mut policy, &cli, true).unwrap();
+        assert_eq!(policy.schematics_dir, "from-config");
+        assert_eq!(policy.sessions.max_turns, 80);
+        assert_eq!(policy.sessions.max_rounds, 11);
+
+        let mut policy = ServerPolicy::default();
+        apply_cli_settings(&mut policy, &cli, false).unwrap();
+        assert_eq!(policy.sessions.max_rounds, 6);
+
+        let cli = parse_args(&args(&[
+            "--schematics",
+            "cli-schematics",
+            "--max-turns",
+            "42",
+            "--max-rounds",
+            "4",
+        ]))
+        .unwrap();
+        let mut policy = ServerPolicy::default();
+        policy.schematics_dir = "from-config".to_string();
+        policy.sessions.max_turns = 80;
+        policy.sessions.max_rounds = 11;
+        apply_cli_settings(&mut policy, &cli, true).unwrap();
+        assert_eq!(policy.schematics_dir, "cli-schematics");
+        assert_eq!(policy.sessions.max_turns, 42);
+        assert_eq!(policy.sessions.max_rounds, 4);
+    }
+
+    #[test]
+    fn invalid_cli_turn_limits_and_schematics_directories_are_rejected() {
+        assert_eq!(
+            parse_args(&args(&["--max-turns", "0"])).unwrap_err(),
+            "--max-turns must be greater than zero"
+        );
+        assert_eq!(
+            parse_args(&args(&["--max-rounds", "0"])).unwrap_err(),
+            "--max-rounds must be greater than zero"
+        );
+        let cli = parse_args(&args(&["--schematics", "  "])).unwrap();
+        let mut policy = ServerPolicy::default();
+        assert_eq!(
+            apply_cli_settings(&mut policy, &cli, false).unwrap_err(),
+            "schematics directory must not be empty"
+        );
     }
 
     #[test]

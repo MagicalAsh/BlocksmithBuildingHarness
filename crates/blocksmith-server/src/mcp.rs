@@ -94,7 +94,10 @@ impl McpServerConfig {
             max_request_body_bytes: policy.mcp.max_request_body_bytes,
             manage_enabled: policy.mcp.manage_enabled,
             build_enabled: policy.mcp.build_enabled,
+            schematics_dir: policy.schematics_dir.clone(),
             export_dir: policy.mcp.export_dir.clone(),
+            max_turns: policy.sessions.max_turns,
+            max_rounds: policy.sessions.max_rounds,
             ..Self::default()
         };
         config.validate()?;
@@ -1073,12 +1076,18 @@ mod tests {
         policy.mcp.max_transport_sessions = 17;
         policy.mcp.idle_timeout = Duration::from_secs(90);
         policy.mcp.max_request_body_bytes = 512 * 1024;
+        policy.schematics_dir = "custom-schematics".to_string();
+        policy.sessions.max_turns = 64;
+        policy.sessions.max_rounds = 9;
 
         let config = McpServerConfig::from_policy(&policy).unwrap();
         assert_eq!(config.listen_addr, policy.mcp.listen_addr);
         assert_eq!(config.max_transport_sessions, 17);
         assert_eq!(config.transport_idle_timeout, Duration::from_secs(90));
         assert_eq!(config.max_request_body_bytes, 512 * 1024);
+        assert_eq!(config.schematics_dir, "custom-schematics");
+        assert_eq!(config.max_turns, 64);
+        assert_eq!(config.max_rounds, 9);
     }
 
     #[tokio::test]

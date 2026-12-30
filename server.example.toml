@@ -26,6 +26,8 @@ disabled = []
 # These bounds define the only region models may read or modify.
 min = [-64, 0, -64]
 max = [64, 32, 64]
+# Directory where paste resolves .litematic names. --schematics overrides this.
+schematics_dir = "schematics"
 # Maximum blocks modified by a fill-style operation in one call.
 max_fill_blocks = 4096
 # Maximum blocks placed by a derived shape operation in one call.
@@ -46,6 +48,10 @@ max_sessions = 32
 max_agents_per_session = 4
 # Idle lifetime of a build session, in seconds.
 idle_timeout_secs = 1800
+# Model/tool turns per prompt round. --max-turns overrides this.
+max_turns = 100
+# Prompt rounds before giving up. --max-rounds overrides this.
+max_rounds = 20
 
 [mcp]
 # Standalone MCP HTTP listener address. --mcp-address and MCP_LISTEN_ADDR

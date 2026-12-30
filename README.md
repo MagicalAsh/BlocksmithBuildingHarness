@@ -171,6 +171,8 @@ restart after changes. See `server.example.toml` for every option.
 
 ### `server.toml`
 
-An example `server.toml` can be found in [`./server.example.toml`](./server.example.toml).
-It has documentation for all settings, which should include all of the settings
-in the tables above.
+An example `server.toml` can be found in
+[`./server.example.toml`](./server.example.toml). It has documentation for
+all settings, which should include all of the settings in the tables above.
+Command-line options such as `--schematics`, `--max-turns`, and
+`--max-rounds` override file values.
