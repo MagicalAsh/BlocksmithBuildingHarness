@@ -60,6 +60,8 @@ pub struct McpServerConfig {
     pub transport_idle_timeout: Duration,
     pub max_transport_sessions: usize,
     pub max_request_body_bytes: usize,
+    pub manage_enabled: bool,
+    pub build_enabled: bool,
     pub schematics_dir: String,
     pub export_dir: String,
     pub max_turns: usize,
@@ -73,6 +75,8 @@ impl Default for McpServerConfig {
             transport_idle_timeout: DEFAULT_TRANSPORT_IDLE_TIMEOUT,
             max_transport_sessions: DEFAULT_MAX_TRANSPORT_SESSIONS,
             max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
+            manage_enabled: true,
+            build_enabled: true,
             schematics_dir: "schematics".to_string(),
             export_dir: "exports".to_string(),
             max_turns: DEFAULT_SUBAGENT_MAX_TURNS,
@@ -88,6 +92,8 @@ impl McpServerConfig {
             transport_idle_timeout: policy.mcp.idle_timeout,
             max_transport_sessions: policy.mcp.max_transport_sessions,
             max_request_body_bytes: policy.mcp.max_request_body_bytes,
+            manage_enabled: policy.mcp.manage_enabled,
+            build_enabled: policy.mcp.build_enabled,
             export_dir: policy.mcp.export_dir.clone(),
             ..Self::default()
         };
@@ -133,6 +139,9 @@ impl McpServerConfig {
         if self.max_request_body_bytes > DEFAULT_MAX_REQUEST_BODY_BYTES {
             return Err("MCP request body limit cannot exceed 1 MiB".into());
         }
+        if !self.manage_enabled && !self.build_enabled {
+            return Err("at least one MCP endpoint must be enabled".into());
+        }
         if self.schematics_dir.trim().is_empty() {
             return Err("MCP schematics directory must not be empty".into());
         }
@@ -175,10 +184,8 @@ where
                 config.listen_addr
             )
         })?;
-    println!(
-        "MCP listening at http://{}/mcp",
-        listener.local_addr().unwrap()
-    );
+    let address = listener.local_addr().unwrap();
+    println!("{}", listening_message(address, &config));
     let _ = std::io::Write::flush(&mut std::io::stdout());
     axum::serve(listener, router(coordinator, config)?)
         .with_graceful_shutdown(shutdown)
@@ -215,19 +222,50 @@ pub fn router(coordinator: ServerCoordinator, config: McpServerConfig) -> Result
             }
         });
     }
-    let handler_coordinator = coordinator;
-    let handler_config = config.clone();
-    let service = StreamableHttpService::new(
-        move || {
-            Ok(McpHandler::new(
-                handler_coordinator.clone(),
-                &handler_config,
-            ))
-        },
-        manager,
-        transport_config(&config),
-    );
-    Ok(Router::new().route_service("/mcp", service))
+    let mut router = Router::new();
+    if config.manage_enabled {
+        let manage_coordinator = coordinator.clone();
+        let manage_config = config.clone();
+        let manage_service = StreamableHttpService::new(
+            move || {
+                Ok(McpHandler::new(
+                    manage_coordinator.clone(),
+                    &manage_config,
+                    ToolSurface::Management,
+                ))
+            },
+            manager.clone(),
+            transport_config(&config),
+        );
+        router = router.route_service("/mcp/manage", manage_service);
+    }
+    if config.build_enabled {
+        let build_config = config.clone();
+        let build_service = StreamableHttpService::new(
+            move || {
+                Ok(McpHandler::new(
+                    coordinator.clone(),
+                    &build_config,
+                    ToolSurface::Build,
+                ))
+            },
+            manager,
+            transport_config(&config),
+        );
+        router = router.route_service("/mcp/build", build_service);
+    }
+    Ok(router)
+}
+
+pub(crate) fn listening_message(address: SocketAddr, config: &McpServerConfig) -> String {
+    let mut endpoints = Vec::new();
+    if config.manage_enabled {
+        endpoints.push(format!("http://{address}/mcp/manage"));
+    }
+    if config.build_enabled {
+        endpoints.push(format!("http://{address}/mcp/build"));
+    }
+    format!("MCP listening at {}", endpoints.join(" and "))
 }
 
 fn transport_config(config: &McpServerConfig) -> StreamableHttpServerConfig {
@@ -240,10 +278,24 @@ fn transport_config(config: &McpServerConfig) -> StreamableHttpServerConfig {
     transport
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolSurface {
+    Management,
+    Build,
+}
+
+impl ToolSurface {
+    fn includes_world_tools(self) -> bool {
+        matches!(self, Self::Build)
+    }
+}
+
 struct McpHandler {
     coordinator: ServerCoordinator,
     binding: Mutex<Option<String>>,
     bind_gate: AsyncMutex<()>,
+    #[cfg(feature = "render")]
+    surface: ToolSurface,
     tools: Vec<WorldTool>,
     schematics_dir: String,
     export_dir: String,
@@ -252,22 +304,24 @@ struct McpHandler {
 }
 
 impl McpHandler {
-    fn new(coordinator: ServerCoordinator, config: &McpServerConfig) -> Self {
+    fn new(coordinator: ServerCoordinator, config: &McpServerConfig, surface: ToolSurface) -> Self {
         let policy = coordinator.policy();
-        let tools = if policy.mcp.management_only {
-            Vec::new()
-        } else {
+        let tools = if surface.includes_world_tools() {
             world_tools_with_limits(policy.max_fill_blocks, policy.max_shape_blocks)
                 .into_iter()
                 .filter(|tool| {
                     !is_prohibited_tool(tool.name()) && !policy.disabled_tools.contains(tool.name())
                 })
                 .collect()
+        } else {
+            Vec::new()
         };
         Self {
             coordinator,
             binding: Mutex::new(None),
             bind_gate: AsyncMutex::new(()),
+            #[cfg(feature = "render")]
+            surface,
             tools,
             schematics_dir: config.schematics_dir.clone(),
             export_dir: config.export_dir.clone(),
@@ -391,7 +445,7 @@ impl McpHandler {
             }
         }
         #[cfg(feature = "render")]
-        if !policy.mcp.management_only && !policy.disabled_tools.contains("render") {
+        if self.surface.includes_world_tools() && !policy.disabled_tools.contains("render") {
             let width_min = 16.min(policy.tool_max_width);
             let height_min = 16.min(policy.tool_max_height);
             tools.push(control_tool(
@@ -963,7 +1017,8 @@ impl ServerHandler for McpHandler {
             #[cfg(feature = "render")]
             "render" => {
                 let policy = self.coordinator.policy();
-                if policy.mcp.management_only || policy.disabled_tools.contains("render") {
+                if !self.surface.includes_world_tools() || policy.disabled_tools.contains("render")
+                {
                     return Err(McpError::new(
                         ErrorCode::METHOD_NOT_FOUND,
                         "unknown tool 'render'",
@@ -1034,7 +1089,11 @@ mod tests {
         policy.max_fill_blocks = 23;
         policy.max_shape_blocks = 19;
         let coordinator = ServerCoordinator::from_policy(policy).unwrap();
-        let handler = McpHandler::new(coordinator.clone(), &McpServerConfig::default());
+        let handler = McpHandler::new(
+            coordinator.clone(),
+            &McpServerConfig::default(),
+            ToolSurface::Build,
+        );
         handler.create_build_session(&json!({})).await.unwrap();
 
         let build = handler.bound_build().unwrap();
@@ -1051,7 +1110,7 @@ mod tests {
         let coordinator = test_coordinator();
         let mut config = McpServerConfig::default();
         config.export_dir = export_dir.display().to_string();
-        let handler = McpHandler::new(coordinator, &config);
+        let handler = McpHandler::new(coordinator, &config, ToolSurface::Build);
         let names: Vec<_> = handler
             .tool_definitions()
             .into_iter()
@@ -1128,7 +1187,7 @@ mod tests {
             .disabled_tools
             .insert(SUBAGENT_STATUS_TOOL.to_string());
         let coordinator = ServerCoordinator::from_policy(policy).unwrap();
-        let handler = McpHandler::new(coordinator, &McpServerConfig::default());
+        let handler = McpHandler::new(coordinator, &McpServerConfig::default(), ToolSurface::Build);
         let names: Vec<_> = handler
             .tool_definitions()
             .into_iter()
@@ -1141,7 +1200,7 @@ mod tests {
     #[tokio::test]
     async fn subagent_status_reports_unknown_job_without_waiting() {
         let coordinator = ServerCoordinator::from_policy(ServerPolicy::default()).unwrap();
-        let handler = McpHandler::new(coordinator, &McpServerConfig::default());
+        let handler = McpHandler::new(coordinator, &McpServerConfig::default(), ToolSurface::Build);
         handler.create_build_session(&json!({})).await.unwrap();
         let error = handler
             .subagent_status(json!({"job_id": "missing"}))
@@ -1151,50 +1210,68 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn management_only_exposes_session_subagent_and_export_tools() {
-        let mut policy = ServerPolicy::default();
-        policy.mcp.management_only = true;
-        let coordinator = ServerCoordinator::from_policy(policy).unwrap();
-        let (url, server) = start_server(coordinator, McpServerConfig::default()).await;
+    async fn mcp_endpoints_expose_management_and_build_tool_surfaces() {
+        let coordinator = ServerCoordinator::from_policy(ServerPolicy::default()).unwrap();
+        let (build_url, server) = start_server(coordinator, McpServerConfig::default()).await;
+        let base_url = build_url.strip_suffix("/mcp/build").unwrap().to_owned();
+        let manage_url = format!("{base_url}/mcp/manage");
         let client = reqwest::Client::new();
-        let transport_session = initialize(&client, &url).await;
+        let manage_session = initialize(&client, &manage_url).await;
         let (status, listed) = post_rpc(
             &client,
-            &url,
-            Some(&transport_session),
+            &manage_url,
+            Some(&manage_session),
             2,
             "tools/list",
             json!({}),
         )
         .await;
         assert!(status.is_success());
-        let listed_tools = listed["result"]["tools"].as_array().unwrap();
-        assert!(listed_tools
+        let managed_tools = listed["result"]["tools"].as_array().unwrap();
+        assert!(managed_tools
             .iter()
             .any(|tool| tool["name"] == BUILDING_SUBAGENT_TOOL));
-        assert!(listed_tools
+        assert!(managed_tools
             .iter()
             .any(|tool| tool["name"] == SUBAGENT_STATUS_TOOL));
-        assert!(listed_tools
+        assert!(managed_tools
             .iter()
             .any(|tool| tool["name"] == "create_build_session"));
-        assert!(listed_tools
+        assert!(managed_tools
             .iter()
             .any(|tool| tool["name"] == "join_session"));
-        assert!(listed_tools
+        assert!(managed_tools
             .iter()
             .any(|tool| tool["name"] == EXPORT_LITEMATIC_TOOL));
-        assert!(listed_tools
+        assert!(managed_tools
             .iter()
             .any(|tool| tool["name"] == EXPORT_JSON_TOOL));
         for hidden in ["cone", "fill", "inspect", "render"] {
-            assert!(!listed_tools.iter().any(|tool| tool["name"] == hidden));
+            assert!(!managed_tools.iter().any(|tool| tool["name"] == hidden));
         }
+
+        let build_session = initialize(&client, &build_url).await;
+        let (status, listed) = post_rpc(
+            &client,
+            &build_url,
+            Some(&build_session),
+            2,
+            "tools/list",
+            json!({}),
+        )
+        .await;
+        assert!(status.is_success());
+        let build_tools = listed["result"]["tools"].as_array().unwrap();
+        for exposed in ["cone", "fill", "inspect", BUILDING_SUBAGENT_TOOL] {
+            assert!(build_tools.iter().any(|tool| tool["name"] == exposed));
+        }
+        #[cfg(feature = "render")]
+        assert!(build_tools.iter().any(|tool| tool["name"] == "render"));
 
         let direct_call = call_tool(
             &client,
-            &url,
-            &transport_session,
+            &manage_url,
+            &manage_session,
             3,
             "cone",
             json!({"block": "stone", "base": [0, 0, 0], "height": 2, "radius": 2}),
@@ -1203,14 +1280,21 @@ mod tests {
         assert!(direct_call.get("error").is_some());
         #[cfg(feature = "render")]
         {
-            let render_call =
-                call_tool(&client, &url, &transport_session, 4, "render", json!({})).await;
+            let render_call = call_tool(
+                &client,
+                &manage_url,
+                &manage_session,
+                4,
+                "render",
+                json!({}),
+            )
+            .await;
             assert!(render_call.get("error").is_some());
         }
         let created = call_tool(
             &client,
-            &url,
-            &transport_session,
+            &manage_url,
+            &manage_session,
             5,
             "create_build_session",
             json!({}),
@@ -1219,8 +1303,8 @@ mod tests {
         assert!(created.get("error").is_none());
         let export_call = call_tool(
             &client,
-            &url,
-            &transport_session,
+            &manage_url,
+            &manage_session,
             6,
             EXPORT_JSON_TOOL,
             json!({}),
@@ -1229,6 +1313,46 @@ mod tests {
         assert!(export_call.get("error").is_none());
         assert!(tool_error(&export_call));
         assert!(result_content(&export_call).contains("cannot export an empty build"));
+
+        let legacy = client.post(format!("{base_url}/mcp")).send().await.unwrap();
+        assert_eq!(legacy.status(), reqwest::StatusCode::NOT_FOUND);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn disabled_mcp_endpoints_are_not_mounted() {
+        let client = reqwest::Client::new();
+
+        let coordinator = ServerCoordinator::from_policy(ServerPolicy::default()).unwrap();
+        let mut config = McpServerConfig::default();
+        config.manage_enabled = false;
+        let (build_url, server) = start_server(coordinator, config).await;
+        let base_url = build_url.strip_suffix("/mcp/build").unwrap().to_owned();
+        let manage_url = format!("{base_url}/mcp/manage");
+        assert_eq!(
+            client.post(&manage_url).send().await.unwrap().status(),
+            reqwest::StatusCode::NOT_FOUND
+        );
+        assert_ne!(
+            client.post(&build_url).send().await.unwrap().status(),
+            reqwest::StatusCode::NOT_FOUND
+        );
+        server.abort();
+
+        let coordinator = ServerCoordinator::from_policy(ServerPolicy::default()).unwrap();
+        let mut config = McpServerConfig::default();
+        config.build_enabled = false;
+        let (build_url, server) = start_server(coordinator, config).await;
+        let base_url = build_url.strip_suffix("/mcp/build").unwrap().to_owned();
+        let manage_url = format!("{base_url}/mcp/manage");
+        assert_eq!(
+            client.post(&build_url).send().await.unwrap().status(),
+            reqwest::StatusCode::NOT_FOUND
+        );
+        assert_ne!(
+            client.post(&manage_url).send().await.unwrap().status(),
+            reqwest::StatusCode::NOT_FOUND
+        );
         server.abort();
     }
 
@@ -1312,7 +1436,7 @@ mod tests {
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        (format!("http://{address}/mcp"), task)
+        (format!("http://{address}/mcp/build"), task)
     }
 
     async fn post_rpc(
@@ -1908,6 +2032,7 @@ mod tests {
         let handler = McpHandler::new(
             ServerCoordinator::from_policy(policy).unwrap(),
             &McpServerConfig::default(),
+            ToolSurface::Build,
         );
         let render = handler
             .tool_definitions()

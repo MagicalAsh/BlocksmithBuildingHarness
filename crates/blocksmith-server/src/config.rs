@@ -29,7 +29,8 @@ pub struct McpPolicy {
     pub max_transport_sessions: usize,
     pub idle_timeout: Duration,
     pub max_request_body_bytes: usize,
-    pub management_only: bool,
+    pub manage_enabled: bool,
+    pub build_enabled: bool,
     pub export_dir: String,
 }
 
@@ -161,7 +162,8 @@ impl Default for ServerPolicy {
                 max_transport_sessions: 128,
                 idle_timeout: Duration::from_secs(30 * 60),
                 max_request_body_bytes: DEFAULT_MCP_MAX_REQUEST_BODY_BYTES,
-                management_only: false,
+                manage_enabled: true,
+                build_enabled: true,
                 export_dir: "exports".to_string(),
             },
         }
@@ -280,8 +282,11 @@ impl ServerPolicy {
             if let Some(value) = mcp.max_request_body_bytes {
                 policy.mcp.max_request_body_bytes = value;
             }
-            if let Some(value) = mcp.management_only {
-                policy.mcp.management_only = value;
+            if let Some(value) = mcp.manage_enabled {
+                policy.mcp.manage_enabled = value;
+            }
+            if let Some(value) = mcp.build_enabled {
+                policy.mcp.build_enabled = value;
             }
             if let Some(value) = mcp.export_dir {
                 policy.mcp.export_dir = value;
@@ -393,6 +398,11 @@ impl ServerPolicy {
             || self.mcp.max_request_body_bytes > DEFAULT_MCP_MAX_REQUEST_BODY_BYTES
         {
             return Err("mcp.max_request_body_bytes must be within 1..=1048576 (1 MiB)".into());
+        }
+        if !self.mcp.manage_enabled && !self.mcp.build_enabled {
+            return Err(
+                "at least one of mcp.manage_enabled or mcp.build_enabled must be true".into(),
+            );
         }
         if self.mcp.export_dir.trim().is_empty() {
             return Err("mcp.export_dir must not be empty".into());
@@ -550,8 +560,8 @@ struct McpSettings {
     max_transport_sessions: Option<usize>,
     idle_timeout_secs: Option<u64>,
     max_request_body_bytes: Option<usize>,
-    #[serde(alias = "managementOnly")]
-    management_only: Option<bool>,
+    manage_enabled: Option<bool>,
+    build_enabled: Option<bool>,
     export_dir: Option<String>,
 }
 
@@ -608,7 +618,8 @@ mod tests {
         assert_eq!(policy.mcp.max_transport_sessions, 128);
         assert_eq!(policy.mcp.idle_timeout, Duration::from_secs(1800));
         assert_eq!(policy.mcp.max_request_body_bytes, 1024 * 1024);
-        assert!(!policy.mcp.management_only);
+        assert!(policy.mcp.manage_enabled);
+        assert!(policy.mcp.build_enabled);
     }
 
     #[test]
@@ -694,11 +705,22 @@ mod tests {
     }
 
     #[test]
-    fn mcp_management_only_is_parsed() {
-        let policy = resolve_toml("[mcp]\nmanagement_only = true\n", HashMap::new(), None).unwrap();
-        assert!(policy.mcp.management_only);
-        let policy = resolve_toml("[mcp]\nmanagementOnly = true\n", HashMap::new(), None).unwrap();
-        assert!(policy.mcp.management_only);
+    fn mcp_endpoint_enabled_flags_are_parsed() {
+        let policy = resolve_toml("[mcp]\nmanage_enabled = false\n", HashMap::new(), None).unwrap();
+        assert!(!policy.mcp.manage_enabled);
+        assert!(policy.mcp.build_enabled);
+
+        let policy = resolve_toml("[mcp]\nbuild_enabled = false\n", HashMap::new(), None).unwrap();
+        assert!(policy.mcp.manage_enabled);
+        assert!(!policy.mcp.build_enabled);
+
+        let error = resolve_toml(
+            "[mcp]\nmanage_enabled = false\nbuild_enabled = false\n",
+            HashMap::new(),
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("mcp.manage_enabled or mcp.build_enabled"));
     }
 
     #[test]

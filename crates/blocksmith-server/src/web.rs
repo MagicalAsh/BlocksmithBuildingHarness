@@ -1018,7 +1018,7 @@ where
     .await
 }
 
-/// Start the browser interface and mount the MCP endpoint on the same
+/// Start the browser interface and mount the MCP endpoints on the same
 /// listener and port.
 #[cfg(feature = "mcp")]
 pub async fn serve_with_coordinator_and_mcp_and_shutdown<F>(
@@ -1036,6 +1036,7 @@ where
 {
     let address = web_listen_address()?;
     mcp_config.listen_addr = address;
+    let mcp_message = crate::mcp::listening_message(address, &mcp_config);
     let mcp_router = crate::mcp::router(coordinator.clone(), mcp_config)?;
     serve_with_coordinator_and_routes(
         coordinator,
@@ -1045,7 +1046,7 @@ where
         max_rounds,
         resource_pack_path,
         Some(mcp_router),
-        Some(address),
+        Some(mcp_message),
         shutdown,
     )
     .await
@@ -1069,7 +1070,7 @@ async fn serve_with_coordinator_and_routes<F>(
     max_rounds: usize,
     resource_pack_path: Option<PathBuf>,
     extra_router: Option<Router>,
-    mcp_address: Option<SocketAddr>,
+    mcp_message: Option<String>,
     shutdown: F,
 ) -> Result<(), String>
 where
@@ -1137,8 +1138,8 @@ where
     });
 
     println!("Minecraft Build Harness UI: http://{address}/");
-    if mcp_address.is_some() {
-        println!("MCP listening at http://{address}/mcp");
+    if let Some(message) = mcp_message {
+        println!("{message}");
     }
     let _ = std::io::Write::flush(&mut std::io::stdout());
     let result = axum::serve(listener, app)

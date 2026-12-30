@@ -111,9 +111,15 @@ Build with the `mcp` feature and start the streamable HTTP server:
 cargo run --release --features mcp -- --mcp --mcp-address 127.0.0.1:8081
 ```
 
-Point MCP clients at `http://127.0.0.1:8081/mcp`. Passing `--web` together
-with `--mcp` (using `--features web,mcp`) serves both on the web port at
-`/mcp`.
+Point management-only MCP clients at
+`http://127.0.0.1:8081/mcp/manage` and build clients at
+`http://127.0.0.1:8081/mcp/build`. The management endpoint exposes session
+controls, subagents, and exports without direct world-building or render
+tools; the build endpoint includes all tools. Passing `--web` together
+with `--mcp` (using `--features web,mcp`) serves both endpoints on the web
+port. Disable either endpoint with `manage_enabled = false` or
+`build_enabled = false` under `[mcp]` in `server.toml`; at least one must
+stay enabled.
 
 ## Configuration
 

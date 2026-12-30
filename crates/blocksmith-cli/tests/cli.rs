@@ -83,7 +83,7 @@ fn assert_mcp_listener_starts(dir: &TestDir, args: &[&str]) {
     let address = line
         .trim()
         .strip_prefix("MCP listening at http://")
-        .and_then(|address| address.strip_suffix("/mcp"))
+        .and_then(|line| line.split('/').next())
         .expect("MCP server should report its bound address")
         .parse::<SocketAddr>()
         .unwrap();
@@ -295,9 +295,12 @@ fn both_listeners_can_be_enabled_by_server_config() {
         .strip_prefix("Minecraft Build Harness UI: http://")
         .and_then(|address| address.strip_suffix('/'))
         .expect("web UI line should contain its address");
-    assert!(lines
-        .iter()
-        .any(|line| line.trim() == format!("MCP listening at http://{address}/mcp")));
+    assert!(lines.iter().any(|line| {
+        line.trim()
+            == format!(
+                "MCP listening at http://{address}/mcp/manage and http://{address}/mcp/build"
+            )
+    }));
 }
 
 fn assert_reached_openai_config(output: &Output) {
