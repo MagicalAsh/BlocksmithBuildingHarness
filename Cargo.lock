@@ -2559,7 +2559,7 @@ dependencies = [
 
 [[package]]
 name = "blocksmith-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blocksmith-harness",
  "blocksmith-render",
@@ -2570,7 +2570,7 @@ dependencies = [
 
 [[package]]
 name = "blocksmith-harness"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "blocksmith-render",
@@ -2585,7 +2585,7 @@ dependencies = [
 
 [[package]]
 name = "blocksmith-render"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bevy",
  "image",
@@ -2596,7 +2596,7 @@ dependencies = [
 
 [[package]]
 name = "blocksmith-render-web"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blocksmith-render",
  "wasm-bindgen",
@@ -2604,7 +2604,7 @@ dependencies = [
 
 [[package]]
 name = "blocksmith-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2625,7 +2625,7 @@ dependencies = [
 
 [[package]]
 name = "blocksmith-world-manager"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "litematica",
