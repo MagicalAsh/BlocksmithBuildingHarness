@@ -28,6 +28,22 @@ impl TestDir {
         }
         command.output().unwrap()
     }
+
+    #[cfg(any(feature = "mcp", feature = "web"))]
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_blocksmith-harness"));
+        command.args(args).current_dir(&self.0).env_clear();
+        if let Some(system_root) = std::env::var_os("SystemRoot") {
+            command.env("SystemRoot", system_root);
+        }
+        command
+            .env("TEMP", &self.0)
+            .env("TMPDIR", &self.0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
 }
 
 impl Drop for TestDir {
@@ -52,19 +68,7 @@ fn assert_mcp_listener_starts(dir: &TestDir, args: &[&str]) {
     use std::io::{BufRead, BufReader, Read};
     use std::net::{SocketAddr, TcpStream};
 
-    let mut child = ChildCleanup(
-        Command::new(env!("CARGO_BIN_EXE_blocksmith-harness"))
-            .args(args)
-            .current_dir(&dir.0)
-            .env_clear()
-            .env("SystemRoot", std::env::var_os("SystemRoot").unwrap())
-            .env("TEMP", &dir.0)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
+    let mut child = ChildCleanup(dir.command(args).spawn().unwrap());
     let mut line = String::new();
     let bytes_read = BufReader::new(child.0.stdout.take().unwrap())
         .read_line(&mut line)
@@ -215,15 +219,7 @@ fn web_listener_can_be_enabled_by_server_config_and_use_its_environment() {
         "[server]\nweb_enabled = true\n[env]\nmodel = 'config-model'\nopenai_base_url = 'http://127.0.0.1:9/v1'\nopenai_api_key = 'config-key'\nweb_port = '0'\n",
     );
     let mut child = ChildCleanup(
-        Command::new(env!("CARGO_BIN_EXE_blocksmith-harness"))
-            .args(["--server-config", "server.toml"])
-            .current_dir(&dir.0)
-            .env_clear()
-            .env("SystemRoot", std::env::var_os("SystemRoot").unwrap())
-            .env("TEMP", &dir.0)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+        dir.command(&["--server-config", "server.toml"])
             .spawn()
             .unwrap(),
     );
@@ -256,15 +252,7 @@ fn both_listeners_can_be_enabled_by_server_config() {
         "[server]\nweb_enabled = true\nmcp_enabled = true\n[mcp]\nlisten_addr = '192.0.2.1:1'\n[env]\nmodel = 'config-model'\nopenai_base_url = 'http://127.0.0.1:9/v1'\nopenai_api_key = 'config-key'\nweb_port = '0'\n",
     );
     let mut child = ChildCleanup(
-        Command::new(env!("CARGO_BIN_EXE_blocksmith-harness"))
-            .args(["--server-config", "server.toml"])
-            .current_dir(&dir.0)
-            .env_clear()
-            .env("SystemRoot", std::env::var_os("SystemRoot").unwrap())
-            .env("TEMP", &dir.0)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+        dir.command(&["--server-config", "server.toml"])
             .spawn()
             .unwrap(),
     );
